@@ -5,10 +5,10 @@
 
 use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
 use ccb_adapter_onebot::event::parse_event;
-use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy, SessionConfigValue};
+use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy};
 use ccb_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
+use ccb_agent_acp::session::SharedAgentSessionStore;
 use ccb_core::bridge::Bridge;
-use ccb_core::memory::MemoryRepository;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
@@ -24,6 +24,7 @@ use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
+use ccb_store::SqliteStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -54,10 +55,16 @@ pub struct GatewayConfig {
     pub poll_interval_ms: u64,
     #[serde(default = "default_flush_ms")]
     pub flush_interval_ms: u64,
+    #[serde(default = "default_database_path")]
+    pub database_path: String,
 }
 
 fn default_bridge_id() -> String {
     "bridge-1".into()
+}
+
+fn default_database_path() -> String {
+    "state/ccb.sqlite3".into()
 }
 
 fn default_poll_ms() -> u64 {
@@ -80,6 +87,7 @@ impl Default for GatewayConfig {
             mcp_command: None,
             poll_interval_ms: default_poll_ms(),
             flush_interval_ms: default_flush_ms(),
+            database_path: default_database_path(),
         }
     }
 }
@@ -143,10 +151,6 @@ pub struct AgentConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub permission: AgentPermission,
-    #[serde(default)]
-    pub session_mode: Option<String>,
-    #[serde(default)]
-    pub config_options: BTreeMap<String, SessionConfigValue>,
     #[serde(default)]
     pub initialize_timeout_secs: Option<u64>,
     #[serde(default)]
@@ -246,7 +250,7 @@ impl OneBotLink {
 }
 
 pub struct Gateway {
-    runtime: Runtime<MemoryRepository>,
+    runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
     onebot: Option<OneBotLink>,
     agents: BTreeMap<String, AcpAgentAdapter>,
@@ -262,11 +266,10 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
-        let mut bridge = Bridge::new(
-            config.bridge_id.clone(),
-            MemoryRepository::new(),
-            Box::new(CanonicalRenderer),
-        );
+        let store = SqliteStore::open(&config.database_path)
+            .map_err(|error| format!("open database {}: {error}", config.database_path))?;
+        let session_store: SharedAgentSessionStore = Arc::new(store.clone());
+        let mut bridge = Bridge::new(config.bridge_id.clone(), store, Box::new(CanonicalRenderer));
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
             let mut built = Room::new(
@@ -355,8 +358,6 @@ impl Gateway {
                 AgentPermission::Allow => PermissionPolicy::Allow,
                 AgentPermission::Reject => PermissionPolicy::Reject,
             };
-            adapter_config.session_mode = agent.session_mode.clone();
-            adapter_config.config_options = agent.config_options.clone();
             if let Some(secs) = agent.initialize_timeout_secs {
                 adapter_config.initialize_timeout = Duration::from_secs(secs);
             }
@@ -378,7 +379,8 @@ impl Gateway {
                 env: mcp_env,
             });
             let log = Arc::new(|message: &str| eprintln!("ccb-gateway: {message}"));
-            let adapter = AcpAgentAdapter::start_with_log(adapter_config, log);
+            let adapter =
+                AcpAgentAdapter::start_with_log(adapter_config, session_store.clone(), log);
             agents.insert(agent.adapter_id.clone(), adapter);
             agent_senders.insert(agent.room_id.clone(), agent.sender_id.clone());
         }
@@ -407,7 +409,7 @@ impl Gateway {
         &self.mcp_endpoint
     }
 
-    pub fn runtime(&self) -> &Runtime<MemoryRepository> {
+    pub fn runtime(&self) -> &Runtime<SqliteStore> {
         &self.runtime
     }
 
@@ -698,7 +700,7 @@ impl Gateway {
 }
 
 fn build_command_engine(
-    runtime: &mut Runtime<MemoryRepository>,
+    runtime: &mut Runtime<SqliteStore>,
     bootstrap: &BootstrapConfig,
 ) -> Result<CommandEngine, String> {
     let approvals = runtime.approvals();
@@ -837,6 +839,7 @@ mod tests {
 bridge_id = "b-test"
 poll_interval_ms = 10
 mcp_listen = "127.0.0.1:0"
+database_path = "/tmp/ccb-test.sqlite3"
 
 [[rooms]]
 id = "qq:group/123"
@@ -859,8 +862,6 @@ adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
 sender_id = "doubao"
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
-session_mode = "plan"
-config_options = { model = "smart", trace = true }
 "#,
         )
         .unwrap();
@@ -869,15 +870,23 @@ config_options = { model = "smart", trace = true }
         assert_eq!(config.merged_rooms[0].rooms.len(), 2);
         assert_eq!(config.onebot.unwrap().account, "qq");
         assert_eq!(config.agents[0].adapter_id, "doubao");
-        assert_eq!(config.agents[0].session_mode.as_deref(), Some("plan"));
-        assert_eq!(
-            config.agents[0].config_options.get("model"),
-            Some(&SessionConfigValue::Select("smart".into()))
-        );
-        assert_eq!(
-            config.agents[0].config_options.get("trace"),
-            Some(&SessionConfigValue::Boolean(true))
-        );
+        assert_eq!(config.database_path, "/tmp/ccb-test.sqlite3");
+    }
+
+    #[test]
+    fn config_rejects_acp_session_options_in_gateway_toml() {
+        let error = GatewayConfig::from_toml_str(
+            r#"
+[[agents]]
+adapter_id = "doubao"
+room_id = "agent:doubao/room-1"
+sender_id = "doubao"
+argv = ["agent"]
+session_mode = "plan"
+"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]

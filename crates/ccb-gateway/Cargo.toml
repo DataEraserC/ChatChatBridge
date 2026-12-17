@@ -10,6 +10,7 @@ ccb-agent-acp = { path = "../ccb-agent-acp" }
 ccb-core = { path = "../ccb-core" }
 ccb-extension = { path = "../ccb-extension" }
 ccb-proto = { path = "../ccb-proto" }
+ccb-store = { path = "../ccb-store" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

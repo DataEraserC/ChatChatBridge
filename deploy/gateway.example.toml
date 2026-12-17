@@ -4,6 +4,7 @@
 bridge_id = "bridge-1"
 poll_interval_ms = 50
 flush_interval_ms = 1000
+database_path = "state/ccb.sqlite3"
 mcp_command = "/opt/ccb/ccb-mcp-stdio"
 
 [[rooms]]
@@ -28,11 +29,8 @@ sender_id = "doubao"
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
 cwd = "/tmp/ccb-workspace"
 permission = "allow"
-# session_mode 必须是 Agent 在 session/new 中声明的 mode id
-# session_mode = "plan"
-# config_options 覆盖 Agent 在 session/new 中声明的 configOptions；
-# key 与值都必须被服务端声明，未写的项保持服务端给出的 currentValue。
-# config_options = { model = "<model-id>", effort = "<effort-id>" }
 initialize_timeout_secs = 30
 session_timeout_secs = 120
 prompt_timeout_secs = 300
+# ACP 的 session_mode 与 config_options 不再写在 gateway.toml；
+# 它们保存在 database_path 的 acp_agent_sessions 表中，按虚拟房间 room_id 配置。

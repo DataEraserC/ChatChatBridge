@@ -1,10 +1,12 @@
 use ccb_agent_acp::{
-    AcpAgentAdapter, AcpConnection, AgentAdapterConfig, McpServerSpec, PermissionPolicy,
-    SessionConfigOptionKind, SessionConfigValue,
+    AcpAgentAdapter, AcpConnection, AgentAdapterConfig, AgentSessionRecord, AgentSessionStatus,
+    AgentSessionStore, McpServerSpec, MemoryAgentSessionStore, PermissionPolicy,
+    SessionConfigOptionKind, SessionConfigValue, SharedAgentSessionStore,
 };
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +91,45 @@ fn fake_endpoint() -> FakeEndpoint {
     }
 }
 
+fn memory_session_store() -> SharedAgentSessionStore {
+    Arc::new(MemoryAgentSessionStore::new())
+}
+
+fn session_store_with(
+    session_mode: Option<&str>,
+    config_options: BTreeMap<String, SessionConfigValue>,
+) -> SharedAgentSessionStore {
+    let store = MemoryAgentSessionStore::new();
+    store
+        .save(
+            "agent:doubao/room-1",
+            &AgentSessionRecord {
+                session_id: None,
+                status: AgentSessionStatus::Active,
+                session_mode: session_mode.map(str::to_string),
+                config_options,
+            },
+        )
+        .unwrap();
+    Arc::new(store)
+}
+
+fn session_store_with_id(session_id: &str) -> SharedAgentSessionStore {
+    let store = MemoryAgentSessionStore::new();
+    store
+        .save(
+            "agent:doubao/room-1",
+            &AgentSessionRecord {
+                session_id: Some(session_id.to_string()),
+                status: AgentSessionStatus::Active,
+                session_mode: None,
+                config_options: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    Arc::new(store)
+}
+
 #[test]
 fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
     let endpoint = fake_endpoint();
@@ -112,7 +153,7 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
         ],
     });
 
-    let adapter = AcpAgentAdapter::start(config);
+    let adapter = AcpAgentAdapter::start(config, memory_session_store());
     let outcome = adapter.push(DeliverRequest {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("agent:doubao/room-1"),
@@ -303,6 +344,7 @@ fn session_config_options_are_reported_and_can_be_set() {
 
 fn collect_adapter_logs(
     mut config: AgentAdapterConfig,
+    store: SharedAgentSessionStore,
     prompt: &str,
     until: impl Fn(&str) -> bool,
 ) -> Vec<String> {
@@ -313,6 +355,7 @@ fn collect_adapter_logs(
     let log_tx = tx.clone();
     let adapter = AcpAgentAdapter::start_with_log(
         config,
+        store,
         Arc::new(move |line: &str| {
             let _ = log_tx.send(line.to_string());
         }),
@@ -340,25 +383,26 @@ fn collect_adapter_logs(
 #[test]
 fn agent_adapter_applies_configured_config_options_model_first_and_fail_closed() {
     let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
-    let mut config = AgentAdapterConfig::with_default_timeouts(
+    let config = AgentAdapterConfig::with_default_timeouts(
         "agent:doubao/room-1",
         "doubao",
         vec![fake.clone()],
     );
-    config.config_options = [
-        (
-            "model".to_string(),
-            SessionConfigValue::Select("smart".into()),
-        ),
-        (
-            "_permissions".to_string(),
-            SessionConfigValue::Select("ask_risky".into()),
-        ),
-        ("trace".to_string(), SessionConfigValue::Boolean(true)),
-    ]
-    .into_iter()
-    .collect();
-    let logs = collect_adapter_logs(config, "CONFIG:", |line| {
+    let store = session_store_with(
+        None,
+        BTreeMap::from([
+            (
+                "model".to_string(),
+                SessionConfigValue::Select("smart".into()),
+            ),
+            (
+                "_permissions".to_string(),
+                SessionConfigValue::Select("ask_risky".into()),
+            ),
+            ("trace".to_string(), SessionConfigValue::Boolean(true)),
+        ]),
+    );
+    let logs = collect_adapter_logs(config, store, "CONFIG:", |line| {
         line.contains("stopReason config:smart:ask_risky:true")
     });
     assert!(
@@ -401,13 +445,13 @@ fn agent_adapter_applies_configured_config_options_model_first_and_fail_closed()
             "is boolean",
         ),
     ] {
-        let mut bad = AgentAdapterConfig::with_default_timeouts(
+        let bad = AgentAdapterConfig::with_default_timeouts(
             "agent:doubao/room-1",
             "doubao",
             vec![fake.clone()],
         );
-        bad.config_options.insert(key.to_string(), value);
-        let logs = collect_adapter_logs(bad, "CONFIG:", |line| line.contains(expected));
+        let store = session_store_with(None, BTreeMap::from([(key.to_string(), value)]));
+        let logs = collect_adapter_logs(bad, store, "CONFIG:", |line| line.contains(expected));
         assert!(
             logs.iter().any(|line| line.contains(expected)),
             "expected {expected:?} for {key}: {logs:?}"
@@ -418,15 +462,17 @@ fn agent_adapter_applies_configured_config_options_model_first_and_fail_closed()
 #[test]
 fn agent_adapter_applies_session_mode_through_config_option_when_modes_are_absent() {
     let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
-    let mut config = AgentAdapterConfig::with_default_timeouts(
+    let config = AgentAdapterConfig::with_default_timeouts(
         "agent:doubao/room-1",
         "doubao",
         vec![fake.clone(), "--config-mode-only".into()],
     );
-    config.session_mode = Some("plan".into());
-    let logs = collect_adapter_logs(config, "MODE:", |line| {
-        line.contains("stopReason mode:plan")
-    });
+    let logs = collect_adapter_logs(
+        config,
+        session_store_with(Some("plan"), BTreeMap::new()),
+        "MODE:",
+        |line| line.contains("stopReason mode:plan"),
+    );
     assert!(
         logs.iter()
             .any(|line| line.contains("stopReason mode:plan")),
@@ -438,16 +484,23 @@ fn agent_adapter_applies_session_mode_through_config_option_when_modes_are_absen
         "mode config application should be logged: {logs:?}"
     );
 
-    let mut conflict = AgentAdapterConfig::with_default_timeouts(
+    let conflict = AgentAdapterConfig::with_default_timeouts(
         "agent:doubao/room-1",
         "doubao",
         vec![fake, "--config-mode-only".into()],
     );
-    conflict.session_mode = Some("plan".into());
-    conflict
-        .config_options
-        .insert("mode".into(), SessionConfigValue::Select("default".into()));
-    let logs = collect_adapter_logs(conflict, "MODE:", |line| line.contains("conflicts with"));
+    let logs = collect_adapter_logs(
+        conflict,
+        session_store_with(
+            Some("plan"),
+            BTreeMap::from([(
+                "mode".to_string(),
+                SessionConfigValue::Select("default".into()),
+            )]),
+        ),
+        "MODE:",
+        |line| line.contains("conflicts with"),
+    );
     assert!(
         logs.iter().any(|line| line.contains("conflicts with")),
         "conflicting mode settings must fail: {logs:?}"
@@ -466,10 +519,10 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
     config.initialize_timeout = Duration::from_secs(5);
     config.session_timeout = Duration::from_secs(5);
     config.prompt_timeout = Duration::from_secs(10);
-    config.session_mode = Some("plan".into());
     let log_tx = tx.clone();
     let adapter = AcpAgentAdapter::start_with_log(
         config,
+        session_store_with(Some("plan"), BTreeMap::new()),
         Arc::new(move |line: &str| {
             let _ = log_tx.send(line.to_string());
         }),
@@ -500,11 +553,11 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
     bad.initialize_timeout = Duration::from_secs(5);
     bad.session_timeout = Duration::from_secs(5);
     bad.prompt_timeout = Duration::from_secs(10);
-    bad.session_mode = Some("missing".into());
     let (bad_tx, bad_rx) = mpsc::channel();
     let bad_log = bad_tx.clone();
     let bad_adapter = AcpAgentAdapter::start_with_log(
         bad,
+        session_store_with(Some("missing"), BTreeMap::new()),
         Arc::new(move |line: &str| {
             let _ = bad_log.send(line.to_string());
         }),
@@ -529,4 +582,177 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         "unadvertised mode must fail instead of falling back"
     );
     bad_adapter.shutdown();
+}
+
+#[test]
+fn agent_adapter_persists_session_and_resumes_with_session_load() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = memory_session_store();
+    let config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake.clone()],
+    );
+    let first_logs = collect_adapter_logs(config.clone(), store.clone(), "SESSION:", |line| {
+        line.contains("stopReason session:fake-session-1")
+    });
+    assert!(
+        first_logs
+            .iter()
+            .any(|line| line.contains("acp session created fake-session-1")),
+        "first delivery should create a session: {first_logs:?}"
+    );
+    let record = store
+        .load("agent:doubao/room-1")
+        .unwrap()
+        .expect("session record should be persisted");
+    assert_eq!(record.session_id.as_deref(), Some("fake-session-1"));
+    assert_eq!(record.status, AgentSessionStatus::Active);
+
+    let second_logs = collect_adapter_logs(config, store.clone(), "SESSION:", |line| {
+        line.contains("stopReason session:fake-session-1")
+    });
+    assert!(
+        second_logs
+            .iter()
+            .any(|line| line.contains("acp session loaded fake-session-1")),
+        "second delivery should resume through session/load: {second_logs:?}"
+    );
+    assert!(
+        second_logs
+            .iter()
+            .all(|line| !line.contains("acp session created fake-session-1")),
+        "resumed delivery must not create a new session: {second_logs:?}"
+    );
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    assert_eq!(record.session_id.as_deref(), Some("fake-session-1"));
+}
+
+#[test]
+fn agent_adapter_applies_persisted_config_after_resume() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = MemoryAgentSessionStore::new();
+    store
+        .save(
+            "agent:doubao/room-1",
+            &AgentSessionRecord {
+                session_id: Some("persisted-session".into()),
+                status: AgentSessionStatus::Active,
+                session_mode: Some("plan".into()),
+                config_options: BTreeMap::from([
+                    (
+                        "model".to_string(),
+                        SessionConfigValue::Select("smart".into()),
+                    ),
+                    (
+                        "_permissions".to_string(),
+                        SessionConfigValue::Select("ask_risky".into()),
+                    ),
+                    ("trace".to_string(), SessionConfigValue::Boolean(true)),
+                ]),
+            },
+        )
+        .unwrap();
+    let store: SharedAgentSessionStore = Arc::new(store);
+    let config =
+        AgentAdapterConfig::with_default_timeouts("agent:doubao/room-1", "doubao", vec![fake]);
+    let logs = collect_adapter_logs(config, store.clone(), "CONFIG:", |line| {
+        line.contains("stopReason config:smart:ask_risky:true")
+    });
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("acp session loaded persisted-session")),
+        "stored session should be resumed: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("acp session mode set to plan")),
+        "stored session_mode should be applied after load: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("acp session config model=smart")),
+        "stored config_options should be applied after load: {logs:?}"
+    );
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    assert_eq!(record.session_id.as_deref(), Some("persisted-session"));
+}
+
+#[test]
+fn unrecoverable_session_load_failure_marks_broken_without_new_session() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = session_store_with_id("missing-session");
+    let config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake.clone(), "--load-fails".into()],
+    );
+    let logs = collect_adapter_logs(config, store.clone(), "SESSION:", |line| {
+        line.contains("marked broken")
+    });
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("session/load missing-session rejected")),
+        "load rejection should be reported explicitly: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .all(|line| !line.contains("acp session created")),
+        "unrecoverable load failure must not create a new session: {logs:?}"
+    );
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    assert_eq!(record.session_id.as_deref(), Some("missing-session"));
+    match record.status {
+        AgentSessionStatus::Broken { error } => {
+            assert!(error.contains("session/load"), "{error}");
+        }
+        other => panic!("expected broken session, got {other:?}"),
+    }
+
+    let next_config =
+        AgentAdapterConfig::with_default_timeouts("agent:doubao/room-1", "doubao", vec![fake]);
+    let next_logs = collect_adapter_logs(next_config, store.clone(), "SESSION:", |line| {
+        line.contains("is broken")
+    });
+    assert!(
+        next_logs.iter().any(|line| line.contains("is broken")),
+        "broken session must stay failed until explicitly reset: {next_logs:?}"
+    );
+    assert!(
+        next_logs
+            .iter()
+            .all(|line| !line.contains("acp session created")),
+        "broken session must not spawn or create a new session: {next_logs:?}"
+    );
+}
+
+#[test]
+fn missing_load_session_capability_marks_session_broken() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = session_store_with_id("legacy-session");
+    let config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake, "--no-load-session".into()],
+    );
+    let logs = collect_adapter_logs(config, store.clone(), "SESSION:", |line| {
+        line.contains("does not advertise session/load")
+    });
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("does not advertise session/load")),
+        "missing loadSession capability should fail explicitly: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .all(|line| !line.contains("acp session created")),
+        "missing loadSession capability must not create a new session: {logs:?}"
+    );
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    match record.status {
+        AgentSessionStatus::Broken { error } => {
+            assert!(error.contains("loadSession=false"), "{error}");
+        }
+        other => panic!("expected broken session, got {other:?}"),
+    }
 }

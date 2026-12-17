@@ -24,6 +24,9 @@
 `core` 不知道平台类型：OneBot 事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。
 
+核心状态（房间、消息、投影、投递）与 ACP 会话映射/选项都持久化在 `database_path`
+指向的 SQLite 数据库里，默认 `state/ccb.sqlite3`；目录不存在时启动会自动创建。
+
 ## 准备 OneBot 账号
 
 在 OneBot 实现（如 SnowLuma）里准备两个账号时，推荐分工：
@@ -45,12 +48,13 @@
 | `bridge_id` | 网桥标识，默认 `bridge-1` |
 | `poll_interval_ms` | 主循环轮询间隔，默认 `50` |
 | `flush_interval_ms` | outbox 定时 flush 间隔，默认 `1000` |
+| `database_path` | SQLite 数据库路径，默认 `state/ccb.sqlite3`；保存核心状态与 ACP 会话映射/选项 |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
 | `mcp_command` | 注入给 Agent 的 `ccb-mcp-stdio` 可执行文件路径；缺省时在网关二进制同目录或上一层目录查找 |
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与 `onebot.adapter_id` 一致）、可选 `capabilities` |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[onebot]` | `url`（WS 地址，如 `ws://127.0.0.1:<port>/`）、`account`、`adapter_id`、`token`、`send_timeout_ms` |
-| `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、`session_mode`、`config_options`、初始化/会话/提示超时秒数 |
+| `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、初始化/会话/提示超时秒数；ACP 会话选项在数据库中配置 |
 
 注意：
 
@@ -61,22 +65,33 @@
   （具体实例名与参数按本机 ACP 配置填写）。
 - 工具调用中 `ccb:send` 的目标参数由网关从 MCP 参数中剥离成 Action 目标：
   `target_kind` 为 `merged_room` 或 `room`，`target_id` 为目标 ID，`content` 为消息内容。
-- `session_mode` 可选，值必须是 Agent 在 `session/new` 里声明的 mode
-  （`modes.availableModes`；若服务端只提供 `configOptions` 里的 mode 选择项，则按该项校验）。
-  配置了错误或未声明的模式时，网关会报错并断开该会话，不会悄悄回落到 Agent 默认模式。
-- `config_options` 可选，是 `{ key = "<value>" }` 表，值为字符串（select）或布尔（boolean），
-  用于覆盖 Agent 在 `session/new` 返回的 `configOptions`。会话建立时网关会打印
-  `acp session options: modes ...; config [...]`，列出服务端声明的全部选项及其
-  `currentValue`；未在配置里覆盖的项保持服务端当前值。配置里出现的 key 必须被服务端声明，
-  select 值必须在可选项内且类型匹配，否则报错并断开该会话；模型选择项（`model` 或
-  category 为 `model`）会先于其它配置项应用，以兼容切换模型后重设依赖选项的 Agent。
-  `session_mode` 与同一 mode 选择项的 `config_options` 冲突时也会报错。
-  ACP 的 mode、`configOptions`、模型选择和 `permission` 只影响 Agent 自己的行为与内部工具；
+- ACP 会话映射与选项保存在 `database_path` 的 `acp_agent_sessions` 表里，按虚拟房间
+  `room_id` 配置，不再写进 `gateway.toml`。该表列包括 `room_id`、`session_id`、
+  `status`（`active`/`broken`）、`error`、`session_mode` 与 `config_options`（JSON）：
+  - 首次投递且没有会话记录时，适配器调用 `session/new` 并把返回的 `sessionId` 写入记录；
+    之后进程重启或重连时，若已有 `session_id`，适配器调用 `session/load` 续接同一会话。
+  - 若 Agent 未声明 `agentCapabilities.loadSession = true`，或 `session/load` 返回明确 RPC
+    错误（会话不存在/不可恢复），适配器会把记录标为 `broken` 并显式报错，保持原
+    `session_id` 不再投递，不会静默新建会话。确认需要重开时，删除该 `room_id` 的记录后
+    再投递，才会重新 `session/new`。
+  - `session_mode` 可选，值必须是 Agent 声明的 mode（`modes.availableModes`；若服务端只提供
+    `configOptions` 里的 mode 选择项，则按该项校验）。配置了错误或未声明的模式时会报错并
+    断开该会话，不会悄悄回落到 Agent 默认模式。
+  - `config_options` 是 JSON 对象，值为字符串（select）或布尔（boolean），用于覆盖 Agent
+    返回的 `configOptions`。会话建立/恢复时网关会打印
+    `acp session options: modes ...; config [...]`，列出服务端声明的全部选项及其
+    `currentValue`；未在配置里覆盖的项保持服务端当前值。配置里出现的 key 必须被服务端声明，
+    select 值必须在可选项内且类型匹配，否则报错并断开该会话；模型选择项（`model` 或
+    category 为 `model`）会先于其它配置项应用，以兼容切换模型后重设依赖选项的 Agent。
+    `session_mode` 与同一 mode 选择项的 `config_options` 冲突时也会报错。
+  - 目前修改记录后，选项会在下一次新建或恢复会话时生效；当前网关还没有在线修改会话配置的
+    控制接口，也尚未跟踪 Agent 运行中通过 `session/update` 推送的
+    `current_mode_update` / `config_option_update` 来重设已配置选项。
+- ACP 的 mode、`configOptions`、模型选择和 `permission` 只影响 Agent 自己的行为与内部工具；
   它们不改变 CCB 权限判定（Agent 通过 MCP 调 `ccb:*` 仍走 `bootstrap.toml` 配置的权限模式）。
   其中 `permission = "allow"` 会自动同意 Agent 发来的 `session/request_permission`，
   即自动放行 Agent 内部工具的确认请求；需要更保守时用 `session_mode` / `config_options`
-  限制 Agent 能力，或设为 `permission = "reject"`。当前网关尚未跟踪 Agent 运行中通过
-  `session/update` 推送的 `current_mode_update` / `config_option_update` 来重设已配置选项。
+  限制 Agent 能力，或设为 `permission = "reject"`。
 
 ## 配置 `bootstrap.toml`
 

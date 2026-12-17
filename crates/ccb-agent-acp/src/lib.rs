@@ -5,11 +5,16 @@ pub mod acp;
 pub mod adapter;
 pub mod mcp;
 pub mod remote;
+pub mod session;
 
 pub use acp::{
-    AcpConnection, AcpError, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy,
+    AcpConnection, AcpError, InitializeInfo, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy,
     SessionConfigOption, SessionConfigOptionKind, SessionConfigValue, SessionInfo, SessionModes,
 };
 pub use adapter::{AcpAgentAdapter, AgentAdapterConfig, render_delivery};
 pub use mcp::{McpBackend, McpServer};
 pub use remote::RemoteMcpBackend;
+pub use session::{
+    AgentSessionRecord, AgentSessionStatus, AgentSessionStore, MemoryAgentSessionStore,
+    SharedAgentSessionStore,
+};

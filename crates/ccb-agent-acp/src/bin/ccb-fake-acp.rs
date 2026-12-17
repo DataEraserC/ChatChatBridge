@@ -15,7 +15,10 @@ fn main() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut sessions: HashMap<String, SessionState> = HashMap::new();
-    let config_mode_only = std::env::args().any(|arg| arg == "--config-mode-only");
+    let args: Vec<String> = std::env::args().collect();
+    let config_mode_only = args.iter().any(|arg| arg == "--config-mode-only");
+    let load_session = !args.iter().any(|arg| arg == "--no-load-session");
+    let load_fails = args.iter().any(|arg| arg == "--load-fails");
     let mut counter = 0u64;
     let mut next_request_id = 100u64;
     let mut line = String::new();
@@ -51,7 +54,7 @@ fn main() {
                         "id": id,
                         "result": {
                             "protocolVersion": 1,
-                            "agentCapabilities": {},
+                            "agentCapabilities": {"loadSession": load_session},
                             "agentInfo": {"name": "ccb-fake-acp", "version": "0.1.0"},
                             "authMethods": []
                         }
@@ -228,6 +231,8 @@ fn main() {
                         })
                         .unwrap_or_else(|| "config:none".into());
                     json!({"stopReason": summary})
+                } else if text.starts_with("SESSION:") {
+                    json!({"stopReason": format!("session:{session_id}")})
                 } else if let Some(rest) = text.strip_prefix("PERMISSION:") {
                     let _ = rest;
                     next_request_id += 1;
@@ -264,7 +269,59 @@ fn main() {
                     json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 );
             }
-            "session/load" | "session/close" => {
+            "session/load" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if load_fails {
+                    write_frame(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32002, "message": "session not found"}
+                        }),
+                    );
+                    continue;
+                }
+                let servers = params
+                    .get("mcpServers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let state = SessionState {
+                    servers,
+                    legacy_modes: !config_mode_only,
+                    mode: "default".into(),
+                    model: "fast".into(),
+                    permissions: "ask_always".into(),
+                    trace: false,
+                };
+                let config_options = config_options_json(&state);
+                let mut result = json!({"configOptions": config_options});
+                if !config_mode_only {
+                    result["modes"] = json!({
+                        "currentModeId": "default",
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "plan", "name": "Plan"}
+                        ]
+                    });
+                }
+                sessions.insert(session_id, state);
+                write_frame(
+                    &mut out,
+                    json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                );
+            }
+            "session/close" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                sessions.remove(session_id);
                 write_frame(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             other => {

@@ -4,7 +4,7 @@
 //! session/prompt / session/cancel / session/close，以及应答 agent 发来的
 //! `session/request_permission` 与拒绝其它未声明支持的请求（fs/terminal）。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -29,7 +29,7 @@ pub struct SessionModes {
     pub available_modes: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SessionConfigValue {
     Select(String),
@@ -60,6 +60,11 @@ pub struct SessionInfo {
     pub session_id: String,
     pub modes: Option<SessionModes>,
     pub config_options: Vec<SessionConfigOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitializeInfo {
+    pub load_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,7 +269,7 @@ impl AcpConnection {
         let _ = write_frame(&self.stdin, &frame);
     }
 
-    pub fn initialize(&mut self, timeout: Duration) -> Result<Value, AcpError> {
+    pub fn initialize(&mut self, timeout: Duration) -> Result<InitializeInfo, AcpError> {
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -282,7 +287,11 @@ impl AcpConnection {
                 .unwrap_or_else(|| "null".into());
             return Err(AcpError::UnsupportedVersion(theirs));
         }
-        Ok(result)
+        let load_session = result
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(InitializeInfo { load_session })
     }
 
     pub fn session_new(
@@ -294,7 +303,7 @@ impl AcpConnection {
         let servers: Vec<Value> = mcp_servers.iter().map(McpServerSpec::to_json).collect();
         let params = json!({"cwd": cwd, "mcpServers": servers});
         let result = self.request("session/new", params, timeout)?;
-        parse_session_info(&result)
+        parse_session_info(&result, None)
     }
 
     pub fn set_mode(
@@ -345,11 +354,11 @@ impl AcpConnection {
         cwd: &str,
         mcp_servers: &[McpServerSpec],
         timeout: Duration,
-    ) -> Result<(), AcpError> {
+    ) -> Result<SessionInfo, AcpError> {
         let servers: Vec<Value> = mcp_servers.iter().map(McpServerSpec::to_json).collect();
         let params = json!({"sessionId": session_id, "cwd": cwd, "mcpServers": servers});
-        self.request("session/load", params, timeout)?;
-        Ok(())
+        let result = self.request("session/load", params, timeout)?;
+        parse_session_info(&result, Some(session_id))
     }
 
     pub fn prompt(
@@ -401,12 +410,16 @@ impl Drop for AcpConnection {
     }
 }
 
-fn parse_session_info(result: &Value) -> Result<SessionInfo, AcpError> {
+fn parse_session_info(
+    result: &Value,
+    fallback_session_id: Option<&str>,
+) -> Result<SessionInfo, AcpError> {
     let session_id = result
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| AcpError::Protocol("session/new missing sessionId".into()))?;
+        .or_else(|| fallback_session_id.map(str::to_string))
+        .ok_or_else(|| AcpError::Protocol("session response missing sessionId".into()))?;
     let modes = result.get("modes").and_then(Value::as_object).map(|modes| {
         let current_mode_id = modes
             .get("currentModeId")

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -148,11 +148,20 @@ fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
         "message": [{"type": "text", "data": {"text": "hello agent"}}]
     }));
 
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-e2e-{}-{}.sqlite3",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let config_text = format!(
         r#"
 bridge_id = "bridge-e2e"
 poll_interval_ms = 10
 flush_interval_ms = 1000
+database_path = "{db_path}"
 mcp_command = "{mcp_binary}"
 
 [[rooms]]
@@ -176,7 +185,8 @@ initialize_timeout_secs = 10
 session_timeout_secs = 10
 prompt_timeout_secs = 20
 "#,
-        url = server.url
+        url = server.url,
+        db_path = db_path.display()
     );
     let config = GatewayConfig::from_toml_str(&config_text).unwrap();
     let bootstrap = BootstrapConfig::from_toml_str(
@@ -211,4 +221,5 @@ mode = "wide"
 
     gateway.shutdown();
     server.join.join().unwrap();
+    let _ = std::fs::remove_file(&db_path);
 }

@@ -1,11 +1,16 @@
 //! Agent 适配器：把 CCB→agent 的 Delivery 推入一个后台 worker，
 //! worker 持有 ACP 连接并按顺序把内容作为 `session/prompt` 投给 agent。
 //! assistant 文本不回传平台；agent 的动作一律走 MCP 工具面 → Action。
+//!
+//! 虚拟房间 `room_id` 是稳定标识，映射到 ACP 服务端的 `sessionId` 由本适配器
+//! 持久化：没有记录时 `session/new`，有记录时 `session/load` 续接；不可恢复的
+//! 恢复失败会显式报错并标记 broken，不静默新建会话。
 
 use crate::acp::{
     AcpConnection, AcpError, McpServerSpec, PermissionPolicy, SessionConfigOption,
     SessionConfigOptionKind, SessionConfigValue, SessionInfo,
 };
+use crate::session::{AgentSessionRecord, AgentSessionStatus, SharedAgentSessionStore};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -27,8 +32,6 @@ pub struct AgentAdapterConfig {
     pub session_timeout: Duration,
     pub prompt_timeout: Duration,
     pub permission: PermissionPolicy,
-    pub session_mode: Option<String>,
-    pub config_options: BTreeMap<String, SessionConfigValue>,
 }
 
 impl AgentAdapterConfig {
@@ -48,8 +51,6 @@ impl AgentAdapterConfig {
             session_timeout: Duration::from_secs(120),
             prompt_timeout: Duration::from_secs(300),
             permission: PermissionPolicy::Allow,
-            session_mode: None,
-            config_options: BTreeMap::new(),
         }
     }
 }
@@ -69,6 +70,7 @@ pub fn render_delivery(content: &Value) -> String {
 
 struct WorkerState {
     config: AgentAdapterConfig,
+    store: SharedAgentSessionStore,
     connection: Option<AcpConnection>,
     session_id: Option<String>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
@@ -79,16 +81,36 @@ impl WorkerState {
         if self.connection.is_some() && self.session_id.is_some() {
             return Ok(());
         }
+        let mut record = self
+            .store
+            .load(&self.config.room_id)
+            .map_err(|error| {
+                AcpError::Protocol(format!(
+                    "load agent session record for {}: {error}",
+                    self.config.room_id
+                ))
+            })?
+            .unwrap_or_default();
+        if let AgentSessionStatus::Broken { error } = &record.status {
+            return Err(AcpError::Protocol(format!(
+                "agent session {} is broken: {error}; reset the stored session record to create a new session",
+                self.config.room_id
+            )));
+        }
+
         let mut connection = AcpConnection::spawn(
             &self.config.argv,
             self.config.cwd.as_deref(),
             &self.config.envs,
             self.config.permission,
         )?;
-        if let Err(error) = connection.initialize(self.config.initialize_timeout) {
-            connection.stop();
-            return Err(error);
-        }
+        let init = match connection.initialize(self.config.initialize_timeout) {
+            Ok(init) => init,
+            Err(error) => {
+                connection.stop();
+                return Err(error);
+            }
+        };
         let servers: Vec<McpServerSpec> = self.config.mcp_server.clone().into_iter().collect();
         let cwd = match &self.config.cwd {
             Some(cwd) => cwd.to_string_lossy().into_owned(),
@@ -97,22 +119,85 @@ impl WorkerState {
                 .to_string_lossy()
                 .into_owned(),
         };
-        let session = match connection.session_new(&cwd, &servers, self.config.session_timeout) {
-            Ok(session) => session,
-            Err(error) => {
+        let session = if let Some(session_id) = record.session_id.clone() {
+            if !init.load_session {
                 connection.stop();
-                return Err(error);
+                return Err(self.fail_broken(
+                    record,
+                    format!(
+                        "agent does not advertise session/load (loadSession=false) for session {session_id}"
+                    ),
+                ));
             }
+            match connection.session_load(&session_id, &cwd, &servers, self.config.session_timeout)
+            {
+                Ok(session) => {
+                    (self.log)(&format!("acp session loaded {session_id}"));
+                    session
+                }
+                Err(error) => {
+                    connection.stop();
+                    return match error {
+                        AcpError::Rpc { .. } => Err(self.fail_broken(
+                            record,
+                            format!("session/load {session_id} rejected: {error}"),
+                        )),
+                        other => Err(other),
+                    };
+                }
+            }
+        } else {
+            let session = match connection.session_new(&cwd, &servers, self.config.session_timeout)
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    connection.stop();
+                    return Err(error);
+                }
+            };
+            let mut new_record = record.clone();
+            new_record.session_id = Some(session.session_id.clone());
+            if let Err(error) = self.store.save(&self.config.room_id, &new_record) {
+                connection.stop();
+                return Err(AcpError::Protocol(format!(
+                    "persist agent session {}: {error}",
+                    session.session_id
+                )));
+            }
+            record = new_record;
+            (self.log)(&format!("acp session created {}", session.session_id));
+            session
         };
-        if let Err(error) =
-            apply_session_options(&mut connection, &session, &self.config, &self.log)
-        {
+        if let Err(error) = apply_session_options(
+            &mut connection,
+            &session,
+            record.session_mode.as_deref(),
+            &record.config_options,
+            self.config.session_timeout,
+            &self.log,
+        ) {
             connection.stop();
             return Err(error);
         }
         self.connection = Some(connection);
         self.session_id = Some(session.session_id);
         Ok(())
+    }
+
+    fn fail_broken(&self, mut record: AgentSessionRecord, message: String) -> AcpError {
+        (self.log)(&format!(
+            "acp session {} marked broken: {message}",
+            self.config.room_id
+        ));
+        record.status = AgentSessionStatus::Broken {
+            error: message.clone(),
+        };
+        match self.store.save(&self.config.room_id, &record) {
+            Ok(()) => AcpError::Protocol(message),
+            Err(error) => AcpError::Protocol(format!(
+                "{message}; failed to persist broken state: {error}"
+            )),
+        }
     }
 
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
@@ -211,7 +296,9 @@ fn validate_config_value(
 fn apply_session_options(
     connection: &mut AcpConnection,
     session: &SessionInfo,
-    config: &AgentAdapterConfig,
+    session_mode: Option<&str>,
+    configured_options: &BTreeMap<String, SessionConfigValue>,
+    timeout: Duration,
     log: &Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Result<(), AcpError> {
     let modes_summary = session
@@ -231,15 +318,15 @@ fn apply_session_options(
     ));
 
     let mut options = session.config_options.clone();
-    let mut configured = config.config_options.clone();
+    let mut configured = configured_options.clone();
 
-    if let Some(mode) = &config.session_mode {
+    if let Some(mode) = session_mode {
         let mode_option = options.iter().find(|option| is_mode_option(option));
         if let Some(option) = mode_option
             && let Some(existing) = configured.get(&option.id)
         {
             match existing {
-                SessionConfigValue::Select(value) if value == mode => {
+                SessionConfigValue::Select(value) if value.as_str() == mode => {
                     configured.remove(&option.id);
                 }
                 _ => {
@@ -259,17 +346,20 @@ fn apply_session_options(
             if !modes
                 .available_modes
                 .iter()
-                .any(|available| available == mode)
+                .any(|available| available.as_str() == mode)
             {
                 return Err(AcpError::Protocol(format!(
                     "session mode {mode:?} not advertised; available: {}",
                     modes.available_modes.join(", ")
                 )));
             }
-            connection.set_mode(&session.session_id, mode, config.session_timeout)?;
+            connection.set_mode(&session.session_id, mode, timeout)?;
             (log)(&format!("acp session mode set to {mode}"));
         } else if let Some(option) = mode_option {
-            configured.insert(option.id.clone(), SessionConfigValue::Select(mode.clone()));
+            configured.insert(
+                option.id.clone(),
+                SessionConfigValue::Select(mode.to_string()),
+            );
         } else {
             return Err(AcpError::Protocol(format!(
                 "session mode {mode:?} not advertised; agent reports neither modes nor a mode config option"
@@ -305,12 +395,7 @@ fn apply_session_options(
             continue;
         }
         validate_config_value(option, &value)?;
-        options = connection.set_config_option(
-            &session.session_id,
-            &id,
-            &value,
-            config.session_timeout,
-        )?;
+        options = connection.set_config_option(&session.session_id, &id, &value, timeout)?;
         (log)(&format!("acp session config {id}={}", value.describe()));
     }
     Ok(())
@@ -323,16 +408,17 @@ pub struct AcpAgentAdapter {
 }
 
 impl AcpAgentAdapter {
-    pub fn start(config: AgentAdapterConfig) -> Self {
-        Self::start_with_log(config, Arc::new(|_| {}))
+    pub fn start(config: AgentAdapterConfig, store: SharedAgentSessionStore) -> Self {
+        Self::start_with_log(config, store, Arc::new(|_| {}))
     }
 
     pub fn start_with_log(
         config: AgentAdapterConfig,
+        store: SharedAgentSessionStore,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let join = std::thread::spawn(move || worker(config, rx, log));
+        let join = std::thread::spawn(move || worker(config, store, rx, log));
         Self {
             tx: Some(tx),
             join: Some(join),
@@ -377,11 +463,13 @@ impl Drop for AcpAgentAdapter {
 
 fn worker(
     config: AgentAdapterConfig,
+    store: SharedAgentSessionStore,
     rx: Receiver<DeliverRequest>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
 ) {
     let mut state = WorkerState {
         config,
+        store,
         connection: None,
         session_id: None,
         log,
