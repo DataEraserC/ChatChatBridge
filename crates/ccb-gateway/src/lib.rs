@@ -12,7 +12,10 @@ use ccb_extension::approval::approval_command_handler;
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
 use ccb_extension::commands::{CommandEngine, CommandOutcome};
-use ccb_extension::permission::PermissionService;
+use ccb_extension::permission::{PermissionPlugin, PermissionService};
+use ccb_extension::plugin_host::{
+    PluginHandle, PluginProcessConfig, PluginToolExecutor, RemotePermissionPlugin, start_plugin,
+};
 use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_DISPATCH, CCB_SEND, register_builtin_descriptors};
@@ -20,6 +23,7 @@ use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{AdapterToHost, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
+use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
@@ -42,6 +46,8 @@ pub struct GatewayConfig {
     pub merged_rooms: Vec<MergedRoomConfig>,
     #[serde(default)]
     pub adapters: Vec<AdapterProcessConfig>,
+    #[serde(default)]
+    pub plugins: Vec<PluginConfig>,
     #[serde(default)]
     pub mcp_listen: Option<String>,
     #[serde(default = "default_poll_ms")]
@@ -75,6 +81,7 @@ impl Default for GatewayConfig {
             rooms: Vec::new(),
             merged_rooms: Vec::new(),
             adapters: Vec::new(),
+            plugins: Vec::new(),
             mcp_listen: None,
             poll_interval_ms: default_poll_ms(),
             flush_interval_ms: default_flush_ms(),
@@ -122,10 +129,28 @@ pub struct AdapterProcessConfig {
     pub deliver_timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginConfig {
+    pub plugin_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
+}
+
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
     external_adapters: BTreeMap<String, ExternalAdapter>,
+    plugins: BTreeMap<String, PluginHandle>,
     mcp_senders: HashMap<String, String>,
     mcp_listener: TcpListener,
     mcp_endpoint: String,
@@ -235,13 +260,90 @@ impl Gateway {
             }
         }
 
+        let mut plugins = BTreeMap::new();
+        let mut plugin_manifests: BTreeMap<String, PluginManifest> = BTreeMap::new();
+        for plugin_config in &config.plugins {
+            if plugin_config.plugin_id.trim().is_empty() {
+                return Err("plugin plugin_id must not be empty".into());
+            }
+            if plugins.contains_key(&plugin_config.plugin_id) {
+                return Err(format!("duplicate plugin_id {}", plugin_config.plugin_id));
+            }
+            let launch = PluginProcessConfig {
+                plugin_id: plugin_config.plugin_id.clone(),
+                command: plugin_config.command.clone(),
+                args: plugin_config.args.clone(),
+                env: plugin_config.env.clone(),
+                cwd: plugin_config.cwd.clone(),
+                startup_timeout: Duration::from_secs(
+                    plugin_config.startup_timeout_secs.unwrap_or(5),
+                ),
+                request_timeout: Duration::from_secs(
+                    plugin_config.request_timeout_secs.unwrap_or(5),
+                ),
+            };
+            let started = start_plugin(&launch)?;
+            plugin_manifests.insert(plugin_config.plugin_id.clone(), started.manifest);
+            plugins.insert(plugin_config.plugin_id.clone(), started.handle);
+        }
+
         let mut registry = ToolRegistry::new();
         register_builtin_descriptors(&mut registry)
             .map_err(|e| format!("register builtin tools: {e}"))?;
-        let bus = ActionBus::new(registry, PermissionService::from_bootstrap(bootstrap));
+        for (plugin_id, manifest) in &plugin_manifests {
+            let handle = plugins
+                .get(plugin_id)
+                .cloned()
+                .expect("plugin manifest registered with handle");
+            for descriptor in &manifest.tools {
+                registry
+                    .register(
+                        descriptor.clone(),
+                        Box::new(PluginToolExecutor::new(handle.clone())),
+                    )
+                    .map_err(|e| {
+                        format!("register plugin {plugin_id} tool {}: {e}", descriptor.name)
+                    })?;
+            }
+        }
+        let authority_plugin = match bootstrap.permission.mode {
+            PermissionMode::Plugin => {
+                let authority = bootstrap.permission.authority.as_ref().ok_or_else(|| {
+                    "permission.mode=plugin requires permission.authority".to_string()
+                })?;
+                let plugin_id = authority.as_str();
+                let manifest = plugin_manifests.get(plugin_id).ok_or_else(|| {
+                    format!(
+                        "permission authority plugin {plugin_id} is not configured in [[plugins]]"
+                    )
+                })?;
+                if !manifest
+                    .capabilities
+                    .contains(&PluginCapability::Permission)
+                {
+                    return Err(format!(
+                        "permission authority plugin {plugin_id} does not declare permission capability"
+                    ));
+                }
+                let handle = plugins
+                    .get(plugin_id)
+                    .cloned()
+                    .expect("plugin manifest registered with handle");
+                let remote = RemotePermissionPlugin::new(handle);
+                (
+                    PermissionService::with_plugin(
+                        bootstrap.permission.clone(),
+                        Box::new(remote.clone()),
+                    ),
+                    Some(remote),
+                )
+            }
+            _ => (PermissionService::from_bootstrap(bootstrap), None),
+        };
+        let bus = ActionBus::new(registry, authority_plugin.0);
         let mut runtime = Runtime::new(bridge, bus);
 
-        let engine = build_command_engine(&mut runtime, bootstrap)?;
+        let engine = build_command_engine(&mut runtime, bootstrap, authority_plugin.1)?;
 
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
@@ -250,6 +352,7 @@ impl Gateway {
             runtime,
             engine,
             external_adapters,
+            plugins,
             mcp_senders,
             mcp_listener,
             mcp_endpoint,
@@ -298,8 +401,12 @@ impl Gateway {
     pub fn shutdown(self) {
         let Self {
             mut external_adapters,
+            plugins,
             ..
         } = self;
+        for (_, plugin) in &plugins {
+            plugin.shutdown();
+        }
         for (_, adapter) in external_adapters.iter_mut() {
             adapter.shutdown();
         }
@@ -588,6 +695,7 @@ impl Gateway {
 fn build_command_engine(
     runtime: &mut Runtime<SqliteStore>,
     bootstrap: &BootstrapConfig,
+    authority_plugin: Option<RemotePermissionPlugin>,
 ) -> Result<CommandEngine, String> {
     let approvals = runtime.approvals();
     let permission = bootstrap.permission.clone();
@@ -598,9 +706,10 @@ fn build_command_engine(
             approval_command_handler(approvals, move |approval, who| match permission.mode {
                 PermissionMode::Wide => Ok(who == &approval.approver),
                 PermissionMode::Strict => Ok(permission.admins.contains(who)),
-                PermissionMode::Plugin => {
-                    Err("plugin mode authority is not loaded by gateway".into())
-                }
+                PermissionMode::Plugin => match &authority_plugin {
+                    Some(plugin) => plugin.validate_approver(approval, who),
+                    None => Err("plugin mode authority is not loaded by gateway".into()),
+                },
             }),
         )
         .map_err(|e| format!("register /approve: {e}"))?;
@@ -763,6 +872,30 @@ startup_timeout_secs = 3
         assert_eq!(config.adapters[0].command, "/opt/ccb/ccb-adapter-fixture");
         assert_eq!(config.adapters[0].args, ["--adapter-id", "fixture"]);
         assert_eq!(config.adapters[0].startup_timeout_secs, Some(3));
+    }
+
+    #[test]
+    fn config_parses_external_plugins() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+[[plugins]]
+plugin_id = "official.permission"
+command = "/opt/ccb/ccb-plugin-permission"
+args = ["--config", "/opt/ccb/permission.toml"]
+startup_timeout_secs = 3
+request_timeout_secs = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.plugins.len(), 1);
+        assert_eq!(config.plugins[0].plugin_id, "official.permission");
+        assert_eq!(config.plugins[0].command, "/opt/ccb/ccb-plugin-permission");
+        assert_eq!(
+            config.plugins[0].args,
+            ["--config", "/opt/ccb/permission.toml"]
+        );
+        assert_eq!(config.plugins[0].startup_timeout_secs, Some(3));
+        assert_eq!(config.plugins[0].request_timeout_secs, Some(2));
     }
 
     #[test]

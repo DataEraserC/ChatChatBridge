@@ -1,0 +1,16 @@
+[package]
+name = "ccb-plugin-fixture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde_json.workspace = true
+
+[dev-dependencies]
+ccb-extension = { path = "../ccb-extension" }
+
+[[bin]]
+name = "ccb-plugin-fixture"
+path = "src/main.rs"

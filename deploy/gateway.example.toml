@@ -34,3 +34,11 @@ command = "/opt/ccb/ccb-adapter-agent-acp"
 args = ["--config", "/opt/ccb/agent-acp.toml"]
 startup_timeout_secs = 5
 deliver_timeout_secs = 10
+
+# 外部插件进程（独立分发，不需要重编译 ccb-gateway）。
+# [[plugins]]
+# plugin_id = "official.permission"
+# command = "/opt/ccb/ccb-plugin-permission"
+# args = ["--config", "/opt/ccb/permission.toml"]
+# startup_timeout_secs = 5
+# request_timeout_secs = 5

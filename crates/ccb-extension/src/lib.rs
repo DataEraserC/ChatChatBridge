@@ -8,6 +8,7 @@ pub mod dispatch;
 pub mod journal;
 pub mod members;
 pub mod permission;
+pub mod plugin_host;
 pub mod registry;
 pub mod runtime;
 pub mod send;

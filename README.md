@@ -8,6 +8,7 @@
 - `ccb-adapter-onebot`：OneBot 11 WebSocket 适配器（独立进程，走 `adapter_wire`）。
 - `ccb-adapter-agent-acp`：通用 ACP Agent 适配器（独立进程，走 `adapter_wire`）与 MCP stdio 工具面。
 - `ccb-adapter-fixture`：测试用外部适配器进程，验证 stdio 适配器协议与宿主。
+- `ccb-plugin-fixture`：测试用外部插件进程，验证插件 stdio 协议与宿主。
 - `ccb-gateway`：组合以上部分的网关进程。
 
 ## 构建与测试

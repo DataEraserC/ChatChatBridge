@@ -1,9 +1,19 @@
 use crate::error::ContractViolation;
 use crate::ids::PluginId;
+use crate::room::SenderRef;
 use crate::tool::ToolDescriptor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+/// 权限插件在 `ccb:request_approval` 时返回的审批策略。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ApprovalPolicy {
+    Reject,
+    Pending { approver: SenderRef },
+    AutoApprove,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

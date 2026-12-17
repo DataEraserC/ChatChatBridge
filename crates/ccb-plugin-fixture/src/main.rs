@@ -1,0 +1,267 @@
+//! 测试用外部插件进程：声明 Permission + Tool 能力，按协议响应宿主请求。
+
+use ccb_proto::ids::PluginId;
+use ccb_proto::permission::Verdict;
+use ccb_proto::plugin::{ApprovalPolicy, PluginCapability, PluginManifest, PluginTransport};
+use ccb_proto::plugin_wire::{HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost};
+use ccb_proto::tool::{ToolDescriptor, ToolLayer};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+
+struct Args {
+    plugin_id: String,
+    deny_tools: BTreeSet<String>,
+    approval_policy: ApprovalPolicy,
+    fail_evaluate: bool,
+    wire_version: u32,
+    capture: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut plugin_id = "official.permission".to_string();
+    let mut deny_tools = BTreeSet::new();
+    let mut approval_kind = "reject".to_string();
+    let mut approver_room = "qq:group/9001".to_string();
+    let mut approver_sender = "admin".to_string();
+    let mut fail_evaluate = false;
+    let mut wire_version = PLUGIN_WIRE_VERSION;
+    let mut capture = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
+        match arg.as_str() {
+            "--plugin-id" => plugin_id = next()?,
+            "--deny-tools" => {
+                deny_tools = next()?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            "--approval-policy" => approval_kind = next()?,
+            "--approver-room" => approver_room = next()?,
+            "--approver-sender" => approver_sender = next()?,
+            "--fail-evaluate" => fail_evaluate = true,
+            "--wire-version" => {
+                wire_version = next()?
+                    .parse::<u32>()
+                    .map_err(|error| format!("invalid --wire-version: {error}"))?;
+            }
+            "--capture" => capture = Some(next()?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let approval_policy = match approval_kind.as_str() {
+        "reject" => ApprovalPolicy::Reject,
+        "auto" => ApprovalPolicy::AutoApprove,
+        "pending" => ApprovalPolicy::Pending {
+            approver: ccb_proto::room::SenderRef::new(
+                ccb_proto::ids::RoomId::new(approver_room),
+                ccb_proto::ids::SenderId::new(approver_sender),
+            ),
+        },
+        other => return Err(format!("unknown --approval-policy {other}")),
+    };
+    Ok(Args {
+        plugin_id,
+        deny_tools,
+        approval_policy,
+        fail_evaluate,
+        wire_version,
+        capture,
+    })
+}
+
+fn send(out: &mut impl Write, message: &PluginToHost) -> io::Result<()> {
+    let line = serde_json::to_string(message)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+fn append_capture(path: &Option<String>, value: serde_json::Value) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("open capture {path}: {error}"))?;
+    writeln!(file, "{value}").map_err(|error| format!("write capture {path}: {error}"))?;
+    file.flush()
+        .map_err(|error| format!("flush capture {path}: {error}"))
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("ccb-plugin-fixture: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let plugin_id = PluginId::new(args.plugin_id);
+    let manifest = PluginManifest {
+        id: plugin_id.clone(),
+        name: "CCB fixture plugin".into(),
+        version: "0.1.0".into(),
+        capabilities: [PluginCapability::Permission, PluginCapability::Tool]
+            .into_iter()
+            .collect(),
+        transport: PluginTransport::StdioJson,
+        tools: vec![ToolDescriptor {
+            name: "fixture:echo".into(),
+            plugin_id,
+            layer: ToolLayer::Curated,
+            class_a_f: ccb_proto::permission::ToolClass::A,
+            permission_chars: Default::default(),
+            input_schema: json!({"type": "object"}),
+            execution: json!({"kind": "plugin"}),
+        }],
+        config_schema: None,
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    send(
+        &mut writer,
+        &PluginToHost::Manifest {
+            version: args.wire_version,
+            manifest,
+        },
+    )
+    .map_err(|error| format!("send manifest: {error}"))?;
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read host message: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let message: HostToPlugin = serde_json::from_str(trimmed)
+            .map_err(|error| format!("decode host message {trimmed}: {error}"))?;
+        match message {
+            HostToPlugin::EvaluatePermission {
+                request_id,
+                request,
+            } => {
+                let result = if args.fail_evaluate {
+                    PluginResult::Err {
+                        error: "scripted evaluate failure".into(),
+                    }
+                } else {
+                    let verdict = if args.deny_tools.contains(&request.tool) {
+                        Verdict::Deny
+                    } else {
+                        Verdict::Allow
+                    };
+                    append_capture(
+                        &args.capture,
+                        json!({
+                            "op": "evaluate",
+                            "tool": request.tool,
+                            "verdict": verdict,
+                        }),
+                    )?;
+                    PluginResult::Ok { value: verdict }
+                };
+                send(
+                    &mut writer,
+                    &PluginToHost::EvaluatePermissionResult { request_id, result },
+                )
+                .map_err(|error| format!("send evaluate result: {error}"))?;
+            }
+            HostToPlugin::RequestApproval {
+                request_id,
+                request,
+            } => {
+                let result = if args.fail_evaluate {
+                    PluginResult::Err {
+                        error: "scripted approval failure".into(),
+                    }
+                } else {
+                    append_capture(
+                        &args.capture,
+                        json!({
+                            "op": "request_approval",
+                            "tool": request.tool,
+                        }),
+                    )?;
+                    PluginResult::Ok {
+                        value: args.approval_policy.clone(),
+                    }
+                };
+                send(
+                    &mut writer,
+                    &PluginToHost::RequestApprovalResult { request_id, result },
+                )
+                .map_err(|error| format!("send approval result: {error}"))?;
+            }
+            HostToPlugin::ValidateApprover {
+                request_id,
+                approval,
+                approver,
+            } => {
+                let result = if args.fail_evaluate {
+                    PluginResult::Err {
+                        error: "scripted approver failure".into(),
+                    }
+                } else {
+                    append_capture(
+                        &args.capture,
+                        json!({
+                            "op": "validate_approver",
+                            "approval_id": approval.id,
+                            "approver": approver,
+                        }),
+                    )?;
+                    PluginResult::Ok {
+                        value: approver == approval.approver,
+                    }
+                };
+                send(
+                    &mut writer,
+                    &PluginToHost::ValidateApproverResult { request_id, result },
+                )
+                .map_err(|error| format!("send approver result: {error}"))?;
+            }
+            HostToPlugin::CallTool { request_id, action } => {
+                let result = if action.action_type == "fixture:echo" {
+                    append_capture(
+                        &args.capture,
+                        json!({
+                            "op": "call_tool",
+                            "tool": action.action_type,
+                        }),
+                    )?;
+                    PluginResult::Ok { value: action.args }
+                } else {
+                    PluginResult::Err {
+                        error: format!("unknown tool {}", action.action_type),
+                    }
+                };
+                send(
+                    &mut writer,
+                    &PluginToHost::CallToolResult { request_id, result },
+                )
+                .map_err(|error| format!("send call_tool result: {error}"))?;
+            }
+            HostToPlugin::Shutdown => break,
+        }
+    }
+    Ok(())
+}

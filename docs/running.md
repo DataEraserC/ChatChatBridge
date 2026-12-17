@@ -27,6 +27,13 @@
    `CCB_MCP_ENDPOINT` / `CCB_MCP_TOKEN` / `CCB_AGENT_ROOM_ID` / `CCB_AGENT_SENDER_ID`
    传给 Agent 的 `ccb-mcp-stdio`。Agent 调 `tools/list`、`tools/call` 时，
    网关按适配器注册的绑定校验 `room_id` / `sender_id`，再执行 `ccb:*` 工具。
+4. **外部插件进程**：网关通过 `[[plugins]]` 拉起独立的插件进程，协议为 stdio
+   行分隔 JSON（`ccb_proto::plugin_wire`，`PLUGIN_WIRE_VERSION = 1`）。插件启动后的
+   第一条有效消息必须是 `manifest`；`permission.mode = "plugin"` 时，网关把
+   `permission.authority` 指向的插件作为权限权威，判定、审批策略和批准人实时校验
+   都转发给该进程。声明 `tool` 能力的插件会在 manifest 里列出工具，网关登记进
+   统一 Tool Registry，工具调用时转发给插件执行。权限插件崩溃、超时或返回错误时
+   判定回落 `strict` 并使 pending 审批失效；当前不会自动重启插件进程。
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。新增平台适配器或 Agent 适配器
@@ -63,6 +70,7 @@ schema，目录不存在时启动会自动创建。
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与适配器进程的 `adapter_id` 一致）、可选 `capabilities` |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[[adapters]]` | 外部适配器子进程：`adapter_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`deliver_timeout_secs`（默认 10） |
+| `[[plugins]]` | 外部插件子进程：`plugin_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`request_timeout_secs`（默认 5） |
 
 ### 外部适配器进程
 
@@ -79,6 +87,22 @@ schema，目录不存在时启动会自动创建。
   例如 `qq:group/<group-id>`。
 - ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
   一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
+
+### 配置 `[[plugins]]`
+
+外部插件是独立分发的进程，新增或替换插件不需要修改或重编译 `ccb-gateway`。
+`plugin_id` 必须与插件在 `manifest` 里声明的 `id` 一致且不能重复。
+
+- 权限插件：`bootstrap.toml` 的 `permission.mode = "plugin"` 要求
+  `permission.authority` 指向已配置的 `[[plugins]]` 项，且该插件 manifest 声明
+  `permission` 能力；插件负责 `evaluate`、`request_approval` 与
+  `validate_approver`（`/approve` 实时校验）。插件在运行中不可用时按
+  `fallback = "strict"` 回落并令 pending 审批失效。
+- 工具插件：manifest 声明 `tool` 能力并列出 `tools`；网关把描述符登记进
+  Tool Registry，调用时通过 `call_tool` 转发给插件进程。当前不支持插件注册
+  自定义指令拦截器、`alert`/`config_page` 能力与插件热重启。
+- 测试用外部插件见 `ccb-plugin-fixture`；插件 manifest 校验、权限与工具调用
+  由 `cargo test --offline -p ccb-plugin-fixture` 覆盖。
 
 ### 配置 `agent-acp.toml`
 

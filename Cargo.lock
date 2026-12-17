@@ -80,6 +80,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-plugin-fixture"
+version = "0.1.0"
+dependencies = [
+ "ccb-extension",
+ "ccb-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ccb-proto"
 version = "0.1.0"
 dependencies = [

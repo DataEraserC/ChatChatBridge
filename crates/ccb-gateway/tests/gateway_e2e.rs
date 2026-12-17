@@ -216,6 +216,7 @@ fn fake_onebot(event: Value) -> FakeOneBot {
 fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
     let onebot_bin = debug_binary("ccb-adapter-onebot");
     let acp_adapter_bin = debug_binary("ccb-adapter-agent-acp");
+    let plugin_bin = debug_binary("ccb-plugin-fixture");
     let fake_acp = debug_binary("ccb-fake-acp");
     let mcp_binary = debug_binary("ccb-mcp-stdio");
     let server = fake_onebot(json!({
@@ -242,6 +243,10 @@ fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
     ));
     let agent_config_path = std::env::temp_dir().join(format!(
         "ccb-gateway-e2e-agent-{}-{nonce}.toml",
+        std::process::id()
+    ));
+    let plugin_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-e2e-plugin-{}-{nonce}.jsonl",
         std::process::id()
     ));
     let agent_config = format!(
@@ -288,23 +293,41 @@ command = "{acp_adapter_bin}"
 args = ["--config", "{agent_config_path}"]
 startup_timeout_secs = 5
 deliver_timeout_secs = 5
+
+[[plugins]]
+plugin_id = "official.permission"
+command = "{plugin_bin}"
+args = ["--plugin-id", "official.permission", "--capture", "{plugin_capture}"]
+startup_timeout_secs = 5
+request_timeout_secs = 5
 "#,
         url = server.url,
         onebot_bin = onebot_bin,
         acp_adapter_bin = acp_adapter_bin,
         agent_config_path = agent_config_path.display(),
+        plugin_bin = plugin_bin,
+        plugin_capture = plugin_capture.display(),
         db_path = db_path.display(),
     );
     let config = GatewayConfig::from_toml_str(&config_text).unwrap();
     let bootstrap = BootstrapConfig::from_toml_str(
         r#"
 [permission]
-mode = "wide"
+mode = "plugin"
+authority = "official.permission"
 "#,
     )
     .unwrap();
 
     let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    assert!(
+        gateway
+            .runtime()
+            .bus()
+            .registry()
+            .get("fixture:echo")
+            .is_some()
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     let action = loop {
         gateway.tick(Duration::from_millis(20)).unwrap();
@@ -325,12 +348,24 @@ mode = "wide"
         action["params"]["message"],
         json!([{"type": "text", "data": {"text": "hello agent"}}])
     );
+    let capture = std::fs::read_to_string(&plugin_capture).unwrap();
+    let entries: Vec<Value> = capture
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["op"] == "evaluate" && entry["tool"] == "ccb:send"),
+        "{capture}"
+    );
 
     gateway.shutdown();
     server.join.join().unwrap();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&agent_sessions_path);
     let _ = std::fs::remove_file(&agent_config_path);
+    let _ = std::fs::remove_file(&plugin_capture);
 }
 
 #[test]

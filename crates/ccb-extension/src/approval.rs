@@ -20,13 +20,7 @@ pub fn new_approval_handle() -> ApprovalHandle {
     Rc::new(RefCell::new(ApprovalStore::new()))
 }
 
-/// 插件在 `ccb:request_approval` 时返回的审批策略。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApprovalPolicy {
-    Reject,
-    Pending { approver: SenderRef },
-    AutoApprove,
-}
+pub use ccb_proto::plugin::ApprovalPolicy;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingRequest {
