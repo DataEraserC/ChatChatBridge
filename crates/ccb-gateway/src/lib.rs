@@ -424,27 +424,34 @@ impl Gateway {
                 .unwrap_or_default();
             for event in events {
                 match parse_event(&event, &account) {
-                    Ok(Some(parsed)) => match self
-                        .runtime
-                        .ingest_with_commands(&self.engine, parsed.envelope)
-                    {
-                        Ok(outcome) => {
-                            if let Some(CommandOutcome::Failed { command, error }) =
-                                outcome.command.command
-                            {
+                    Ok(Some(parsed)) => {
+                        let log_room = parsed.envelope.room_id.clone();
+                        let log_sender = parsed.envelope.sender_id.clone();
+                        eprintln!(
+                            "ccb-gateway: inbound onebot room={log_room} sender={log_sender}"
+                        );
+                        match self
+                            .runtime
+                            .ingest_with_commands(&self.engine, parsed.envelope)
+                        {
+                            Ok(outcome) => {
+                                if let Some(CommandOutcome::Failed { command, error }) =
+                                    outcome.command.command
+                                {
+                                    eprintln!(
+                                        "ccb-gateway: command /{command} failed: {:?} {}",
+                                        error.code, error.message
+                                    );
+                                }
+                            }
+                            Err(error) => {
                                 eprintln!(
-                                    "ccb-gateway: command /{command} failed: {:?} {}",
+                                    "ccb-gateway: ingest failed: {:?} {}",
                                     error.code, error.message
                                 );
                             }
                         }
-                        Err(error) => {
-                            eprintln!(
-                                "ccb-gateway: ingest failed: {:?} {}",
-                                error.code, error.message
-                            );
-                        }
-                    },
+                    }
                     Ok(None) => {}
                     Err(error) => eprintln!("ccb-gateway: bad onebot event: {error}"),
                 }
@@ -623,7 +630,7 @@ impl Gateway {
             permission_chars: Default::default(),
             status: ActionStatus::Pending,
         };
-        match self.runtime.call_tool(action) {
+        let outcome = match self.runtime.call_tool(action) {
             ActionResult::Succeeded { value } => json!({"ok": true, "value": value}),
             ActionResult::Denied { request_id } => json!({
                 "ok": false,
@@ -635,7 +642,10 @@ impl Gateway {
                 "code": serde_json::to_value(code).unwrap_or(Value::Null),
                 "message": message
             }),
-        }
+        };
+        let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        eprintln!("ccb-gateway: mcp call {name} from {room_id}/{sender_id} ok={ok}");
+        outcome
     }
 
     fn flush_outbox(&mut self) {
