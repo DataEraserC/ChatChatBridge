@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "ccb-core"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ccb-proto"
 version = "0.1.0"
 dependencies = [

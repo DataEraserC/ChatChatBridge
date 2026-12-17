@@ -1,5 +1,4 @@
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
 use ccb_proto::permission::{PermissionChars, ToolClass};
 use ccb_proto::plugin::{PluginCapability, PluginManifest, PluginTransport};

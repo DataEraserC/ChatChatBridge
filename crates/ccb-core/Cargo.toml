@@ -1,0 +1,11 @@
+[package]
+name = "ccb-core"
+description = "CCB base layer: rooms, merged rooms, canonical messages, deliveries, outbox (P1)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde.workspace = true
+serde_json.workspace = true

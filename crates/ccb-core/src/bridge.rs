@@ -1,0 +1,228 @@
+use crate::broadcast::plan_broadcast;
+use crate::error::CoreError;
+use crate::render::Renderer;
+use crate::repository::Repository;
+use ccb_proto::error::ErrorCode;
+use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
+use ccb_proto::message::{Delivery, DeliveryStatus, Message};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FlushReport {
+    pub attempted: usize,
+    pub sent: usize,
+    pub failed: usize,
+    pub unknown: usize,
+    /// 仍为 Pending、下次可重试（可重试失败或端口可重试错误）。
+    pub pending_retry: usize,
+}
+
+pub struct Bridge<R: Repository> {
+    bridge_id: String,
+    repo: R,
+    renderer: Box<dyn Renderer>,
+    next_id: u64,
+}
+
+impl<R: Repository> Bridge<R> {
+    pub fn new(bridge_id: impl Into<String>, repo: R, renderer: Box<dyn Renderer>) -> Self {
+        Self {
+            bridge_id: bridge_id.into(),
+            repo,
+            renderer,
+            next_id: 0,
+        }
+    }
+
+    pub fn bridge_id(&self) -> &str {
+        &self.bridge_id
+    }
+
+    pub fn repository(&self) -> &R {
+        &self.repo
+    }
+
+    pub fn repository_mut(&mut self) -> &mut R {
+        &mut self.repo
+    }
+
+    pub fn register_room(&mut self, room: Room) {
+        self.repo.upsert_room(room);
+    }
+
+    pub fn register_merged_room(&mut self, merged: MergedRoom) {
+        self.repo.put_merged_room(merged);
+    }
+
+    pub fn link_room(
+        &mut self,
+        merged_room_id: MergedRoomId,
+        room_id: RoomId,
+    ) -> Result<(), CoreError> {
+        self.repo
+            .add_membership(MergedRoomMembership {
+                merged_room_id,
+                room_id,
+            })
+            .map_err(|e| CoreError::new(ErrorCode::InvalidArgument, e.to_string()))
+    }
+
+    /// 入站消息：落 canonical Message、按 origin_room 投影并创建投递。
+    /// Delivery 不是 Message，不会触发二次广播。
+    pub fn ingest(&mut self, envelope: InboundEnvelope) -> Result<IngestOutcome, CoreError> {
+        if envelope.origin_bridge_id.as_deref() == Some(self.bridge_id.as_str())
+            || self
+                .repo
+                .delivery_by_native_id(&envelope.room_id, &envelope.native_message_id)
+                .is_some()
+        {
+            return Ok(IngestOutcome::IgnoredEcho);
+        }
+
+        let room = self.repo.get_room(&envelope.room_id).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown room {}", envelope.room_id),
+            )
+        })?;
+
+        if let Some(message_id) = self
+            .repo
+            .message_by_native(&room.id, &envelope.native_message_id)
+        {
+            return Ok(IngestOutcome::Duplicate { message_id });
+        }
+
+        self.next_id += 1;
+        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let reply_to = envelope
+            .reply_to_native_id
+            .as_deref()
+            .and_then(|native| self.repo.message_by_native(&room.id, native));
+        let message = Message {
+            id: message_id,
+            origin_room_id: room.id.clone(),
+            speaker: envelope.sender_id.to_string(),
+            content: envelope.content,
+            reply_to,
+            origin_bridge_id: envelope.origin_bridge_id.clone(),
+            native_message_id: Some(envelope.native_message_id),
+        };
+        self.repo
+            .insert_message(message.clone())
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+
+        let origin_memberships = self.repo.memberships_for_room(&room.id);
+        let plan = plan_broadcast(&room.id, &origin_memberships, |merged| {
+            self.repo.rooms_in_merged_room(merged)
+        });
+
+        for merged_room_id in &plan.projection_merged_rooms {
+            self.repo
+                .append_projection(merged_room_id.clone(), message.id.clone());
+        }
+
+        for target_room_id in &plan.target_rooms {
+            let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::TargetNotFound,
+                    format!("membership points to missing room {target_room_id}"),
+                )
+            })?;
+            let rendered = self.renderer.render(&message, &target_room);
+            let delivery = Delivery {
+                message_id: message.id.clone(),
+                target_room_id: target_room.id,
+                status: DeliveryStatus::Pending,
+                native_id: None,
+                error: None,
+                rendered_content: Some(rendered),
+            };
+            self.repo.insert_delivery(delivery);
+        }
+
+        Ok(IngestOutcome::Accepted {
+            message_id: message.id,
+        })
+    }
+
+    /// 处理 outbox 里所有 Pending 投递。重试复用已存的 `rendered_content` 快照；
+    /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
+    pub fn flush_outbox<F>(&mut self, mut deliver: F) -> Result<FlushReport, CoreError>
+    where
+        F: FnMut(&AdapterId, DeliverRequest) -> Result<DeliverOutcome, PortError>,
+    {
+        let pending: Vec<Delivery> = self
+            .repo
+            .all_deliveries()
+            .into_iter()
+            .filter(|d| d.status == DeliveryStatus::Pending)
+            .collect();
+        let mut report = FlushReport::default();
+
+        for mut delivery in pending {
+            let room = self
+                .repo
+                .get_room(&delivery.target_room_id)
+                .ok_or_else(|| {
+                    CoreError::new(
+                        ErrorCode::TargetNotFound,
+                        format!("delivery target room {} missing", delivery.target_room_id),
+                    )
+                })?;
+            let rendered_content = match &delivery.rendered_content {
+                Some(value) => value.clone(),
+                None => self
+                    .repo
+                    .get_message(&delivery.message_id)
+                    .map(|m| m.content)
+                    .unwrap_or(Value::Null),
+            };
+            let request = DeliverRequest {
+                message_id: delivery.message_id.clone(),
+                target_room_id: delivery.target_room_id.clone(),
+                rendered_content,
+            };
+            report.attempted += 1;
+
+            match deliver(&room.adapter_id, request) {
+                Ok(DeliverOutcome::Sent { native_id }) => {
+                    delivery.status = DeliveryStatus::Sent;
+                    delivery.native_id = Some(native_id);
+                    delivery.error = None;
+                    report.sent += 1;
+                }
+                Ok(DeliverOutcome::Failed { error, retryable }) => {
+                    delivery.error = Some(error);
+                    if retryable {
+                        delivery.status = DeliveryStatus::Pending;
+                        report.pending_retry += 1;
+                    } else {
+                        delivery.status = DeliveryStatus::Failed;
+                        report.failed += 1;
+                    }
+                }
+                Ok(DeliverOutcome::Unknown { error }) => {
+                    delivery.status = DeliveryStatus::Unknown;
+                    delivery.error = error;
+                    report.unknown += 1;
+                }
+                Err(port_error) => {
+                    delivery.error = Some(port_error.message);
+                    if port_error.retryable {
+                        delivery.status = DeliveryStatus::Pending;
+                        report.pending_retry += 1;
+                    } else {
+                        delivery.status = DeliveryStatus::Failed;
+                        report.failed += 1;
+                    }
+                }
+            }
+            self.repo.put_delivery(delivery);
+        }
+
+        Ok(report)
+    }
+}
