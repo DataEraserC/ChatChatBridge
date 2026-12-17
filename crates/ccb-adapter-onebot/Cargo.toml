@@ -8,3 +8,7 @@ license.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 ccb-proto = { path = "../ccb-proto" }
+
+[[bin]]
+name = "ccb-adapter-onebot"
+path = "src/main.rs"

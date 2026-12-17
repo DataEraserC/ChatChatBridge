@@ -1,0 +1,347 @@
+use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::ids::{MessageId, RoomId};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+fn server_send_text(stream: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let mut frame = vec![0x81];
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).unwrap();
+    stream.flush().unwrap();
+}
+
+fn server_read_text(stream: &mut TcpStream) -> String {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).unwrap();
+    let masked = header[1] & 0x80 != 0;
+    let len = match header[1] & 0x7f {
+        126 => {
+            let mut b = [0u8; 2];
+            stream.read_exact(&mut b).unwrap();
+            u16::from_be_bytes(b) as usize
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            stream.read_exact(&mut b).unwrap();
+            u64::from_be_bytes(b) as usize
+        }
+        n => n as usize,
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).unwrap();
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    if let Some(mask) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    String::from_utf8(payload).unwrap()
+}
+
+struct ChildIo {
+    child: Child,
+    stdin: ChildStdin,
+    messages: mpsc::Receiver<AdapterToHost>,
+}
+
+impl ChildIo {
+    fn spawn(url: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-onebot"))
+            .args([
+                "--adapter-id",
+                "qq-test",
+                "--account",
+                "qq",
+                "--url",
+                url,
+                "--rooms",
+                "qq:group/123,qq:private/42",
+            ])
+            .env("CCB_ONEBOT_TOKEN", "secret-token")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<AdapterToHost>(trimmed) {
+                            Ok(message) => {
+                                if tx.send(message).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => panic!("invalid adapter message {trimmed}: {error}"),
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            messages: rx,
+        }
+    }
+
+    fn send(&mut self, message: &HostToAdapter) {
+        writeln!(self.stdin, "{}", serde_json::to_string(message).unwrap()).unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn recv(&self) -> AdapterToHost {
+        self.messages
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for adapter message")
+    }
+}
+
+impl Drop for ChildIo {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn standalone_onebot_process_registers_ingests_and_delivers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server_tx, server_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer secret-token"),
+            "{request}"
+        );
+        let key = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap();
+        let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        server_send_text(
+            &mut stream,
+            &json!({
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 123,
+                "user_id": 456,
+                "self_id": 999,
+                "message_id": 77,
+                "message": [{"type": "text", "data": {"text": "hello process"}}]
+            })
+            .to_string(),
+        );
+        let action: Value = serde_json::from_str(&server_read_text(&mut stream)).unwrap();
+        let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9001}});
+        if let Some(echo) = action.get("echo") {
+            reply["echo"] = echo.clone();
+        }
+        server_send_text(&mut stream, &reply.to_string());
+        let _ = server_tx.send(action);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let mut io = ChildIo::spawn(&format!("ws://127.0.0.1:{port}/"));
+
+    let register = io.recv();
+    match register {
+        AdapterToHost::Register {
+            version,
+            adapter_id,
+            rooms,
+        } => {
+            assert_eq!(version, ADAPTER_WIRE_VERSION);
+            assert_eq!(adapter_id.as_str(), "qq-test");
+            let room_ids: Vec<_> = rooms.iter().map(|room| room.id.as_str()).collect();
+            assert_eq!(room_ids, ["qq:group/123", "qq:private/42"]);
+        }
+        other => panic!("expected register, got {other:?}"),
+    }
+
+    let ingest = io.recv();
+    match ingest {
+        AdapterToHost::Ingest { envelope, .. } => {
+            assert_eq!(envelope.room_id.as_str(), "qq:group/123");
+            assert_eq!(envelope.sender_id.as_str(), "456");
+            assert_eq!(envelope.content["text"], "hello process");
+        }
+        other => panic!("expected ingest, got {other:?}"),
+    }
+
+    io.send(&HostToAdapter::Deliver {
+        request_id: 10,
+        request: DeliverRequest {
+            message_id: MessageId::new("m1"),
+            target_room_id: RoomId::new("qq:group/123"),
+            rendered_content: json!({"text": "hello group"}),
+        },
+    });
+    let result = io.recv();
+    match result {
+        AdapterToHost::DeliverResult { request_id, result } => {
+            assert_eq!(request_id, 10);
+            assert_eq!(
+                result,
+                WireResult::Ok {
+                    value: DeliverOutcome::Sent {
+                        native_id: "9001".into()
+                    }
+                }
+            );
+        }
+        other => panic!("expected deliver result, got {other:?}"),
+    }
+
+    let action = server_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action["action"], "send_group_msg");
+    assert_eq!(action["params"]["group_id"], "123");
+    assert_eq!(
+        action["params"]["message"],
+        json!([{"type": "text", "data": {"text": "hello group"}}])
+    );
+
+    io.send(&HostToAdapter::Shutdown);
+    let status = io.child.wait().unwrap();
+    assert!(status.success());
+    server.join().unwrap();
+}

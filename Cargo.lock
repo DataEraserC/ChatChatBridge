@@ -70,7 +70,6 @@ name = "ccb-gateway"
 version = "0.1.0"
 dependencies = [
  "ccb-adapter-agent-acp",
- "ccb-adapter-onebot",
  "ccb-core",
  "ccb-extension",
  "ccb-proto",

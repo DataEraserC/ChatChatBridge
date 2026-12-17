@@ -16,12 +16,18 @@ adapter_id = "qq"
 id = "qq-agent-room"
 rooms = ["qq:group/<group-id>", "agent:doubao/room-1"]
 
-[onebot]
-url = "ws://127.0.0.1:<onebot-ws-port>/"
-account = "qq"
+[[adapters]]
 adapter_id = "qq"
-token = "<onebot-token>"
-send_timeout_ms = 10000
+command = "/opt/ccb/ccb-adapter-onebot"
+args = [
+  "--adapter-id", "qq",
+  "--account", "qq",
+  "--url", "ws://127.0.0.1:<onebot-ws-port>/",
+  "--rooms", "qq:group/<group-id>"
+]
+env = { CCB_ONEBOT_TOKEN = "<onebot-token>" }
+startup_timeout_secs = 5
+deliver_timeout_secs = 15
 
 [[agents]]
 adapter_id = "doubao"
@@ -37,7 +43,7 @@ prompt_timeout_secs = 300
 # 它们由 agent 适配器保存在 agent_sessions_path 的 acp_agent_sessions 表中，
 # 按虚拟房间 room_id 配置，与 core 的 database_path 物理分离。
 
-# 外部适配器进程（通用入口；当前 [onebot]/[[agents]] 仍为内嵌实现）
+# 外部适配器进程（通用入口；当前 [[agents]] 仍为内嵌实现）
 # [[adapters]]
 # adapter_id = "fixture"
 # command = "/opt/ccb/ccb-adapter-fixture"

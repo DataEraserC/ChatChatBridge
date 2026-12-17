@@ -8,11 +8,13 @@
 
 一个网关进程包含三部分：
 
-1. **OneBot 11 适配器**：用机器人账号连接 OneBot WebSocket 服务，
+1. **OneBot 11 适配器进程**：网关通过 `[[adapters]]` 拉起独立的
+   `ccb-adapter-onebot` 子进程，它用桥接账号连接 OneBot WebSocket 服务，
    收群聊/私聊事件，并通过同一连接发送 `send_group_msg` / `send_private_msg`。
    房间 ID 形如 `<account>:group/<群号>` 或 `<account>:private/<用户号>`；
    `account` 与 `adapter_id` 默认都是 `qq`。
 2. **ACP Agent 适配器**：按 `[[agents]]` 启动 ACP Agent 子进程
+   （当前仍由网关内嵌实现，后续迁到独立进程）
    （JSON-RPC 2.0 over stdio，`protocolVersion = 1`），
    在 `session/new` 时把本地 MCP 工具面注入给 Agent，并向其推送房间投递。
 3. **MCP 回连入口**：网关在 `127.0.0.1` 监听一个临时端口，生成一次性随机 token，
@@ -33,9 +35,9 @@ schema，目录不存在时启动会自动创建。
 
 在 OneBot 实现（如 SnowLuma）里准备两个账号时，推荐分工：
 
-- **桥接账号**：网关以它连接 OneBot WebSocket；它负责接收群消息，并在投递时以它的
-  身份向群发送消息。网关配置中的 `onebot.account`、`onebot.url`、`onebot.token`
-  要对应这个账号。
+- **桥接账号**：`ccb-adapter-onebot` 以它连接 OneBot WebSocket；它负责接收群消息，
+  并在投递时以它的身份向群发送消息。`[[adapters]]` 中传给 `ccb-adapter-onebot` 的
+  `--account`、`--url` 与 `CCB_ONEBOT_TOKEN` 要对应这个账号。
 - **测试发送账号**（可选）：用于模拟另一个群成员发消息，可走该账号的 HTTP API 发送。
 
 同一账号的 OneBot WebSocket 会话同时只给一个网关进程使用；重启前先停掉旧进程，
@@ -54,11 +56,10 @@ schema，目录不存在时启动会自动创建。
 | `agent_sessions_path` | ACP 适配器会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
 | `mcp_command` | 注入给 Agent 的 `ccb-mcp-stdio` 可执行文件路径；缺省时在网关二进制同目录或上一层目录查找 |
-| `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与 `onebot.adapter_id` 一致）、可选 `capabilities` |
+| `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与适配器进程的 `adapter_id` 一致）、可选 `capabilities` |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
-| `[onebot]` | `url`（WS 地址，如 `ws://127.0.0.1:<port>/`）、`account`、`adapter_id`、`token`、`send_timeout_ms` |
-| `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、初始化/会话/提示超时秒数；ACP 会话选项在数据库中配置 |
 | `[[adapters]]` | 外部适配器子进程：`adapter_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`deliver_timeout_secs`（默认 10） |
+| `[[agents]]` | 一个 ACP Agent（当前内嵌实现）：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、初始化/会话/提示超时秒数；ACP 会话选项在数据库中配置 |
 
 ### 外部适配器进程
 
@@ -67,8 +68,13 @@ schema，目录不存在时启动会自动创建。
 `ingest` 上报入站消息、接收 `deliver` 请求并返回 `DeliverResult`。适配器进程自行负责平台连接、
 房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
 
-当前 `[onebot]` 与 `[[agents]]` 仍走网关内的现有实现；后续会把它们也迁到独立进程。
-`[[adapters]]` 声明的 `adapter_id` 不能与其他适配器、`[onebot]` 或 `[[agents]]` 冲突；注册的房间在
+OneBot 适配器已经以独立进程提供：`ccb-adapter-onebot`。它接受
+`--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
+`--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
+它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
+
+当前 `[[agents]]` 仍走网关内的现有实现；后续会把 ACP Agent 适配器也迁到独立进程。
+`[[adapters]]` 声明的 `adapter_id` 不能与其它适配器或 `[[agents]]` 冲突；注册的房间在
 `[[merged_rooms]]` 链接前登记。
 
 注意：
@@ -134,7 +140,7 @@ cargo build --offline --workspace
 
 ```text
 ccb-gateway: started; mcp endpoint 127.0.0.1:<port>
-ccb-gateway: onebot connected to ws://127.0.0.1:<port>/
+ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
 ```
 
 常驻运行请交给 systemd 等进程管理器，不要挂在临时终端会话里。
@@ -147,7 +153,7 @@ ccb-gateway: onebot connected to ws://127.0.0.1:<port>/
 2. 观察网关日志依次出现：
 
    ```text
-   ccb-gateway: inbound onebot room=qq:group/<group-id> sender=<sender-id>
+   ccb-gateway: inbound adapter=qq room=qq:group/<group-id> sender=<sender-id>
    ccb-gateway: mcp call ccb:send from <agent-room-id>/<sender-id> ok=true
    ```
 

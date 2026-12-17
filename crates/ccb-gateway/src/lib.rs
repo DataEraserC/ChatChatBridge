@@ -1,4 +1,4 @@
-//! 组合根：core + extension + OneBot 平台适配器 + ACP agent 适配器 + MCP 回连入口。
+//! 组合根：core + extension + 外部适配器宿主 + MCP 回连入口。
 //!
 //! 单线程主循环：`tick` 轮询平台入站 → 入站管线/指令 → 处理 MCP 子进程的回连请求
 //! → flush outbox（平台发送 + agent push）。
@@ -10,8 +10,6 @@ use ccb_adapter_agent_acp::acp::{McpServerSpec, PermissionPolicy};
 use ccb_adapter_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
 use ccb_adapter_agent_acp::session::SharedAgentSessionStore;
 use ccb_adapter_agent_acp::sqlite_session::SqliteAgentSessionStore;
-use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
-use ccb_adapter_onebot::event::parse_event;
 use ccb_core::bridge::Bridge;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
@@ -26,7 +24,7 @@ use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{AdapterToHost, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
-use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
+use ccb_proto::port::PortError;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
@@ -48,8 +46,6 @@ pub struct GatewayConfig {
     pub rooms: Vec<RoomConfig>,
     #[serde(default)]
     pub merged_rooms: Vec<MergedRoomConfig>,
-    #[serde(default)]
-    pub onebot: Option<OneBotConfig>,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
     #[serde(default)]
@@ -94,7 +90,6 @@ impl Default for GatewayConfig {
             bridge_id: default_bridge_id(),
             rooms: Vec::new(),
             merged_rooms: Vec::new(),
-            onebot: None,
             agents: Vec::new(),
             adapters: Vec::new(),
             mcp_listen: None,
@@ -121,28 +116,6 @@ pub struct RoomConfig {
 pub struct MergedRoomConfig {
     pub id: String,
     pub rooms: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OneBotConfig {
-    pub url: String,
-    #[serde(default = "default_onebot_account")]
-    pub account: String,
-    #[serde(default = "default_onebot_adapter")]
-    pub adapter_id: String,
-    #[serde(default)]
-    pub token: Option<String>,
-    #[serde(default)]
-    pub send_timeout_ms: Option<u64>,
-}
-
-fn default_onebot_account() -> String {
-    "qq".into()
-}
-
-fn default_onebot_adapter() -> String {
-    "qq".into()
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -197,94 +170,9 @@ pub struct AdapterProcessConfig {
     pub deliver_timeout_secs: Option<u64>,
 }
 
-struct OneBotLink {
-    adapter_id: String,
-    account: String,
-    url: String,
-    token: Option<String>,
-    timeout: Duration,
-    client: Option<OneBotClient>,
-    next_connect: Instant,
-}
-
-impl OneBotLink {
-    fn new(config: &OneBotConfig) -> Self {
-        Self {
-            adapter_id: config.adapter_id.clone(),
-            account: config.account.clone(),
-            url: config.url.clone(),
-            token: config.token.clone(),
-            timeout: config
-                .send_timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(SEND_TIMEOUT),
-            client: None,
-            next_connect: Instant::now(),
-        }
-    }
-
-    fn ensure_client(&mut self, wait: Duration) -> Option<&mut OneBotClient> {
-        if self.client.is_none() {
-            let now = Instant::now();
-            if now < self.next_connect {
-                std::thread::sleep(wait);
-                return None;
-            }
-            match OneBotClient::connect(&self.url, self.token.as_deref()) {
-                Ok(client) => {
-                    self.client = Some(client);
-                    eprintln!("ccb-gateway: onebot connected to {}", self.url);
-                }
-                Err(error) => {
-                    eprintln!("ccb-gateway: onebot connect failed: {error}");
-                    self.next_connect = Instant::now() + Duration::from_secs(1);
-                    std::thread::sleep(wait);
-                    return None;
-                }
-            }
-        }
-        self.client.as_mut()
-    }
-
-    fn poll(&mut self, wait: Duration) -> Vec<Value> {
-        let events = match self.ensure_client(wait) {
-            Some(client) => client.poll_events(wait),
-            None => Vec::new(),
-        };
-        if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
-            eprintln!("ccb-gateway: onebot connection closed");
-            self.client = None;
-            self.next_connect = Instant::now() + Duration::from_millis(500);
-        }
-        events
-    }
-
-    fn deliver(
-        &mut self,
-        request: DeliverRequest,
-        wait: Duration,
-    ) -> Result<DeliverOutcome, PortError> {
-        let timeout = self.timeout;
-        let Some(client) = self.ensure_client(wait) else {
-            return Err(PortError {
-                code: ErrorCode::Internal,
-                message: "onebot is not connected".into(),
-                retryable: true,
-            });
-        };
-        let outcome = client.deliver(request, timeout);
-        if client.is_closed() {
-            self.client = None;
-            self.next_connect = Instant::now() + Duration::from_millis(500);
-        }
-        outcome
-    }
-}
-
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
-    onebot: Option<OneBotLink>,
     agents: BTreeMap<String, AcpAgentAdapter>,
     external_adapters: BTreeMap<String, ExternalAdapter>,
     agent_senders: HashMap<String, String>,
@@ -346,14 +234,7 @@ impl Gateway {
                 .agents
                 .iter()
                 .any(|agent| agent.adapter_id == adapter_config.adapter_id);
-            let duplicate_onebot = config
-                .onebot
-                .as_ref()
-                .is_some_and(|onebot| onebot.adapter_id == adapter_config.adapter_id);
-            if external_adapters.contains_key(&adapter_config.adapter_id)
-                || duplicate_agent
-                || duplicate_onebot
-            {
+            if external_adapters.contains_key(&adapter_config.adapter_id) || duplicate_agent {
                 return Err(format!(
                     "duplicate adapter_id {}",
                     adapter_config.adapter_id
@@ -471,14 +352,12 @@ impl Gateway {
             agent_senders.insert(agent.room_id.clone(), agent.sender_id.clone());
         }
 
-        let onebot = config.onebot.as_ref().map(OneBotLink::new);
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
 
         Ok(Self {
             runtime,
             engine,
-            onebot,
             agents,
             external_adapters,
             agent_senders,
@@ -503,55 +382,7 @@ impl Gateway {
     /// 跑一轮主循环。`poll_timeout` 用于等待平台入站事件（有事件会提前返回）。
     pub fn tick(&mut self, poll_timeout: Duration) -> Result<(), String> {
         let mut dirty = false;
-        let events = match &mut self.onebot {
-            Some(link) => link.poll(poll_timeout),
-            None => {
-                std::thread::sleep(poll_timeout);
-                Vec::new()
-            }
-        };
-        if !events.is_empty() {
-            dirty = true;
-            let account = self
-                .onebot
-                .as_ref()
-                .map(|link| link.account.clone())
-                .unwrap_or_default();
-            for event in events {
-                match parse_event(&event, &account) {
-                    Ok(Some(parsed)) => {
-                        let log_room = parsed.envelope.room_id.clone();
-                        let log_sender = parsed.envelope.sender_id.clone();
-                        eprintln!(
-                            "ccb-gateway: inbound onebot room={log_room} sender={log_sender}"
-                        );
-                        match self
-                            .runtime
-                            .ingest_with_commands(&self.engine, parsed.envelope)
-                        {
-                            Ok(outcome) => {
-                                if let Some(CommandOutcome::Failed { command, error }) =
-                                    outcome.command.command
-                                {
-                                    eprintln!(
-                                        "ccb-gateway: command /{command} failed: {:?} {}",
-                                        error.code, error.message
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!(
-                                    "ccb-gateway: ingest failed: {:?} {}",
-                                    error.code, error.message
-                                );
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => eprintln!("ccb-gateway: bad onebot event: {error}"),
-                }
-            }
-        }
+        std::thread::sleep(poll_timeout);
 
         if self.poll_external_adapters() {
             dirty = true;
@@ -577,16 +408,12 @@ impl Gateway {
     pub fn shutdown(self) {
         let Self {
             agents,
-            mut onebot,
             mut external_adapters,
             ..
         } = self;
         drop(agents);
         for (_, adapter) in external_adapters.iter_mut() {
             adapter.shutdown();
-        }
-        if let Some(link) = onebot.as_mut() {
-            link.client.take();
         }
     }
 
@@ -837,19 +664,12 @@ impl Gateway {
     fn flush_outbox(&mut self) {
         let Self {
             runtime,
-            onebot,
             agents,
             external_adapters,
             ..
         } = self;
-        let poll_wait = Duration::from_millis(5);
         let result = runtime.bridge_mut().flush_outbox(|adapter_id, request| {
             let key = adapter_id.as_str();
-            if let Some(link) = onebot.as_mut()
-                && link.adapter_id == key
-            {
-                return link.deliver(request, poll_wait);
-            }
             if let Some(agent) = agents.get(key) {
                 return Ok(agent.push(request));
             }
@@ -1015,7 +835,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_parses_rooms_agents_and_onebot() {
+    fn config_parses_rooms_and_agents() {
         let config = GatewayConfig::from_toml_str(
             r#"
 bridge_id = "b-test"
@@ -1036,10 +856,6 @@ adapter_id = "doubao"
 id = "M"
 rooms = ["qq:group/123", "agent:doubao/room-1"]
 
-[onebot]
-url = "ws://127.0.0.1:53001/"
-account = "qq"
-
 [[agents]]
 adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
@@ -1051,7 +867,6 @@ argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
         assert_eq!(config.bridge_id, "b-test");
         assert_eq!(config.rooms.len(), 2);
         assert_eq!(config.merged_rooms[0].rooms.len(), 2);
-        assert_eq!(config.onebot.unwrap().account, "qq");
         assert_eq!(config.agents[0].adapter_id, "doubao");
         assert_eq!(config.database_path, "/tmp/ccb-test.sqlite3");
         assert_eq!(
