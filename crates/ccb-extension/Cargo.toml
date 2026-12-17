@@ -1,0 +1,13 @@
+[package]
+name = "ccb-extension"
+description = "CCB extension layer: command interceptors, tool registry, permission skeleton, action journal (P2)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-core = { path = "../ccb-core" }
+ccb-proto = { path = "../ccb-proto" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

@@ -1,0 +1,7 @@
+//! CCB 扩展层（P2）：挂在底座之上的动作与策略。
+
+pub mod bootstrap;
+pub mod bus;
+pub mod journal;
+pub mod permission;
+pub mod registry;
