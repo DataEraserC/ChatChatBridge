@@ -1,0 +1,5 @@
+# bootstrap.toml 示例：权限信任根。
+# mode 可选 wide / strict / plugin；plugin 需要官方权限插件，当前网关未加载会失败关闭。
+
+[permission]
+mode = "wide"

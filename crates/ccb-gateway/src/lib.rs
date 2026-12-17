@@ -869,6 +869,19 @@ argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
     }
 
     #[test]
+    fn example_configs_stay_parseable() {
+        let gateway =
+            GatewayConfig::from_toml_str(include_str!("../../../deploy/gateway.example.toml"))
+                .unwrap();
+        assert_eq!(gateway.rooms.len(), 1);
+        assert_eq!(gateway.agents.len(), 1);
+        let bootstrap =
+            BootstrapConfig::from_toml_str(include_str!("../../../deploy/bootstrap.example.toml"))
+                .unwrap();
+        assert_eq!(bootstrap.permission.mode, PermissionMode::Wide);
+    }
+
+    #[test]
     fn ccb_send_mcp_args_map_target_out_of_action_args() {
         let (kind, id, args) = build_action_target(
             CCB_SEND,

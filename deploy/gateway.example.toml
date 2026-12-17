@@ -1,0 +1,33 @@
+# ccb-gateway 示例配置：所有 <...> 是占位符，按本机实际值替换。
+# 真实配置含 token，请设为 600 权限且不要提交进仓库。
+
+bridge_id = "bridge-1"
+poll_interval_ms = 50
+flush_interval_ms = 1000
+mcp_command = "/opt/ccb/ccb-mcp-stdio"
+
+[[rooms]]
+id = "qq:group/<group-id>"
+adapter_id = "qq"
+
+[[merged_rooms]]
+id = "qq-agent-room"
+rooms = ["qq:group/<group-id>", "agent:doubao/room-1"]
+
+[onebot]
+url = "ws://127.0.0.1:<onebot-ws-port>/"
+account = "qq"
+adapter_id = "qq"
+token = "<onebot-token>"
+send_timeout_ms = 10000
+
+[[agents]]
+adapter_id = "doubao"
+room_id = "agent:doubao/room-1"
+sender_id = "doubao"
+argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
+cwd = "/tmp/ccb-workspace"
+permission = "allow"
+initialize_timeout_secs = 30
+session_timeout_secs = 120
+prompt_timeout_secs = 300

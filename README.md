@@ -1,0 +1,27 @@
+# ChatChatBridge (CCB)
+
+多聊天平台 × 多 Agent 的桥接进程。当前实现：
+
+- `ccb-proto`：`Room` / `MergedRoom` / `Message` / `Delivery` / `Action` 等契约。
+- `ccb-core`：房间、MergedRoom、去重、outbox 与投递渲染。
+- `ccb-extension`：指令、工具注册、权限判定、审批、委托。
+- `ccb-adapter-onebot`：OneBot 11 WebSocket 适配器。
+- `ccb-agent-acp`：通用 ACP Agent 适配器与 MCP stdio 工具面。
+- `ccb-gateway`：组合以上部分的网关进程。
+
+## 构建与测试
+
+```bash
+cargo build --offline --workspace
+cargo test --offline
+```
+
+## 运行
+
+部署与配置说明见 [`docs/running.md`](docs/running.md)；
+配置模板见 [`deploy/gateway.example.toml`](deploy/gateway.example.toml) 与
+[`deploy/bootstrap.example.toml`](deploy/bootstrap.example.toml)。
+
+```bash
+ccb-gateway --config <gateway.toml> --bootstrap <bootstrap.toml>
+```
