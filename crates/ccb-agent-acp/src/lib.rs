@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod mcp;
 pub mod remote;
 pub mod session;
+pub mod sqlite_session;
 
 pub use acp::{
     AcpConnection, AcpError, InitializeInfo, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy,
@@ -18,3 +19,4 @@ pub use session::{
     AgentSessionRecord, AgentSessionStatus, AgentSessionStore, MemoryAgentSessionStore,
     SharedAgentSessionStore,
 };
+pub use sqlite_session::SqliteAgentSessionStore;

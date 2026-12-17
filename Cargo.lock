@@ -32,6 +32,7 @@ name = "ccb-agent-acp"
 version = "0.1.0"
 dependencies = [
  "ccb-proto",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
@@ -83,7 +84,6 @@ dependencies = [
 name = "ccb-store"
 version = "0.1.0"
 dependencies = [
- "ccb-agent-acp",
  "ccb-core",
  "ccb-proto",
  "rusqlite",

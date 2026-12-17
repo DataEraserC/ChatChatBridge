@@ -148,13 +148,17 @@ fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
         "message": [{"type": "text", "data": {"text": "hello agent"}}]
     }));
 
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let db_path = std::env::temp_dir().join(format!(
-        "ccb-gateway-e2e-{}-{}.sqlite3",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        "ccb-gateway-e2e-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let agent_sessions_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-e2e-agent-{}-{nonce}.sqlite3",
+        std::process::id()
     ));
     let config_text = format!(
         r#"
@@ -162,6 +166,7 @@ bridge_id = "bridge-e2e"
 poll_interval_ms = 10
 flush_interval_ms = 1000
 database_path = "{db_path}"
+agent_sessions_path = "{agent_sessions_path}"
 mcp_command = "{mcp_binary}"
 
 [[rooms]]
@@ -186,7 +191,8 @@ session_timeout_secs = 10
 prompt_timeout_secs = 20
 "#,
         url = server.url,
-        db_path = db_path.display()
+        db_path = db_path.display(),
+        agent_sessions_path = agent_sessions_path.display()
     );
     let config = GatewayConfig::from_toml_str(&config_text).unwrap();
     let bootstrap = BootstrapConfig::from_toml_str(
@@ -222,4 +228,5 @@ mode = "wide"
     gateway.shutdown();
     server.join.join().unwrap();
     let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&agent_sessions_path);
 }

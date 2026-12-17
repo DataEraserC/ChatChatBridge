@@ -5,6 +5,7 @@ bridge_id = "bridge-1"
 poll_interval_ms = 50
 flush_interval_ms = 1000
 database_path = "state/ccb.sqlite3"
+agent_sessions_path = "state/agent_sessions.sqlite3"
 mcp_command = "/opt/ccb/ccb-mcp-stdio"
 
 [[rooms]]
@@ -33,4 +34,5 @@ initialize_timeout_secs = 30
 session_timeout_secs = 120
 prompt_timeout_secs = 300
 # ACP 的 session_mode 与 config_options 不再写在 gateway.toml；
-# 它们保存在 database_path 的 acp_agent_sessions 表中，按虚拟房间 room_id 配置。
+# 它们由 agent 适配器保存在 agent_sessions_path 的 acp_agent_sessions 表中，
+# 按虚拟房间 room_id 配置，与 core 的 database_path 物理分离。

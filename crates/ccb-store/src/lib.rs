@@ -1,15 +1,13 @@
-//! SQLite 持久化底座：实现 core 的 `Repository` 与 agent 适配器的
-//! `AgentSessionStore`，两者共享同一个数据库文件。
+//! CCB 核心状态 SQLite 持久化底座：只实现 core 的 `Repository`。
+//! ACP 会话映射与配置由 agent 适配器自己的数据库维护。
 
-use ccb_agent_acp::acp::SessionConfigValue;
-use ccb_agent_acp::session::{AgentSessionRecord, AgentSessionStatus, AgentSessionStore};
 use ccb_core::repository::{Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -88,15 +86,7 @@ impl SqliteStore {
                  PRIMARY KEY (message_id, target_room_id)
              );
              CREATE INDEX IF NOT EXISTS deliveries_target_native_idx
-                 ON deliveries(target_room_id, native_id);
-             CREATE TABLE IF NOT EXISTS acp_agent_sessions (
-                 room_id TEXT PRIMARY KEY,
-                 session_id TEXT,
-                 status TEXT NOT NULL,
-                 error TEXT,
-                 session_mode TEXT,
-                 config_options TEXT NOT NULL
-             );",
+                 ON deliveries(target_room_id, native_id);",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
         Ok(Self {
@@ -106,12 +96,6 @@ impl SqliteStore {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().expect("sqlite store poisoned")
-    }
-
-    fn lock_result(&self) -> Result<MutexGuard<'_, Connection>, String> {
-        self.conn
-            .lock()
-            .map_err(|_| "sqlite store poisoned".to_string())
     }
 }
 
@@ -455,92 +439,5 @@ impl Repository for SqliteStore {
                 message_id: MessageId::new(message_id),
                 target_room_id: room_id.clone(),
             })
-    }
-}
-
-impl AgentSessionStore for SqliteStore {
-    fn load(&self, room_id: &str) -> Result<Option<AgentSessionRecord>, String> {
-        let conn = self.lock_result()?;
-        let row = conn
-            .query_row(
-                "SELECT session_id, status, error, session_mode, config_options
-                 FROM acp_agent_sessions WHERE room_id = ?1",
-                [room_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|error| format!("load agent session {room_id}: {error}"))?;
-        let Some((session_id, status, error, session_mode, config_options)) = row else {
-            return Ok(None);
-        };
-        let status = match status.as_str() {
-            "active" => AgentSessionStatus::Active,
-            "broken" => AgentSessionStatus::Broken {
-                error: error.unwrap_or_default(),
-            },
-            other => {
-                return Err(format!(
-                    "unknown agent session status {other:?} for room {room_id}"
-                ));
-            }
-        };
-        let config_options: BTreeMap<String, SessionConfigValue> =
-            serde_json::from_str(&config_options)
-                .map_err(|error| format!("decode config_options for room {room_id}: {error}"))?;
-        Ok(Some(AgentSessionRecord {
-            session_id,
-            status,
-            session_mode,
-            config_options,
-        }))
-    }
-
-    fn save(&self, room_id: &str, record: &AgentSessionRecord) -> Result<(), String> {
-        let (status, error) = match &record.status {
-            AgentSessionStatus::Active => ("active", None),
-            AgentSessionStatus::Broken { error } => ("broken", Some(error.as_str())),
-        };
-        let config_options = serde_json::to_string(&record.config_options)
-            .map_err(|error| format!("encode config_options for room {room_id}: {error}"))?;
-        let conn = self.lock_result()?;
-        conn.execute(
-            "INSERT INTO acp_agent_sessions(
-                 room_id, session_id, status, error, session_mode, config_options
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(room_id) DO UPDATE SET
-                 session_id = excluded.session_id,
-                 status = excluded.status,
-                 error = excluded.error,
-                 session_mode = excluded.session_mode,
-                 config_options = excluded.config_options",
-            params![
-                room_id,
-                record.session_id.as_deref(),
-                status,
-                error,
-                record.session_mode.as_deref(),
-                config_options
-            ],
-        )
-        .map_err(|error| format!("save agent session {room_id}: {error}"))?;
-        Ok(())
-    }
-
-    fn delete(&self, room_id: &str) -> Result<(), String> {
-        let conn = self.lock_result()?;
-        conn.execute(
-            "DELETE FROM acp_agent_sessions WHERE room_id = ?1",
-            [room_id],
-        )
-        .map_err(|error| format!("delete agent session {room_id}: {error}"))?;
-        Ok(())
     }
 }

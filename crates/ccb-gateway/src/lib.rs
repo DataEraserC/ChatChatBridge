@@ -8,6 +8,7 @@ use ccb_adapter_onebot::event::parse_event;
 use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy};
 use ccb_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
 use ccb_agent_acp::session::SharedAgentSessionStore;
+use ccb_agent_acp::sqlite_session::SqliteAgentSessionStore;
 use ccb_core::bridge::Bridge;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
@@ -57,6 +58,8 @@ pub struct GatewayConfig {
     pub flush_interval_ms: u64,
     #[serde(default = "default_database_path")]
     pub database_path: String,
+    #[serde(default = "default_agent_sessions_path")]
+    pub agent_sessions_path: String,
 }
 
 fn default_bridge_id() -> String {
@@ -65,6 +68,10 @@ fn default_bridge_id() -> String {
 
 fn default_database_path() -> String {
     "state/ccb.sqlite3".into()
+}
+
+fn default_agent_sessions_path() -> String {
+    "state/agent_sessions.sqlite3".into()
 }
 
 fn default_poll_ms() -> u64 {
@@ -88,6 +95,7 @@ impl Default for GatewayConfig {
             poll_interval_ms: default_poll_ms(),
             flush_interval_ms: default_flush_ms(),
             database_path: default_database_path(),
+            agent_sessions_path: default_agent_sessions_path(),
         }
     }
 }
@@ -268,7 +276,14 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
-        let session_store: SharedAgentSessionStore = Arc::new(store.clone());
+        let agent_sessions =
+            SqliteAgentSessionStore::open(&config.agent_sessions_path).map_err(|error| {
+                format!(
+                    "open agent session database {}: {error}",
+                    config.agent_sessions_path
+                )
+            })?;
+        let session_store: SharedAgentSessionStore = Arc::new(agent_sessions);
         let mut bridge = Bridge::new(config.bridge_id.clone(), store, Box::new(CanonicalRenderer));
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
@@ -840,6 +855,7 @@ bridge_id = "b-test"
 poll_interval_ms = 10
 mcp_listen = "127.0.0.1:0"
 database_path = "/tmp/ccb-test.sqlite3"
+agent_sessions_path = "/tmp/ccb-agent-sessions.sqlite3"
 
 [[rooms]]
 id = "qq:group/123"
@@ -871,6 +887,10 @@ argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
         assert_eq!(config.onebot.unwrap().account, "qq");
         assert_eq!(config.agents[0].adapter_id, "doubao");
         assert_eq!(config.database_path, "/tmp/ccb-test.sqlite3");
+        assert_eq!(
+            config.agent_sessions_path,
+            "/tmp/ccb-agent-sessions.sqlite3"
+        );
     }
 
     #[test]

@@ -24,8 +24,10 @@
 `core` 不知道平台类型：OneBot 事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。
 
-核心状态（房间、消息、投影、投递）与 ACP 会话映射/选项都持久化在 `database_path`
-指向的 SQLite 数据库里，默认 `state/ccb.sqlite3`；目录不存在时启动会自动创建。
+核心状态（房间、消息、投影、投递）持久化在 `database_path` 指向的 SQLite 数据库里，
+默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 agent 适配器持久化在独立的
+`agent_sessions_path`，默认 `state/agent_sessions.sqlite3`。两个库物理分离、各自维护
+schema，目录不存在时启动会自动创建。
 
 ## 准备 OneBot 账号
 
@@ -48,7 +50,8 @@
 | `bridge_id` | 网桥标识，默认 `bridge-1` |
 | `poll_interval_ms` | 主循环轮询间隔，默认 `50` |
 | `flush_interval_ms` | outbox 定时 flush 间隔，默认 `1000` |
-| `database_path` | SQLite 数据库路径，默认 `state/ccb.sqlite3`；保存核心状态与 ACP 会话映射/选项 |
+| `database_path` | CCB 核心状态 SQLite 路径，默认 `state/ccb.sqlite3` |
+| `agent_sessions_path` | ACP 适配器会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
 | `mcp_command` | 注入给 Agent 的 `ccb-mcp-stdio` 可执行文件路径；缺省时在网关二进制同目录或上一层目录查找 |
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与 `onebot.adapter_id` 一致）、可选 `capabilities` |
@@ -65,8 +68,9 @@
   （具体实例名与参数按本机 ACP 配置填写）。
 - 工具调用中 `ccb:send` 的目标参数由网关从 MCP 参数中剥离成 Action 目标：
   `target_kind` 为 `merged_room` 或 `room`，`target_id` 为目标 ID，`content` 为消息内容。
-- ACP 会话映射与选项保存在 `database_path` 的 `acp_agent_sessions` 表里，按虚拟房间
-  `room_id` 配置，不再写进 `gateway.toml`。该表列包括 `room_id`、`session_id`、
+- ACP 会话映射与选项由 agent 适配器保存在 `agent_sessions_path` 的
+  `acp_agent_sessions` 表里，按虚拟房间 `room_id` 配置，不再写进 `gateway.toml`。
+  该表列包括 `room_id`、`session_id`、
   `status`（`active`/`broken`）、`error`、`session_mode` 与 `config_options`（JSON）：
   - 首次投递且没有会话记录时，适配器调用 `session/new` 并把返回的 `sessionId` 写入记录；
     之后进程重启或重连时，若已有 `session_id`，适配器调用 `session/load` 续接同一会话。

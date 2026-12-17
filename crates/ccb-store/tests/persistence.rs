@@ -1,12 +1,9 @@
-use ccb_agent_acp::SessionConfigValue;
-use ccb_agent_acp::session::{AgentSessionRecord, AgentSessionStatus, AgentSessionStore};
 use ccb_core::repository::Repository;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryStatus, Message};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use ccb_store::SqliteStore;
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -175,66 +172,4 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         store.get_delivery(&key).unwrap().status,
         DeliveryStatus::Pending
     );
-}
-
-#[test]
-fn agent_session_roundtrip_survives_reopen() {
-    let path = temp_db_path("agent-session");
-    let record = AgentSessionRecord {
-        session_id: Some("acp-session-1".into()),
-        status: AgentSessionStatus::Active,
-        session_mode: Some("plan".into()),
-        config_options: BTreeMap::from([
-            (
-                "model".to_string(),
-                SessionConfigValue::Select("smart".into()),
-            ),
-            ("trace".to_string(), SessionConfigValue::Boolean(true)),
-        ]),
-    };
-    {
-        let store = SqliteStore::open(&path).unwrap();
-        assert!(store.load("agent:doubao/room-1").unwrap().is_none());
-        store.save("agent:doubao/room-1", &record).unwrap();
-    }
-    {
-        let store = SqliteStore::open(&path).unwrap();
-        assert_eq!(
-            store.load("agent:doubao/room-1").unwrap(),
-            Some(record.clone())
-        );
-        let broken = AgentSessionRecord {
-            status: AgentSessionStatus::Broken {
-                error: "session/load -32002: not found".into(),
-            },
-            ..record.clone()
-        };
-        store.save("agent:doubao/room-1", &broken).unwrap();
-    }
-    {
-        let store = SqliteStore::open(&path).unwrap();
-        let loaded = store
-            .load("agent:doubao/room-1")
-            .unwrap()
-            .expect("session persisted");
-        assert_eq!(loaded.session_id.as_deref(), Some("acp-session-1"));
-        assert_eq!(
-            loaded.status,
-            AgentSessionStatus::Broken {
-                error: "session/load -32002: not found".into()
-            }
-        );
-        assert_eq!(loaded.session_mode.as_deref(), Some("plan"));
-        assert_eq!(
-            loaded.config_options.get("model"),
-            Some(&SessionConfigValue::Select("smart".into()))
-        );
-        assert_eq!(
-            loaded.config_options.get("trace"),
-            Some(&SessionConfigValue::Boolean(true))
-        );
-        store.delete("agent:doubao/room-1").unwrap();
-        assert!(store.load("agent:doubao/room-1").unwrap().is_none());
-    }
-    let _ = std::fs::remove_file(&path);
 }
