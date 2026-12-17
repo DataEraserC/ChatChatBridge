@@ -41,6 +41,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-gateway"
+version = "0.1.0"
+dependencies = [
+ "ccb-adapter-onebot",
+ "ccb-agent-acp",
+ "ccb-core",
+ "ccb-extension",
+ "ccb-proto",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "ccb-proto"
 version = "0.1.0"
 dependencies = [
