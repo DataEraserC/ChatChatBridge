@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct FakeEndpoint {
     address: String,
@@ -153,7 +153,8 @@ fn permission_policy_is_applied_to_agent_requests() {
             .expect("initialize");
         let session_id = connection
             .session_new("/tmp", &[], Duration::from_secs(5))
-            .expect("session/new");
+            .expect("session/new")
+            .session_id;
         let stop_reason = connection
             .prompt(&session_id, "PERMISSION: check", Duration::from_secs(5))
             .expect("session/prompt");
@@ -175,4 +176,111 @@ fn unsupported_protocol_version_is_rejected() {
         Err(ccb_agent_acp::AcpError::UnsupportedVersion(version)) => assert_eq!(version, "99"),
         other => panic!("expected UnsupportedVersion, got {other:?}"),
     }
+}
+
+#[test]
+fn session_modes_are_reported_and_can_be_set() {
+    let argv = vec![env!("CARGO_BIN_EXE_ccb-fake-acp").to_string()];
+    let mut connection =
+        AcpConnection::spawn(&argv, None, &[], PermissionPolicy::Allow).expect("spawn fake acp");
+    connection
+        .initialize(Duration::from_secs(5))
+        .expect("initialize");
+    let session = connection
+        .session_new("/tmp", &[], Duration::from_secs(5))
+        .expect("session/new");
+    let modes = session.modes.expect("fake acp should advertise modes");
+    assert_eq!(modes.current_mode_id.as_deref(), Some("default"));
+    assert_eq!(modes.available_modes, vec!["default", "plan"]);
+
+    connection
+        .set_mode(&session.session_id, "plan", Duration::from_secs(5))
+        .expect("set plan mode");
+    let stop_reason = connection
+        .prompt(&session.session_id, "MODE:", Duration::from_secs(5))
+        .expect("prompt");
+    assert_eq!(stop_reason, "mode:plan");
+
+    match connection.set_mode(&session.session_id, "unknown", Duration::from_secs(5)) {
+        Err(ccb_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
+        other => panic!("expected Rpc error for unknown mode, got {other:?}"),
+    }
+    connection.stop();
+}
+
+#[test]
+fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let (tx, rx) = mpsc::channel();
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake.clone()],
+    );
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    config.session_mode = Some("plan".into());
+    let log_tx = tx.clone();
+    let adapter = AcpAgentAdapter::start_with_log(
+        config,
+        Arc::new(move |line: &str| {
+            let _ = log_tx.send(line.to_string());
+        }),
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-mode"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        rendered_content: json!("MODE:"),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_plan = false;
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            if line.contains("stopReason mode:plan") {
+                saw_plan = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_plan,
+        "adapter should set session mode to plan before prompt"
+    );
+    adapter.shutdown();
+
+    let mut bad =
+        AgentAdapterConfig::with_default_timeouts("agent:doubao/room-1", "doubao", vec![fake]);
+    bad.initialize_timeout = Duration::from_secs(5);
+    bad.session_timeout = Duration::from_secs(5);
+    bad.prompt_timeout = Duration::from_secs(10);
+    bad.session_mode = Some("missing".into());
+    let (bad_tx, bad_rx) = mpsc::channel();
+    let bad_log = bad_tx.clone();
+    let bad_adapter = AcpAgentAdapter::start_with_log(
+        bad,
+        Arc::new(move |line: &str| {
+            let _ = bad_log.send(line.to_string());
+        }),
+    );
+    bad_adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-bad-mode"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        rendered_content: json!("MODE:"),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_reject = false;
+    while Instant::now() < deadline {
+        if let Ok(line) = bad_rx.recv_timeout(Duration::from_millis(100)) {
+            if line.contains("not advertised") {
+                saw_reject = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_reject,
+        "unadvertised mode must fail instead of falling back"
+    );
+    bad_adapter.shutdown();
 }

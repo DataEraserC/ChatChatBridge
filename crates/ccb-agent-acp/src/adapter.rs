@@ -23,6 +23,7 @@ pub struct AgentAdapterConfig {
     pub session_timeout: Duration,
     pub prompt_timeout: Duration,
     pub permission: PermissionPolicy,
+    pub session_mode: Option<String>,
 }
 
 impl AgentAdapterConfig {
@@ -42,6 +43,7 @@ impl AgentAdapterConfig {
             session_timeout: Duration::from_secs(120),
             prompt_timeout: Duration::from_secs(300),
             permission: PermissionPolicy::Allow,
+            session_mode: None,
         }
     }
 }
@@ -89,17 +91,38 @@ impl WorkerState {
                 .to_string_lossy()
                 .into_owned(),
         };
-        match connection.session_new(&cwd, &servers, self.config.session_timeout) {
-            Ok(session_id) => {
-                self.connection = Some(connection);
-                self.session_id = Some(session_id);
-                Ok(())
-            }
+        let session = match connection.session_new(&cwd, &servers, self.config.session_timeout) {
+            Ok(session) => session,
             Err(error) => {
                 connection.stop();
-                Err(error)
+                return Err(error);
             }
+        };
+        if let Some(mode) = &self.config.session_mode {
+            if let Some(modes) = &session.modes
+                && !modes.available_modes.is_empty()
+                && !modes
+                    .available_modes
+                    .iter()
+                    .any(|available| available == mode)
+            {
+                let available = modes.available_modes.join(", ");
+                connection.stop();
+                return Err(AcpError::Protocol(format!(
+                    "session mode {mode:?} not advertised; available: {available}"
+                )));
+            }
+            if let Err(error) =
+                connection.set_mode(&session.session_id, mode, self.config.session_timeout)
+            {
+                connection.stop();
+                return Err(error);
+            }
+            (self.log)(&format!("acp session mode set to {mode}"));
         }
+        self.connection = Some(connection);
+        self.session_id = Some(session.session_id);
+        Ok(())
     }
 
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {

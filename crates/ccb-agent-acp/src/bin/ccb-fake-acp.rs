@@ -15,6 +15,7 @@ fn main() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut sessions: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut session_modes: HashMap<String, String> = HashMap::new();
     let mut counter = 0u64;
     let mut next_request_id = 100u64;
     let mut line = String::new();
@@ -66,10 +67,49 @@ fn main() {
                     .cloned()
                     .unwrap_or_default();
                 sessions.insert(session_id.clone(), servers);
+                session_modes.insert(session_id.clone(), "default".into());
                 write_frame(
                     &mut out,
-                    json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": session_id}}),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": session_id,
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [
+                                    {"id": "default", "name": "Default"},
+                                    {"id": "plan", "name": "Plan"}
+                                ]
+                            }
+                        }
+                    }),
                 );
+            }
+            "session/set_mode" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let mode_id = params
+                    .get("modeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if mode_id == "default" || mode_id == "plan" {
+                    session_modes.insert(session_id, mode_id);
+                    write_frame(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                } else {
+                    write_frame(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32602, "message": "unknown mode"}
+                        }),
+                    );
+                }
             }
             "session/prompt" => {
                 let session_id = params
@@ -78,7 +118,13 @@ fn main() {
                     .unwrap_or_default()
                     .to_string();
                 let text = prompt_text(&params);
-                let result = if let Some(rest) = text.strip_prefix("PERMISSION:") {
+                let result = if text.starts_with("MODE:") {
+                    let mode = session_modes
+                        .get(&session_id)
+                        .cloned()
+                        .unwrap_or_else(|| "none".into());
+                    json!({"stopReason": format!("mode:{mode}")})
+                } else if let Some(rest) = text.strip_prefix("PERMISSION:") {
                     let _ = rest;
                     next_request_id += 1;
                     let request_id = next_request_id;

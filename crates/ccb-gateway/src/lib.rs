@@ -144,6 +144,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub permission: AgentPermission,
     #[serde(default)]
+    pub session_mode: Option<String>,
+    #[serde(default)]
     pub initialize_timeout_secs: Option<u64>,
     #[serde(default)]
     pub session_timeout_secs: Option<u64>,
@@ -351,6 +353,7 @@ impl Gateway {
                 AgentPermission::Allow => PermissionPolicy::Allow,
                 AgentPermission::Reject => PermissionPolicy::Reject,
             };
+            adapter_config.session_mode = agent.session_mode.clone();
             if let Some(secs) = agent.initialize_timeout_secs {
                 adapter_config.initialize_timeout = Duration::from_secs(secs);
             }
@@ -853,6 +856,7 @@ adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
 sender_id = "doubao"
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
+session_mode = "plan"
 "#,
         )
         .unwrap();
@@ -861,6 +865,7 @@ argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
         assert_eq!(config.merged_rooms[0].rooms.len(), 2);
         assert_eq!(config.onebot.unwrap().account, "qq");
         assert_eq!(config.agents[0].adapter_id, "doubao");
+        assert_eq!(config.agents[0].session_mode.as_deref(), Some("plan"));
     }
 
     #[test]

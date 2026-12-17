@@ -21,6 +21,19 @@ pub enum PermissionPolicy {
     Reject,
 }
 
+/// `session/new` 返回的会话模式状态；是否支持由 Agent 自行声明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionModes {
+    pub current_mode_id: Option<String>,
+    pub available_modes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub modes: Option<SessionModes>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcpError {
     Spawn(String),
@@ -249,15 +262,25 @@ impl AcpConnection {
         cwd: &str,
         mcp_servers: &[McpServerSpec],
         timeout: Duration,
-    ) -> Result<String, AcpError> {
+    ) -> Result<SessionInfo, AcpError> {
         let servers: Vec<Value> = mcp_servers.iter().map(McpServerSpec::to_json).collect();
         let params = json!({"cwd": cwd, "mcpServers": servers});
         let result = self.request("session/new", params, timeout)?;
-        result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| AcpError::Protocol("session/new missing sessionId".into()))
+        parse_session_info(&result)
+    }
+
+    pub fn set_mode(
+        &mut self,
+        session_id: &str,
+        mode_id: &str,
+        timeout: Duration,
+    ) -> Result<(), AcpError> {
+        self.request(
+            "session/set_mode",
+            json!({"sessionId": session_id, "modeId": mode_id}),
+            timeout,
+        )?;
+        Ok(())
     }
 
     pub fn session_load(
@@ -320,6 +343,35 @@ impl Drop for AcpConnection {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn parse_session_info(result: &Value) -> Result<SessionInfo, AcpError> {
+    let session_id = result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| AcpError::Protocol("session/new missing sessionId".into()))?;
+    let modes = result.get("modes").and_then(Value::as_object).map(|modes| {
+        let current_mode_id = modes
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let available_modes = modes
+            .get("availableModes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        SessionModes {
+            current_mode_id,
+            available_modes,
+        }
+    });
+    Ok(SessionInfo { session_id, modes })
 }
 
 fn write_frame(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), AcpError> {
