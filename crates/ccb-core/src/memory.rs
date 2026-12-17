@@ -4,7 +4,7 @@ use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MemoryRepository {
     rooms: BTreeMap<RoomId, Room>,
     merged_rooms: BTreeSet<MergedRoomId>,

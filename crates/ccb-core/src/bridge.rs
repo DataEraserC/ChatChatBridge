@@ -45,6 +45,16 @@ impl<R: Repository> Bridge<R> {
         &mut self.repo
     }
 
+    fn allocate_message_id(&mut self) -> MessageId {
+        loop {
+            self.next_id += 1;
+            let candidate = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+            if self.repo.get_message(&candidate).is_none() {
+                return candidate;
+            }
+        }
+    }
+
     pub fn register_room(&mut self, room: Room) {
         self.repo.upsert_room(room);
     }
@@ -92,8 +102,7 @@ impl<R: Repository> Bridge<R> {
             return Ok(IngestOutcome::Duplicate { message_id });
         }
 
-        self.next_id += 1;
-        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let message_id = self.allocate_message_id();
         let reply_to = envelope
             .reply_to_native_id
             .as_deref()
@@ -160,8 +169,7 @@ impl<R: Repository> Bridge<R> {
             )
         })?;
 
-        self.next_id += 1;
-        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let message_id = self.allocate_message_id();
         let message = Message {
             id: message_id,
             origin_room_id: room.id.clone(),
@@ -217,8 +225,7 @@ impl<R: Repository> Bridge<R> {
                 format!("unknown room {origin_room_id}"),
             )
         })?;
-        self.next_id += 1;
-        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let message_id = self.allocate_message_id();
         let message = Message {
             id: message_id,
             origin_room_id: origin_room_id.clone(),

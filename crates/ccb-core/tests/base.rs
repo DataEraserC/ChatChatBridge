@@ -191,6 +191,19 @@ fn flush_requests_carry_canonical_content_and_source_per_target() {
 }
 
 #[test]
+fn restart_reuses_repository_without_colliding_message_ids() {
+    let mut bridge = bridge_with(&["P1"]);
+    let first = accepted_id(bridge.ingest(envelope("P1", "n1", "first")).unwrap());
+    assert_eq!(first, MessageId::new("bridge-1-msg-1"));
+
+    let mut reopened = Bridge::new("bridge-1", bridge.repository().clone());
+    let second = accepted_id(reopened.ingest(envelope("P1", "n2", "second")).unwrap());
+    assert_eq!(second, MessageId::new("bridge-1-msg-2"));
+    assert!(reopened.repository().get_message(&first).is_some());
+    assert!(reopened.repository().get_message(&second).is_some());
+}
+
+#[test]
 fn duplicate_ingest_is_deduped_and_not_rebroadcast() {
     let mut bridge = bridge_with(&["P1", "P2"]);
     bridge.register_merged_room(merged("M"));
