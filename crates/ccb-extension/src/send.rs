@@ -12,6 +12,8 @@ use serde_json::json;
 pub const CCB_SEND: &str = "ccb:send";
 pub const CCB_DISPATCH: &str = "ccb:dispatch";
 pub const CCB_DISPATCH_RETRY: &str = "ccb:dispatch_retry";
+pub const CCB_REQUEST_APPROVAL: &str = "ccb:request_approval";
+pub const CCB_SU: &str = "ccb:su";
 
 /// 内置中立工具的基线描述符。`ccb:dispatch*` 的 args schema 见 `dispatch.rs`。
 pub fn builtin_descriptors() -> Vec<ToolDescriptor> {
@@ -72,6 +74,54 @@ pub fn builtin_descriptors() -> Vec<ToolDescriptor> {
             }),
             execution: json!({"kind": "builtin"}),
         },
+        ToolDescriptor {
+            name: CCB_REQUEST_APPROVAL.into(),
+            plugin_id: PluginId::new("core"),
+            layer: ToolLayer::Neutral,
+            class_a_f: ToolClass::B,
+            permission_chars: PermissionChars::from_iter(["a".to_string()]),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "string"},
+                    "tool": {"type": "string"},
+                    "args": {}
+                }
+            }),
+            execution: json!({"kind": "builtin"}),
+        },
+        ToolDescriptor {
+            name: CCB_SU.into(),
+            plugin_id: PluginId::new("core"),
+            layer: ToolLayer::NeutralHighRisk,
+            class_a_f: ToolClass::F,
+            permission_chars: PermissionChars::from_iter(["u".to_string()]),
+            input_schema: json!({
+                "type": "object",
+                "required": ["target", "action"],
+                "properties": {
+                    "target": {
+                        "type": "object",
+                        "required": ["room_id", "sender_id"],
+                        "properties": {
+                            "room_id": {"type": "string"},
+                            "sender_id": {"type": "string"}
+                        }
+                    },
+                    "action": {
+                        "type": "object",
+                        "required": ["action_type", "target_kind", "target_id"],
+                        "properties": {
+                            "action_type": {"type": "string"},
+                            "target_kind": {"type": "string", "enum": ["room", "merged_room"]},
+                            "target_id": {"type": "string"},
+                            "args": {}
+                        }
+                    }
+                }
+            }),
+            execution: json!({"kind": "builtin"}),
+        },
     ]
 }
 
@@ -89,7 +139,7 @@ pub fn execute_send<R: Repository>(bridge: &mut Bridge<R>, action: &Action) -> A
             message: "ccb:send requires args.content".into(),
         };
     };
-    let speaker = action.sender.sender_id.as_str().to_string();
+    let speaker = action.effective_sender.sender_id.as_str().to_string();
     let result = match action.target_kind {
         TargetKind::MergedRoom => bridge.send_to_merged_room(
             &action.source_room_id,

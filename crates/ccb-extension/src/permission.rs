@@ -1,10 +1,26 @@
+use crate::approval::{ApprovalHandle, ApprovalPolicy};
 use crate::bootstrap::{BootstrapConfig, PermissionConfig, PermissionMode};
 use crate::journal::AuditJournal;
-use ccb_proto::permission::{PermissionRequest, Verdict};
+use ccb_proto::permission::{Approval, PermissionRequest, Verdict};
+use ccb_proto::room::SenderRef;
 
 pub trait PermissionPlugin {
     /// `Err` 表示插件不可用（例如崩溃），触发 strict fallback。
     fn evaluate(&self, request: &PermissionRequest) -> Result<Verdict, String>;
+
+    /// deny 之后 `ccb:request_approval` 的审批策略。
+    fn request_approval(&self, _request: &PermissionRequest) -> Result<ApprovalPolicy, String> {
+        Ok(ApprovalPolicy::Reject)
+    }
+
+    /// 批准人资格实时校验；`Err` 表示插件不可用。
+    fn validate_approver(
+        &self,
+        _approval: &Approval,
+        _approver: &SenderRef,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +34,7 @@ pub struct PermissionService {
     config: PermissionConfig,
     plugin: Option<Box<dyn PermissionPlugin>>,
     journal: AuditJournal,
+    approvals: Option<ApprovalHandle>,
 }
 
 impl PermissionService {
@@ -26,6 +43,7 @@ impl PermissionService {
             config,
             plugin: None,
             journal: AuditJournal::new(),
+            approvals: None,
         }
     }
 
@@ -34,6 +52,17 @@ impl PermissionService {
             config,
             plugin: Some(plugin),
             journal: AuditJournal::new(),
+            approvals: None,
+        }
+    }
+
+    pub fn set_approval_handle(&mut self, handle: ApprovalHandle) {
+        self.approvals = Some(handle);
+    }
+
+    fn invalidate_pending_approvals(&self) {
+        if let Some(handle) = &self.approvals {
+            handle.borrow_mut().invalidate_all_pending();
         }
     }
 
@@ -70,10 +99,61 @@ impl PermissionService {
                             .unwrap_or("unset");
                         (verdict, format!("plugin {authority} verdict"))
                     }
-                    Err(error) => self.strict_fallback(request, &error),
+                    Err(error) => {
+                        self.invalidate_pending_approvals();
+                        self.strict_fallback(request, &error)
+                    }
                 },
-                None => self.strict_fallback(request, "plugin not loaded"),
+                None => {
+                    self.invalidate_pending_approvals();
+                    self.strict_fallback(request, "plugin not loaded")
+                }
             },
+        }
+    }
+
+    pub fn request_approval_policy(
+        &mut self,
+        request: &PermissionRequest,
+    ) -> Result<ApprovalPolicy, String> {
+        match self.config.mode {
+            PermissionMode::Plugin => match &self.plugin {
+                Some(plugin) => match plugin.request_approval(request) {
+                    Ok(policy) => Ok(policy),
+                    Err(error) => {
+                        self.invalidate_pending_approvals();
+                        Err(error)
+                    }
+                },
+                None => {
+                    self.invalidate_pending_approvals();
+                    Err("plugin not loaded".into())
+                }
+            },
+            _ => Ok(ApprovalPolicy::Reject),
+        }
+    }
+
+    pub fn validate_approver(
+        &mut self,
+        approval: &Approval,
+        approver: &SenderRef,
+    ) -> Result<bool, String> {
+        match self.config.mode {
+            PermissionMode::Plugin => match &self.plugin {
+                Some(plugin) => match plugin.validate_approver(approval, approver) {
+                    Ok(ok) => Ok(ok),
+                    Err(error) => {
+                        self.invalidate_pending_approvals();
+                        Err(error)
+                    }
+                },
+                None => {
+                    self.invalidate_pending_approvals();
+                    Err("plugin not loaded".into())
+                }
+            },
+            _ => Ok(false),
         }
     }
 

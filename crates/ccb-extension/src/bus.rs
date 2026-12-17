@@ -1,3 +1,4 @@
+use crate::approval::{ApprovalHandle, new_approval_handle};
 use crate::permission::PermissionService;
 use crate::registry::ToolRegistry;
 use ccb_proto::action::Action;
@@ -18,16 +19,24 @@ pub enum ActionResult {
 pub struct ActionBus {
     registry: ToolRegistry,
     permissions: PermissionService,
+    approvals: ApprovalHandle,
     next_seq: u64,
 }
 
 impl ActionBus {
-    pub fn new(registry: ToolRegistry, permissions: PermissionService) -> Self {
+    pub fn new(registry: ToolRegistry, mut permissions: PermissionService) -> Self {
+        let approvals = new_approval_handle();
+        permissions.set_approval_handle(approvals.clone());
         Self {
             registry,
             permissions,
+            approvals,
             next_seq: 0,
         }
+    }
+
+    pub fn approvals(&self) -> ApprovalHandle {
+        self.approvals.clone()
     }
 
     pub fn registry(&self) -> &ToolRegistry {
@@ -70,9 +79,11 @@ impl ActionBus {
 
         let decision = self.permissions.evaluate(request.clone());
         match decision.verdict {
-            Verdict::Deny => Err(ActionResult::Denied {
-                request_id: request.id,
-            }),
+            Verdict::Deny => {
+                let request_id = request.id.clone();
+                self.approvals.borrow_mut().record_denied(&request, action);
+                Err(ActionResult::Denied { request_id })
+            }
             Verdict::Allow => Ok(()),
         }
     }
