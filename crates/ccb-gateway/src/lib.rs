@@ -5,7 +5,7 @@
 
 use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
 use ccb_adapter_onebot::event::parse_event;
-use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy};
+use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy, SessionConfigValue};
 use ccb_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
 use ccb_core::bridge::Bridge;
 use ccb_core::memory::MemoryRepository;
@@ -145,6 +145,8 @@ pub struct AgentConfig {
     pub permission: AgentPermission,
     #[serde(default)]
     pub session_mode: Option<String>,
+    #[serde(default)]
+    pub config_options: BTreeMap<String, SessionConfigValue>,
     #[serde(default)]
     pub initialize_timeout_secs: Option<u64>,
     #[serde(default)]
@@ -354,6 +356,7 @@ impl Gateway {
                 AgentPermission::Reject => PermissionPolicy::Reject,
             };
             adapter_config.session_mode = agent.session_mode.clone();
+            adapter_config.config_options = agent.config_options.clone();
             if let Some(secs) = agent.initialize_timeout_secs {
                 adapter_config.initialize_timeout = Duration::from_secs(secs);
             }
@@ -857,6 +860,7 @@ room_id = "agent:doubao/room-1"
 sender_id = "doubao"
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
 session_mode = "plan"
+config_options = { model = "smart", trace = true }
 "#,
         )
         .unwrap();
@@ -866,6 +870,14 @@ session_mode = "plan"
         assert_eq!(config.onebot.unwrap().account, "qq");
         assert_eq!(config.agents[0].adapter_id, "doubao");
         assert_eq!(config.agents[0].session_mode.as_deref(), Some("plan"));
+        assert_eq!(
+            config.agents[0].config_options.get("model"),
+            Some(&SessionConfigValue::Select("smart".into()))
+        );
+        assert_eq!(
+            config.agents[0].config_options.get("trace"),
+            Some(&SessionConfigValue::Boolean(true))
+        );
     }
 
     #[test]

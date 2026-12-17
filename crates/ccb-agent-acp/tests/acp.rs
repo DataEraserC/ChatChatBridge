@@ -1,5 +1,6 @@
 use ccb_agent_acp::{
     AcpAgentAdapter, AcpConnection, AgentAdapterConfig, McpServerSpec, PermissionPolicy,
+    SessionConfigOptionKind, SessionConfigValue,
 };
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
@@ -206,6 +207,251 @@ fn session_modes_are_reported_and_can_be_set() {
         other => panic!("expected Rpc error for unknown mode, got {other:?}"),
     }
     connection.stop();
+}
+
+#[test]
+fn session_config_options_are_reported_and_can_be_set() {
+    let argv = vec![env!("CARGO_BIN_EXE_ccb-fake-acp").to_string()];
+    let mut connection =
+        AcpConnection::spawn(&argv, None, &[], PermissionPolicy::Allow).expect("spawn fake acp");
+    connection
+        .initialize(Duration::from_secs(5))
+        .expect("initialize");
+    let session = connection
+        .session_new("/tmp", &[], Duration::from_secs(5))
+        .expect("session/new");
+    let options = &session.config_options;
+    assert_eq!(options.len(), 3);
+    let model = options.iter().find(|option| option.id == "model").unwrap();
+    assert_eq!(model.category.as_deref(), Some("model"));
+    assert_eq!(
+        model.kind,
+        SessionConfigOptionKind::Select {
+            current: "fast".into(),
+            values: vec!["fast".into(), "smart".into()],
+        }
+    );
+    let permissions = options
+        .iter()
+        .find(|option| option.id == "_permissions")
+        .unwrap();
+    assert_eq!(
+        permissions.kind,
+        SessionConfigOptionKind::Select {
+            current: "ask_always".into(),
+            values: vec![
+                "ask_always".into(),
+                "ask_risky".into(),
+                "always_allow".into()
+            ],
+        }
+    );
+    let trace = options.iter().find(|option| option.id == "trace").unwrap();
+    assert_eq!(
+        trace.kind,
+        SessionConfigOptionKind::Boolean { current: false }
+    );
+
+    let updated = connection
+        .set_config_option(
+            &session.session_id,
+            "model",
+            &SessionConfigValue::Select("smart".into()),
+            Duration::from_secs(5),
+        )
+        .expect("set model");
+    let model = updated.iter().find(|option| option.id == "model").unwrap();
+    assert_eq!(
+        model.kind,
+        SessionConfigOptionKind::Select {
+            current: "smart".into(),
+            values: vec!["fast".into(), "smart".into()],
+        }
+    );
+    connection
+        .set_config_option(
+            &session.session_id,
+            "_permissions",
+            &SessionConfigValue::Select("ask_risky".into()),
+            Duration::from_secs(5),
+        )
+        .expect("set permissions");
+    connection
+        .set_config_option(
+            &session.session_id,
+            "trace",
+            &SessionConfigValue::Boolean(true),
+            Duration::from_secs(5),
+        )
+        .expect("set trace");
+    let stop_reason = connection
+        .prompt(&session.session_id, "CONFIG:", Duration::from_secs(5))
+        .expect("prompt");
+    assert_eq!(stop_reason, "config:smart:ask_risky:true");
+
+    match connection.set_config_option(
+        &session.session_id,
+        "model",
+        &SessionConfigValue::Select("turbo".into()),
+        Duration::from_secs(5),
+    ) {
+        Err(ccb_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
+        other => panic!("expected Rpc error for unknown value, got {other:?}"),
+    }
+    connection.stop();
+}
+
+fn collect_adapter_logs(
+    mut config: AgentAdapterConfig,
+    prompt: &str,
+    until: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    let (tx, rx) = mpsc::channel();
+    let log_tx = tx.clone();
+    let adapter = AcpAgentAdapter::start_with_log(
+        config,
+        Arc::new(move |line: &str| {
+            let _ = log_tx.send(line.to_string());
+        }),
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-config"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        rendered_content: json!(prompt),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut lines = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            let done = until(&line);
+            lines.push(line);
+            if done {
+                break;
+            }
+        }
+    }
+    adapter.shutdown();
+    lines
+}
+
+#[test]
+fn agent_adapter_applies_configured_config_options_model_first_and_fail_closed() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake.clone()],
+    );
+    config.config_options = [
+        (
+            "model".to_string(),
+            SessionConfigValue::Select("smart".into()),
+        ),
+        (
+            "_permissions".to_string(),
+            SessionConfigValue::Select("ask_risky".into()),
+        ),
+        ("trace".to_string(), SessionConfigValue::Boolean(true)),
+    ]
+    .into_iter()
+    .collect();
+    let logs = collect_adapter_logs(config, "CONFIG:", |line| {
+        line.contains("stopReason config:smart:ask_risky:true")
+    });
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("stopReason config:smart:ask_risky:true")),
+        "configured options should reach the agent: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|line| line.contains("acp session options:")
+            && line.contains("model=fast [fast|smart]")),
+        "advertised options should be logged: {logs:?}"
+    );
+    let model_at = logs
+        .iter()
+        .position(|line| line.contains("acp session config model=smart"))
+        .expect("model config log");
+    let permissions_at = logs
+        .iter()
+        .position(|line| line.contains("acp session config _permissions=ask_risky"))
+        .expect("permissions config log");
+    assert!(
+        model_at < permissions_at,
+        "model must be applied first: {logs:?}"
+    );
+
+    for (key, value, expected) in [
+        (
+            "missing",
+            SessionConfigValue::Select("x".into()),
+            "not advertised",
+        ),
+        (
+            "model",
+            SessionConfigValue::Select("turbo".into()),
+            "not offered",
+        ),
+        (
+            "trace",
+            SessionConfigValue::Select("true".into()),
+            "is boolean",
+        ),
+    ] {
+        let mut bad = AgentAdapterConfig::with_default_timeouts(
+            "agent:doubao/room-1",
+            "doubao",
+            vec![fake.clone()],
+        );
+        bad.config_options.insert(key.to_string(), value);
+        let logs = collect_adapter_logs(bad, "CONFIG:", |line| line.contains(expected));
+        assert!(
+            logs.iter().any(|line| line.contains(expected)),
+            "expected {expected:?} for {key}: {logs:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_adapter_applies_session_mode_through_config_option_when_modes_are_absent() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake.clone(), "--config-mode-only".into()],
+    );
+    config.session_mode = Some("plan".into());
+    let logs = collect_adapter_logs(config, "MODE:", |line| {
+        line.contains("stopReason mode:plan")
+    });
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("stopReason mode:plan")),
+        "session_mode should fall back to set_config_option: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("acp session config mode=plan")),
+        "mode config application should be logged: {logs:?}"
+    );
+
+    let mut conflict = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake, "--config-mode-only".into()],
+    );
+    conflict.session_mode = Some("plan".into());
+    conflict
+        .config_options
+        .insert("mode".into(), SessionConfigValue::Select("default".into()));
+    let logs = collect_adapter_logs(conflict, "MODE:", |line| line.contains("conflicts with"));
+    assert!(
+        logs.iter().any(|line| line.contains("conflicts with")),
+        "conflicting mode settings must fail: {logs:?}"
+    );
 }
 
 #[test]

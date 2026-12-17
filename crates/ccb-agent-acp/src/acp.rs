@@ -4,6 +4,7 @@
 //! session/prompt / session/cancel / session/close，以及应答 agent 发来的
 //! `session/request_permission` 与拒绝其它未声明支持的请求（fs/terminal）。
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -28,10 +29,37 @@ pub struct SessionModes {
     pub available_modes: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum SessionConfigValue {
+    Select(String),
+    Boolean(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionConfigOptionKind {
+    Select {
+        current: String,
+        values: Vec<String>,
+    },
+    Boolean {
+        current: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionConfigOption {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub kind: SessionConfigOptionKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub session_id: String,
     pub modes: Option<SessionModes>,
+    pub config_options: Vec<SessionConfigOption>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +311,34 @@ impl AcpConnection {
         Ok(())
     }
 
+    pub fn set_config_option(
+        &mut self,
+        session_id: &str,
+        config_id: &str,
+        value: &SessionConfigValue,
+        timeout: Duration,
+    ) -> Result<Vec<SessionConfigOption>, AcpError> {
+        let params = match value {
+            SessionConfigValue::Select(value) => {
+                json!({"sessionId": session_id, "configId": config_id, "value": value})
+            }
+            SessionConfigValue::Boolean(value) => json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "type": "boolean",
+                "value": value
+            }),
+        };
+        let result = self.request("session/set_config_option", params, timeout)?;
+        let options = result
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                AcpError::Protocol("session/set_config_option missing configOptions".into())
+            })?;
+        Ok(parse_config_options(options))
+    }
+
     pub fn session_load(
         &mut self,
         session_id: &str,
@@ -371,7 +427,75 @@ fn parse_session_info(result: &Value) -> Result<SessionInfo, AcpError> {
             available_modes,
         }
     });
-    Ok(SessionInfo { session_id, modes })
+    let config_options = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .map(|items| parse_config_options(items))
+        .unwrap_or_default();
+    Ok(SessionInfo {
+        session_id,
+        modes,
+        config_options,
+    })
+}
+
+fn parse_config_options(items: &[Value]) -> Vec<SessionConfigOption> {
+    items.iter().filter_map(parse_config_option).collect()
+}
+
+fn parse_config_option(item: &Value) -> Option<SessionConfigOption> {
+    let id = item.get("id")?.as_str()?.to_string();
+    let name = item.get("name")?.as_str()?.to_string();
+    let category = item
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let kind = match item.get("type")?.as_str()? {
+        "select" => {
+            let current = item.get("currentValue")?.as_str()?.to_string();
+            let values = parse_select_values(item.get("options")?);
+            SessionConfigOptionKind::Select { current, values }
+        }
+        "boolean" => {
+            let current = item.get("currentValue")?.as_bool()?;
+            SessionConfigOptionKind::Boolean { current }
+        }
+        _ => return None,
+    };
+    Some(SessionConfigOption {
+        id,
+        name,
+        category,
+        kind,
+    })
+}
+
+fn parse_select_values(value: &Value) -> Vec<String> {
+    let mut values = Vec::new();
+    let Some(items) = value.as_array() else {
+        return values;
+    };
+    for item in items {
+        if let Some(group_options) = item.get("options").and_then(Value::as_array) {
+            for option in group_options {
+                if let Some(value) = option.get("value").and_then(Value::as_str) {
+                    values.push(value.to_string());
+                }
+            }
+        } else if let Some(value) = item.get("value").and_then(Value::as_str) {
+            values.push(value.to_string());
+        }
+    }
+    values
+}
+
+impl SessionConfigValue {
+    pub fn describe(&self) -> String {
+        match self {
+            SessionConfigValue::Select(value) => value.clone(),
+            SessionConfigValue::Boolean(value) => value.to_string(),
+        }
+    }
 }
 
 fn write_frame(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), AcpError> {

@@ -50,7 +50,7 @@
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与 `onebot.adapter_id` 一致）、可选 `capabilities` |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[onebot]` | `url`（WS 地址，如 `ws://127.0.0.1:<port>/`）、`account`、`adapter_id`、`token`、`send_timeout_ms` |
-| `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、`session_mode`、初始化/会话/提示超时秒数 |
+| `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、`session_mode`、`config_options`、初始化/会话/提示超时秒数 |
 
 注意：
 
@@ -61,15 +61,22 @@
   （具体实例名与参数按本机 ACP 配置填写）。
 - 工具调用中 `ccb:send` 的目标参数由网关从 MCP 参数中剥离成 Action 目标：
   `target_kind` 为 `merged_room` 或 `room`，`target_id` 为目标 ID，`content` 为消息内容。
-- `session_mode` 可选，值必须是 Agent 在 `session/new` 里返回的 `modes.availableModes`
-  之一（常见如 `default` / `plan`，不同 Agent 不同）。配置了错误或未声明的模式时，
-  网关会报错并断开该会话，不会悄悄回落到 Agent 默认模式。
+- `session_mode` 可选，值必须是 Agent 在 `session/new` 里声明的 mode
+  （`modes.availableModes`；若服务端只提供 `configOptions` 里的 mode 选择项，则按该项校验）。
+  配置了错误或未声明的模式时，网关会报错并断开该会话，不会悄悄回落到 Agent 默认模式。
+- `config_options` 可选，是 `{ key = "<value>" }` 表，值为字符串（select）或布尔（boolean），
+  用于覆盖 Agent 在 `session/new` 返回的 `configOptions`。会话建立时网关会打印
+  `acp session options: modes ...; config [...]`，列出服务端声明的全部选项及其
+  `currentValue`；未在配置里覆盖的项保持服务端当前值。配置里出现的 key 必须被服务端声明，
+  select 值必须在可选项内且类型匹配，否则报错并断开该会话；模型选择项（`model` 或
+  category 为 `model`）会先于其它配置项应用，以兼容切换模型后重设依赖选项的 Agent。
+  `session_mode` 与同一 mode 选择项的 `config_options` 冲突时也会报错。
   ACP 的 mode、`configOptions`、模型选择和 `permission` 只影响 Agent 自己的行为与内部工具；
   它们不改变 CCB 权限判定（Agent 通过 MCP 调 `ccb:*` 仍走 `bootstrap.toml` 配置的权限模式）。
   其中 `permission = "allow"` 会自动同意 Agent 发来的 `session/request_permission`，
-  即自动放行 Agent 内部工具的确认请求；需要更保守时用 `session_mode` 限制 Agent 能力，
-  或设为 `permission = "reject"`。当前网关只接入会话 mode，尚未支持
-  `session/set_config_option` 与模型切换。
+  即自动放行 Agent 内部工具的确认请求；需要更保守时用 `session_mode` / `config_options`
+  限制 Agent 能力，或设为 `permission = "reject"`。当前网关尚未跟踪 Agent 运行中通过
+  `session/update` 推送的 `current_mode_update` / `config_option_update` 来重设已配置选项。
 
 ## 配置 `bootstrap.toml`
 

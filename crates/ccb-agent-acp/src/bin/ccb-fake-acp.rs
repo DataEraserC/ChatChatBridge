@@ -14,8 +14,8 @@ fn main() {
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    let mut sessions: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut session_modes: HashMap<String, String> = HashMap::new();
+    let mut sessions: HashMap<String, SessionState> = HashMap::new();
+    let config_mode_only = std::env::args().any(|arg| arg == "--config-mode-only");
     let mut counter = 0u64;
     let mut next_request_id = 100u64;
     let mut line = String::new();
@@ -66,24 +66,32 @@ fn main() {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                sessions.insert(session_id.clone(), servers);
-                session_modes.insert(session_id.clone(), "default".into());
+                let state = SessionState {
+                    servers,
+                    legacy_modes: !config_mode_only,
+                    mode: "default".into(),
+                    model: "fast".into(),
+                    permissions: "ask_always".into(),
+                    trace: false,
+                };
+                let config_options = config_options_json(&state);
+                let mut result = json!({
+                    "sessionId": session_id,
+                    "configOptions": config_options
+                });
+                if !config_mode_only {
+                    result["modes"] = json!({
+                        "currentModeId": "default",
+                        "availableModes": [
+                            {"id": "default", "name": "Default"},
+                            {"id": "plan", "name": "Plan"}
+                        ]
+                    });
+                }
+                sessions.insert(session_id.clone(), state);
                 write_frame(
                     &mut out,
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": session_id,
-                            "modes": {
-                                "currentModeId": "default",
-                                "availableModes": [
-                                    {"id": "default", "name": "Default"},
-                                    {"id": "plan", "name": "Plan"}
-                                ]
-                            }
-                        }
-                    }),
+                    json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 );
             }
             "session/set_mode" => {
@@ -97,8 +105,10 @@ fn main() {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if mode_id == "default" || mode_id == "plan" {
-                    session_modes.insert(session_id, mode_id);
+                if let Some(state) = sessions.get_mut(&session_id)
+                    && (mode_id == "default" || mode_id == "plan")
+                {
+                    state.mode = mode_id;
                     write_frame(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
                 } else {
                     write_frame(
@@ -111,6 +121,89 @@ fn main() {
                     );
                 }
             }
+            "session/set_config_option" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let config_id = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let value = params.get("value").cloned().unwrap_or(Value::Null);
+                let value_type = params.get("type").and_then(Value::as_str);
+                let Some(state) = sessions.get_mut(&session_id) else {
+                    write_frame(
+                        &mut out,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32602, "message": "unknown session"}
+                        }),
+                    );
+                    continue;
+                };
+                let outcome = match config_id {
+                    "mode" if !state.legacy_modes => match value.as_str() {
+                        Some(v) if value_type.is_none() && (v == "default" || v == "plan") => {
+                            state.mode = v.to_string();
+                            Ok(())
+                        }
+                        _ => Err("unknown mode value"),
+                    },
+                    "model" => match value.as_str() {
+                        Some(v) if value_type.is_none() && (v == "fast" || v == "smart") => {
+                            state.model = v.to_string();
+                            Ok(())
+                        }
+                        _ => Err("unknown model value"),
+                    },
+                    "_permissions" => match value.as_str() {
+                        Some(v)
+                            if value_type.is_none()
+                                && (v == "ask_always"
+                                    || v == "ask_risky"
+                                    || v == "always_allow") =>
+                        {
+                            state.permissions = v.to_string();
+                            Ok(())
+                        }
+                        _ => Err("unknown permissions value"),
+                    },
+                    "trace" => match (value_type, value.as_bool()) {
+                        (Some("boolean"), Some(v)) => {
+                            state.trace = v;
+                            Ok(())
+                        }
+                        _ => Err("trace expects boolean value with type=boolean"),
+                    },
+                    _ => Err("unknown config option"),
+                };
+                match outcome {
+                    Ok(()) => {
+                        let config_options = config_options_json(state);
+                        write_frame(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"configOptions": config_options}
+                            }),
+                        );
+                    }
+                    Err(message) => {
+                        write_frame(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32602, "message": message}
+                            }),
+                        );
+                    }
+                }
+            }
             "session/prompt" => {
                 let session_id = params
                     .get("sessionId")
@@ -119,11 +212,22 @@ fn main() {
                     .to_string();
                 let text = prompt_text(&params);
                 let result = if text.starts_with("MODE:") {
-                    let mode = session_modes
+                    let mode = sessions
                         .get(&session_id)
-                        .cloned()
+                        .map(|state| state.mode.clone())
                         .unwrap_or_else(|| "none".into());
                     json!({"stopReason": format!("mode:{mode}")})
+                } else if text.starts_with("CONFIG:") {
+                    let summary = sessions
+                        .get(&session_id)
+                        .map(|state| {
+                            format!(
+                                "config:{}:{}:{}",
+                                state.model, state.permissions, state.trace
+                            )
+                        })
+                        .unwrap_or_else(|| "config:none".into());
+                    json!({"stopReason": summary})
                 } else if let Some(rest) = text.strip_prefix("PERMISSION:") {
                     let _ = rest;
                     next_request_id += 1;
@@ -146,7 +250,10 @@ fn main() {
                     );
                     let chosen = await_response(&mut reader, request_id);
                     json!({"stopReason": format!("chosen:{chosen}")})
-                } else if let Some(server) = sessions.get(&session_id).and_then(|s| s.first()) {
+                } else if let Some(server) = sessions
+                    .get(&session_id)
+                    .and_then(|state| state.servers.first())
+                {
                     let meta = call_mcp_tool(server, &text);
                     json!({"stopReason": "end_turn", "_meta": meta})
                 } else {
@@ -172,6 +279,66 @@ fn main() {
             }
         }
     }
+}
+
+struct SessionState {
+    servers: Vec<Value>,
+    legacy_modes: bool,
+    mode: String,
+    model: String,
+    permissions: String,
+    trace: bool,
+}
+
+fn config_options_json(state: &SessionState) -> Value {
+    let mut options = Vec::new();
+    if !state.legacy_modes {
+        options.push(json!({
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": state.mode,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "plan", "name": "Plan"}
+            ]
+        }));
+    }
+    options.push(json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": state.model,
+        "options": [{
+            "group": "builtin",
+            "name": "Built-in",
+            "options": [
+                {"value": "fast", "name": "Fast"},
+                {"value": "smart", "name": "Smart"}
+            ]
+        }]
+    }));
+    options.push(json!({
+        "id": "_permissions",
+        "name": "Permissions",
+        "category": "_permissions",
+        "type": "select",
+        "currentValue": state.permissions,
+        "options": [
+            {"value": "ask_always", "name": "Ask always"},
+            {"value": "ask_risky", "name": "Ask risky"},
+            {"value": "always_allow", "name": "Always allow"}
+        ]
+    }));
+    options.push(json!({
+        "id": "trace",
+        "name": "Trace",
+        "type": "boolean",
+        "currentValue": state.trace
+    }));
+    Value::Array(options)
 }
 
 fn prompt_text(params: &Value) -> String {

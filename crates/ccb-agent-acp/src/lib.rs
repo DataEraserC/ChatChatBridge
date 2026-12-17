@@ -7,8 +7,8 @@ pub mod mcp;
 pub mod remote;
 
 pub use acp::{
-    AcpConnection, AcpError, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy, SessionInfo,
-    SessionModes,
+    AcpConnection, AcpError, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy,
+    SessionConfigOption, SessionConfigOptionKind, SessionConfigValue, SessionInfo, SessionModes,
 };
 pub use adapter::{AcpAgentAdapter, AgentAdapterConfig, render_delivery};
 pub use mcp::{McpBackend, McpServer};
