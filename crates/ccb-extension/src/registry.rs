@@ -37,6 +37,17 @@ impl ToolRegistry {
         descriptor: ToolDescriptor,
         executor: Box<dyn ToolExecutor>,
     ) -> Result<(), ContractViolation> {
+        let name = descriptor.name.clone();
+        self.register_descriptor(descriptor)?;
+        self.executors.insert(name, executor);
+        Ok(())
+    }
+
+    /// 只登记描述符（内置工具由上层执行，不放进 executors）。
+    pub fn register_descriptor(
+        &mut self,
+        descriptor: ToolDescriptor,
+    ) -> Result<(), ContractViolation> {
         descriptor.validate()?;
         if self.descriptors.contains_key(&descriptor.name) {
             return Err(ContractViolation(format!(
@@ -44,9 +55,7 @@ impl ToolRegistry {
                 descriptor.name
             )));
         }
-        let name = descriptor.name.clone();
-        self.descriptors.insert(name.clone(), descriptor);
-        self.executors.insert(name, executor);
+        self.descriptors.insert(descriptor.name.clone(), descriptor);
         Ok(())
     }
 

@@ -35,6 +35,10 @@ impl Repository for MemoryRepository {
         self.merged_rooms.insert(merged.id);
     }
 
+    fn merged_room_exists(&self, id: &MergedRoomId) -> bool {
+        self.merged_rooms.contains(id)
+    }
+
     fn add_membership(&mut self, membership: MergedRoomMembership) -> Result<(), StoreError> {
         if !self.rooms.contains_key(&membership.room_id) {
             return Err(StoreError(format!("unknown room {}", membership.room_id)));

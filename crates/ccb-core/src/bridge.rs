@@ -212,6 +212,109 @@ impl<R: Repository> Bridge<R> {
         Ok(message.id)
     }
 
+    fn create_generated_message(
+        &mut self,
+        origin_room_id: &RoomId,
+        speaker: String,
+        content: Value,
+    ) -> Result<Message, CoreError> {
+        self.repo.get_room(origin_room_id).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown room {origin_room_id}"),
+            )
+        })?;
+        self.next_id += 1;
+        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let message = Message {
+            id: message_id,
+            origin_room_id: origin_room_id.clone(),
+            speaker,
+            content,
+            reply_to: None,
+            origin_bridge_id: Some(self.bridge_id.clone()),
+            native_message_id: None,
+        };
+        self.repo
+            .insert_message(message.clone())
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+        Ok(message)
+    }
+
+    fn enqueue_deliveries(
+        &mut self,
+        message: &Message,
+        target_rooms: impl IntoIterator<Item = RoomId>,
+    ) -> Result<(), CoreError> {
+        for target_room_id in target_rooms {
+            let target_room = self.repo.get_room(&target_room_id).ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::TargetNotFound,
+                    format!("unknown room {target_room_id}"),
+                )
+            })?;
+            let rendered = self.renderer.render(message, &target_room);
+            let delivery = Delivery {
+                message_id: message.id.clone(),
+                target_room_id: target_room.id,
+                status: DeliveryStatus::Pending,
+                native_id: None,
+                error: None,
+                rendered_content: Some(rendered),
+            };
+            self.repo.insert_delivery(delivery);
+        }
+        Ok(())
+    }
+
+    /// `ccb:send target=room`：只投目标房间，不进集合历史（不写投影）。
+    pub fn send_to_room(
+        &mut self,
+        source_room_id: &RoomId,
+        target_room_id: &RoomId,
+        speaker: impl Into<String>,
+        content: Value,
+    ) -> Result<MessageId, CoreError> {
+        let message = self.create_generated_message(source_room_id, speaker.into(), content)?;
+        let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown room {target_room_id}"),
+            )
+        })?;
+        self.enqueue_deliveries(&message, std::iter::once(target_room.id))?;
+        Ok(message.id)
+    }
+
+    /// `ccb:send target=merged_room`：进该集合历史（投影），并投集合内除源房间外的房间。
+    pub fn send_to_merged_room(
+        &mut self,
+        source_room_id: &RoomId,
+        merged_room_id: &MergedRoomId,
+        speaker: impl Into<String>,
+        content: Value,
+    ) -> Result<MessageId, CoreError> {
+        if !self.repo.merged_room_exists(merged_room_id) {
+            return Err(CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown merged room {merged_room_id}"),
+            ));
+        }
+        let mut targets = self.repo.rooms_in_merged_room(merged_room_id);
+        if targets.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                format!("merged room {merged_room_id} has no rooms"),
+            ));
+        }
+        targets.remove(source_room_id);
+        let message = self.create_generated_message(source_room_id, speaker.into(), content)?;
+        self.repo
+            .append_projection(merged_room_id.clone(), message.id.clone());
+        self.enqueue_deliveries(&message, targets)?;
+        Ok(message.id)
+    }
+
     /// 处理 outbox 里所有 Pending 投递。重试复用已存的 `rendered_content` 快照；
     /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
     pub fn flush_outbox<F>(&mut self, mut deliver: F) -> Result<FlushReport, CoreError>

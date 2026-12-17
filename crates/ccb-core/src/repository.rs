@@ -21,6 +21,7 @@ pub trait Repository {
     fn get_room(&self, id: &RoomId) -> Option<Room>;
 
     fn put_merged_room(&mut self, merged: MergedRoom);
+    fn merged_room_exists(&self, id: &MergedRoomId) -> bool;
     fn add_membership(&mut self, membership: MergedRoomMembership) -> Result<(), StoreError>;
     fn memberships_for_room(&self, room_id: &RoomId) -> BTreeSet<MergedRoomId>;
     fn rooms_in_merged_room(&self, merged_room_id: &MergedRoomId) -> BTreeSet<RoomId>;

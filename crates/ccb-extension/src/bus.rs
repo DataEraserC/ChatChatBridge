@@ -34,6 +34,10 @@ impl ActionBus {
         &self.registry
     }
 
+    pub fn registry_mut(&mut self) -> &mut ToolRegistry {
+        &mut self.registry
+    }
+
     pub fn permissions(&self) -> &PermissionService {
         &self.permissions
     }
@@ -42,12 +46,13 @@ impl ActionBus {
         &mut self.permissions
     }
 
-    pub fn execute(&mut self, action: Action) -> ActionResult {
+    /// 解析工具、生成 PermissionRequest、判定并留 journal；不执行。
+    pub fn authorize(&mut self, action: &Action) -> Result<(), ActionResult> {
         let Some(descriptor) = self.registry.get(&action.action_type).cloned() else {
-            return ActionResult::Failed {
+            return Err(ActionResult::Failed {
                 code: ErrorCode::NotFound,
                 message: format!("unknown tool {}", action.action_type),
-            };
+            });
         };
 
         self.next_seq += 1;
@@ -65,16 +70,28 @@ impl ActionBus {
 
         let decision = self.permissions.evaluate(request.clone());
         match decision.verdict {
-            Verdict::Deny => ActionResult::Denied {
+            Verdict::Deny => Err(ActionResult::Denied {
                 request_id: request.id,
-            },
-            Verdict::Allow => match self.registry.execute(&action) {
-                Ok(value) => ActionResult::Succeeded { value },
-                Err(error) => ActionResult::Failed {
-                    code: error.code,
-                    message: error.message,
-                },
+            }),
+            Verdict::Allow => Ok(()),
+        }
+    }
+
+    /// 执行已通过 `authorize` 的动作，不再重复判定。
+    pub fn execute_authorized(&self, action: &Action) -> ActionResult {
+        match self.registry.execute(action) {
+            Ok(value) => ActionResult::Succeeded { value },
+            Err(error) => ActionResult::Failed {
+                code: error.code,
+                message: error.message,
             },
         }
+    }
+
+    pub fn execute(&mut self, action: Action) -> ActionResult {
+        if let Err(result) = self.authorize(&action) {
+            return result;
+        }
+        self.execute_authorized(&action)
     }
 }
