@@ -215,6 +215,7 @@ fn fake_onebot(event: Value) -> FakeOneBot {
 #[test]
 fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
     let onebot_bin = debug_binary("ccb-adapter-onebot");
+    let acp_adapter_bin = debug_binary("ccb-adapter-agent-acp");
     let fake_acp = debug_binary("ccb-fake-acp");
     let mcp_binary = debug_binary("ccb-mcp-stdio");
     let server = fake_onebot(json!({
@@ -239,14 +240,32 @@ fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
         "ccb-gateway-e2e-agent-{}-{nonce}.sqlite3",
         std::process::id()
     ));
+    let agent_config_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-e2e-agent-{}-{nonce}.toml",
+        std::process::id()
+    ));
+    let agent_config = format!(
+        r#"
+adapter_id = "doubao"
+room_id = "agent:doubao/room-1"
+sender_id = "doubao"
+argv = ["{fake_acp}"]
+permission = "allow"
+mcp_command = "{mcp_binary}"
+session_db_path = "{agent_sessions_path}"
+initialize_timeout_secs = 10
+session_timeout_secs = 10
+prompt_timeout_secs = 20
+"#,
+        agent_sessions_path = agent_sessions_path.display()
+    );
+    std::fs::write(&agent_config_path, agent_config).unwrap();
     let config_text = format!(
         r#"
 bridge_id = "bridge-e2e"
 poll_interval_ms = 10
 flush_interval_ms = 1000
 database_path = "{db_path}"
-agent_sessions_path = "{agent_sessions_path}"
-mcp_command = "{mcp_binary}"
 
 [[rooms]]
 id = "qq:group/9001"
@@ -263,19 +282,18 @@ args = ["--adapter-id", "qq", "--account", "qq", "--url", "{url}", "--rooms", "q
 startup_timeout_secs = 5
 deliver_timeout_secs = 5
 
-[[agents]]
+[[adapters]]
 adapter_id = "doubao"
-room_id = "agent:doubao/room-1"
-sender_id = "doubao"
-argv = ["{fake_acp}"]
-initialize_timeout_secs = 10
-session_timeout_secs = 10
-prompt_timeout_secs = 20
+command = "{acp_adapter_bin}"
+args = ["--config", "{agent_config_path}"]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
 "#,
         url = server.url,
         onebot_bin = onebot_bin,
+        acp_adapter_bin = acp_adapter_bin,
+        agent_config_path = agent_config_path.display(),
         db_path = db_path.display(),
-        agent_sessions_path = agent_sessions_path.display()
     );
     let config = GatewayConfig::from_toml_str(&config_text).unwrap();
     let bootstrap = BootstrapConfig::from_toml_str(
@@ -312,6 +330,7 @@ mode = "wide"
     server.join.join().unwrap();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&agent_sessions_path);
+    let _ = std::fs::remove_file(&agent_config_path);
 }
 
 #[test]
@@ -325,10 +344,6 @@ fn external_adapter_process_registers_ingests_and_receives_delivery() {
         "ccb-gateway-fixture-{}-{nonce}.sqlite3",
         std::process::id()
     ));
-    let agent_sessions_path = std::env::temp_dir().join(format!(
-        "ccb-gateway-fixture-agent-{}-{nonce}.sqlite3",
-        std::process::id()
-    ));
     let capture_path = std::env::temp_dir().join(format!(
         "ccb-gateway-fixture-capture-{}-{nonce}.jsonl",
         std::process::id()
@@ -339,7 +354,6 @@ bridge_id = "bridge-fixture"
 poll_interval_ms = 5
 flush_interval_ms = 10
 database_path = "{db_path}"
-agent_sessions_path = "{agent_sessions_path}"
 mcp_listen = "127.0.0.1:0"
 
 [[adapters]]
@@ -361,7 +375,6 @@ id = "M"
 rooms = ["fixture:room/1", "fixture:room/2"]
 "#,
         db_path = db_path.display(),
-        agent_sessions_path = agent_sessions_path.display(),
         fixture = fixture,
         capture = capture_path.display(),
     );
@@ -394,7 +407,6 @@ mode = "wide"
     );
     gateway.shutdown();
     let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(&agent_sessions_path);
     let _ = std::fs::remove_file(&capture_path);
 }
 
@@ -409,15 +421,10 @@ fn external_adapter_rejects_protocol_version_mismatch() {
         "ccb-gateway-bad-version-{}-{nonce}.sqlite3",
         std::process::id()
     ));
-    let agent_sessions_path = std::env::temp_dir().join(format!(
-        "ccb-gateway-bad-version-agent-{}-{nonce}.sqlite3",
-        std::process::id()
-    ));
     let config_text = format!(
         r#"
 bridge_id = "bridge-bad-version"
 database_path = "{db_path}"
-agent_sessions_path = "{agent_sessions_path}"
 mcp_listen = "127.0.0.1:0"
 
 [[adapters]]
@@ -426,7 +433,6 @@ command = "{fixture}"
 args = ["--adapter-id", "bad", "--register-version", "999"]
 "#,
         db_path = db_path.display(),
-        agent_sessions_path = agent_sessions_path.display(),
         fixture = fixture,
     );
     let config = GatewayConfig::from_toml_str(&config_text).unwrap();
@@ -443,5 +449,4 @@ mode = "wide"
     };
     assert!(error.contains("protocol version 999"), "{error}");
     let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(&agent_sessions_path);
 }

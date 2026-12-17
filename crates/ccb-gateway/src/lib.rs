@@ -6,10 +6,6 @@
 mod adapter_process;
 
 use adapter_process::{AdapterEvent, ExternalAdapter};
-use ccb_adapter_agent_acp::acp::{McpServerSpec, PermissionPolicy};
-use ccb_adapter_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
-use ccb_adapter_agent_acp::session::SharedAgentSessionStore;
-use ccb_adapter_agent_acp::sqlite_session::SqliteAgentSessionStore;
 use ccb_core::bridge::Bridge;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
@@ -33,8 +29,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -47,21 +41,15 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub merged_rooms: Vec<MergedRoomConfig>,
     #[serde(default)]
-    pub agents: Vec<AgentConfig>,
-    #[serde(default)]
     pub adapters: Vec<AdapterProcessConfig>,
     #[serde(default)]
     pub mcp_listen: Option<String>,
-    #[serde(default)]
-    pub mcp_command: Option<String>,
     #[serde(default = "default_poll_ms")]
     pub poll_interval_ms: u64,
     #[serde(default = "default_flush_ms")]
     pub flush_interval_ms: u64,
     #[serde(default = "default_database_path")]
     pub database_path: String,
-    #[serde(default = "default_agent_sessions_path")]
-    pub agent_sessions_path: String,
 }
 
 fn default_bridge_id() -> String {
@@ -70,10 +58,6 @@ fn default_bridge_id() -> String {
 
 fn default_database_path() -> String {
     "state/ccb.sqlite3".into()
-}
-
-fn default_agent_sessions_path() -> String {
-    "state/agent_sessions.sqlite3".into()
 }
 
 fn default_poll_ms() -> u64 {
@@ -90,14 +74,11 @@ impl Default for GatewayConfig {
             bridge_id: default_bridge_id(),
             rooms: Vec::new(),
             merged_rooms: Vec::new(),
-            agents: Vec::new(),
             adapters: Vec::new(),
             mcp_listen: None,
-            mcp_command: None,
             poll_interval_ms: default_poll_ms(),
             flush_interval_ms: default_flush_ms(),
             database_path: default_database_path(),
-            agent_sessions_path: default_agent_sessions_path(),
         }
     }
 }
@@ -116,35 +97,6 @@ pub struct RoomConfig {
 pub struct MergedRoomConfig {
     pub id: String,
     pub rooms: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentPermission {
-    #[default]
-    Allow,
-    Reject,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentConfig {
-    pub adapter_id: String,
-    pub room_id: String,
-    pub sender_id: String,
-    pub argv: Vec<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub permission: AgentPermission,
-    #[serde(default)]
-    pub initialize_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub session_timeout_secs: Option<u64>,
-    #[serde(default)]
-    pub prompt_timeout_secs: Option<u64>,
 }
 
 impl GatewayConfig {
@@ -173,9 +125,8 @@ pub struct AdapterProcessConfig {
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
-    agents: BTreeMap<String, AcpAgentAdapter>,
     external_adapters: BTreeMap<String, ExternalAdapter>,
-    agent_senders: HashMap<String, String>,
+    mcp_senders: HashMap<String, String>,
     mcp_listener: TcpListener,
     mcp_endpoint: String,
     mcp_token: String,
@@ -189,14 +140,6 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
-        let agent_sessions =
-            SqliteAgentSessionStore::open(&config.agent_sessions_path).map_err(|error| {
-                format!(
-                    "open agent session database {}: {error}",
-                    config.agent_sessions_path
-                )
-            })?;
-        let session_store: SharedAgentSessionStore = Arc::new(agent_sessions);
         let mut bridge = Bridge::new(config.bridge_id.clone(), store, Box::new(CanonicalRenderer));
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
@@ -208,33 +151,33 @@ impl Gateway {
             bridge.register_room(built);
             registered_rooms.insert(room.id.clone(), room.adapter_id.clone());
         }
-        for agent in &config.agents {
-            if let Some(existing) = registered_rooms.get(&agent.room_id)
-                && existing != &agent.adapter_id
-            {
-                return Err(format!(
-                    "agent room {} already configured with adapter {existing}",
-                    agent.room_id
-                ));
-            }
-            if !registered_rooms.contains_key(&agent.room_id) {
-                bridge.register_room(Room::new(
-                    RoomId::new(agent.room_id.clone()),
-                    AdapterId::new(agent.adapter_id.clone()),
-                ));
-                registered_rooms.insert(agent.room_id.clone(), agent.adapter_id.clone());
-            }
-        }
+
+        let listen = config
+            .mcp_listen
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
+        let mcp_listener =
+            TcpListener::bind(&listen).map_err(|e| format!("bind mcp endpoint {listen}: {e}"))?;
+        mcp_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set mcp listener nonblocking: {e}"))?;
+        let mcp_endpoint = mcp_listener
+            .local_addr()
+            .map_err(|e| format!("mcp endpoint local_addr: {e}"))?
+            .to_string();
+        let mcp_token = generate_token();
+        let host_env = vec![
+            ("CCB_GATEWAY_MCP_ENDPOINT".into(), mcp_endpoint.clone()),
+            ("CCB_GATEWAY_MCP_TOKEN".into(), mcp_token.clone()),
+        ];
+
         let mut external_adapters = BTreeMap::new();
+        let mut mcp_senders = HashMap::new();
         for adapter_config in &config.adapters {
             if adapter_config.adapter_id.is_empty() {
                 return Err("adapter adapter_id must not be empty".into());
             }
-            let duplicate_agent = config
-                .agents
-                .iter()
-                .any(|agent| agent.adapter_id == adapter_config.adapter_id);
-            if external_adapters.contains_key(&adapter_config.adapter_id) || duplicate_agent {
+            if external_adapters.contains_key(&adapter_config.adapter_id) {
                 return Err(format!(
                     "duplicate adapter_id {}",
                     adapter_config.adapter_id
@@ -244,8 +187,12 @@ impl Gateway {
                 Duration::from_secs(adapter_config.startup_timeout_secs.unwrap_or(5));
             let deliver_timeout =
                 Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(10));
-            let mut started =
-                ExternalAdapter::start(adapter_config, startup_timeout, deliver_timeout)?;
+            let mut started = ExternalAdapter::start(
+                adapter_config,
+                &host_env,
+                startup_timeout,
+                deliver_timeout,
+            )?;
             for room in &started.rooms {
                 if let Some(existing) = registered_rooms.get(room.id.as_str())
                     && existing != room.adapter_id.as_str()
@@ -261,6 +208,18 @@ impl Gateway {
                     room.id.as_str().to_string(),
                     room.adapter_id.as_str().to_string(),
                 );
+            }
+            for binding in &started.senders {
+                if let Some(existing) = mcp_senders.insert(
+                    binding.room_id.as_str().to_string(),
+                    binding.sender_id.as_str().to_string(),
+                ) {
+                    started.adapter.shutdown();
+                    return Err(format!(
+                        "multiple adapters registered MCP sender for room {} (existing {existing})",
+                        binding.room_id
+                    ));
+                }
             }
             external_adapters.insert(adapter_config.adapter_id.clone(), started.adapter);
         }
@@ -284,83 +243,14 @@ impl Gateway {
 
         let engine = build_command_engine(&mut runtime, bootstrap)?;
 
-        let listen = config
-            .mcp_listen
-            .clone()
-            .unwrap_or_else(|| "127.0.0.1:0".to_string());
-        let mcp_listener =
-            TcpListener::bind(&listen).map_err(|e| format!("bind mcp endpoint {listen}: {e}"))?;
-        mcp_listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("set mcp listener nonblocking: {e}"))?;
-        let mcp_endpoint = mcp_listener
-            .local_addr()
-            .map_err(|e| format!("mcp endpoint local_addr: {e}"))?
-            .to_string();
-        let mcp_token = generate_token();
-
-        let mcp_command = config
-            .mcp_command
-            .clone()
-            .unwrap_or_else(default_mcp_command);
-
-        let mut agents = BTreeMap::new();
-        let mut agent_senders = HashMap::new();
-        for agent in &config.agents {
-            if agents.contains_key(&agent.adapter_id) {
-                return Err(format!("duplicate agent adapter_id {}", agent.adapter_id));
-            }
-            let mut adapter_config = AgentAdapterConfig::with_default_timeouts(
-                agent.room_id.clone(),
-                agent.sender_id.clone(),
-                agent.argv.clone(),
-            );
-            adapter_config.cwd = agent.cwd.as_ref().map(PathBuf::from);
-            adapter_config.envs = agent
-                .env
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            adapter_config.permission = match agent.permission {
-                AgentPermission::Allow => PermissionPolicy::Allow,
-                AgentPermission::Reject => PermissionPolicy::Reject,
-            };
-            if let Some(secs) = agent.initialize_timeout_secs {
-                adapter_config.initialize_timeout = Duration::from_secs(secs);
-            }
-            if let Some(secs) = agent.session_timeout_secs {
-                adapter_config.session_timeout = Duration::from_secs(secs);
-            }
-            if let Some(secs) = agent.prompt_timeout_secs {
-                adapter_config.prompt_timeout = Duration::from_secs(secs);
-            }
-            let mut mcp_env = adapter_config.envs.clone();
-            mcp_env.push(("CCB_MCP_ENDPOINT".into(), mcp_endpoint.clone()));
-            mcp_env.push(("CCB_MCP_TOKEN".into(), mcp_token.clone()));
-            mcp_env.push(("CCB_AGENT_ROOM_ID".into(), agent.room_id.clone()));
-            mcp_env.push(("CCB_AGENT_SENDER_ID".into(), agent.sender_id.clone()));
-            adapter_config.mcp_server = Some(McpServerSpec {
-                name: "ccb".into(),
-                command: mcp_command.clone(),
-                args: Vec::new(),
-                env: mcp_env,
-            });
-            let log = Arc::new(|message: &str| eprintln!("ccb-gateway: {message}"));
-            let adapter =
-                AcpAgentAdapter::start_with_log(adapter_config, session_store.clone(), log);
-            agents.insert(agent.adapter_id.clone(), adapter);
-            agent_senders.insert(agent.room_id.clone(), agent.sender_id.clone());
-        }
-
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
 
         Ok(Self {
             runtime,
             engine,
-            agents,
             external_adapters,
-            agent_senders,
+            mcp_senders,
             mcp_listener,
             mcp_endpoint,
             mcp_token,
@@ -407,11 +297,9 @@ impl Gateway {
 
     pub fn shutdown(self) {
         let Self {
-            agents,
             mut external_adapters,
             ..
         } = self;
-        drop(agents);
         for (_, adapter) in external_adapters.iter_mut() {
             adapter.shutdown();
         }
@@ -609,10 +497,10 @@ impl Gateway {
         else {
             return tool_error("invalid_argument", "tools/call requires name");
         };
-        let Some(expected_sender) = self.agent_senders.get(room_id) else {
+        let Some(expected_sender) = self.mcp_senders.get(room_id) else {
             return tool_error(
                 "invalid_argument",
-                format!("room {room_id} is not a configured agent room"),
+                format!("room {room_id} has no registered adapter sender"),
             );
         };
         if expected_sender != sender_id {
@@ -664,15 +552,11 @@ impl Gateway {
     fn flush_outbox(&mut self) {
         let Self {
             runtime,
-            agents,
             external_adapters,
             ..
         } = self;
         let result = runtime.bridge_mut().flush_outbox(|adapter_id, request| {
             let key = adapter_id.as_str();
-            if let Some(agent) = agents.get(key) {
-                return Ok(agent.push(request));
-            }
             if let Some(adapter) = external_adapters.get_mut(key) {
                 return adapter.deliver(request);
             }
@@ -795,24 +679,6 @@ fn tool_error(code: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "code": code, "message": message.into()})
 }
 
-fn default_mcp_command() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("ccb-mcp-stdio");
-            if sibling.exists() {
-                return sibling.to_string_lossy().into_owned();
-            }
-            if let Some(parent) = dir.parent() {
-                let sibling = parent.join("ccb-mcp-stdio");
-                if sibling.exists() {
-                    return sibling.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-    "ccb-mcp-stdio".into()
-}
-
 fn generate_token() -> String {
     let mut bytes = [0u8; 16];
     let filled = std::fs::File::open("/dev/urandom")
@@ -835,48 +701,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_parses_rooms_and_agents() {
+    fn config_parses_rooms_and_external_adapters() {
         let config = GatewayConfig::from_toml_str(
             r#"
 bridge_id = "b-test"
 poll_interval_ms = 10
 mcp_listen = "127.0.0.1:0"
 database_path = "/tmp/ccb-test.sqlite3"
-agent_sessions_path = "/tmp/ccb-agent-sessions.sqlite3"
 
 [[rooms]]
 id = "qq:group/123"
 adapter_id = "qq"
 
-[[rooms]]
-id = "agent:doubao/room-1"
-adapter_id = "doubao"
-
 [[merged_rooms]]
 id = "M"
 rooms = ["qq:group/123", "agent:doubao/room-1"]
 
-[[agents]]
+[[adapters]]
 adapter_id = "doubao"
-room_id = "agent:doubao/room-1"
-sender_id = "doubao"
-argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
+command = "/opt/ccb/ccb-adapter-agent-acp"
+args = ["--config", "/opt/ccb/agent-acp.toml"]
 "#,
         )
         .unwrap();
         assert_eq!(config.bridge_id, "b-test");
-        assert_eq!(config.rooms.len(), 2);
+        assert_eq!(config.rooms.len(), 1);
         assert_eq!(config.merged_rooms[0].rooms.len(), 2);
-        assert_eq!(config.agents[0].adapter_id, "doubao");
+        assert_eq!(config.adapters[0].adapter_id, "doubao");
         assert_eq!(config.database_path, "/tmp/ccb-test.sqlite3");
-        assert_eq!(
-            config.agent_sessions_path,
-            "/tmp/ccb-agent-sessions.sqlite3"
-        );
     }
 
     #[test]
-    fn config_rejects_acp_session_options_in_gateway_toml() {
+    fn config_rejects_embedded_agents() {
         let error = GatewayConfig::from_toml_str(
             r#"
 [[agents]]
@@ -884,7 +740,6 @@ adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
 sender_id = "doubao"
 argv = ["agent"]
-session_mode = "plan"
 "#,
         )
         .unwrap_err();
@@ -921,7 +776,7 @@ startup_timeout_secs = 3
             GatewayConfig::from_toml_str(include_str!("../../../deploy/gateway.example.toml"))
                 .unwrap();
         assert_eq!(gateway.rooms.len(), 1);
-        assert_eq!(gateway.agents.len(), 1);
+        assert_eq!(gateway.adapters.len(), 2);
         let bootstrap =
             BootstrapConfig::from_toml_str(include_str!("../../../deploy/bootstrap.example.toml"))
                 .unwrap();

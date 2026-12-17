@@ -102,6 +102,7 @@ fn run() -> Result<(), String> {
             version: args.register_version,
             adapter_id: adapter_id.clone(),
             rooms,
+            senders: Vec::new(),
         },
     )
     .map_err(|error| format!("send register: {error}"))?;

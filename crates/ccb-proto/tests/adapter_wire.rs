@@ -1,4 +1,6 @@
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, SenderBinding, WireResult,
+};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MessageId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
@@ -21,6 +23,10 @@ fn adapter_wire_messages_round_trip() {
             RoomId::new("fixture:room/1"),
             AdapterId::new("fixture"),
         )],
+        senders: vec![SenderBinding {
+            room_id: RoomId::new("fixture:room/1"),
+            sender_id: SenderId::new("fixture-agent"),
+        }],
     };
     assert_eq!(roundtrip(&register), register);
 
@@ -96,10 +102,26 @@ fn adapter_wire_is_tagged_and_versioned() {
         version: ADAPTER_WIRE_VERSION,
         adapter_id: AdapterId::new("fixture"),
         rooms: Vec::new(),
+        senders: Vec::new(),
     })
     .unwrap();
     assert_eq!(register["type"], "register");
     assert_eq!(register["version"], ADAPTER_WIRE_VERSION);
+    let legacy = serde_json::from_value::<AdapterToHost>(json!({
+        "type": "register",
+        "version": ADAPTER_WIRE_VERSION,
+        "adapter_id": "fixture"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy,
+        AdapterToHost::Register {
+            version: ADAPTER_WIRE_VERSION,
+            adapter_id: AdapterId::new("fixture"),
+            rooms: Vec::new(),
+            senders: Vec::new(),
+        }
+    );
 
     assert!(
         serde_json::from_value::<AdapterToHost>(json!({

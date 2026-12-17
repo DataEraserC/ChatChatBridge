@@ -26,6 +26,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -69,7 +70,6 @@ dependencies = [
 name = "ccb-gateway"
 version = "0.1.0"
 dependencies = [
- "ccb-adapter-agent-acp",
  "ccb-core",
  "ccb-extension",
  "ccb-proto",

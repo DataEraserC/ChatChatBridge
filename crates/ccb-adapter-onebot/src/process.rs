@@ -103,6 +103,7 @@ pub fn run(config: Config) -> Result<(), String> {
             version: ADAPTER_WIRE_VERSION,
             adapter_id: adapter_id.clone(),
             rooms,
+            senders: Vec::new(),
         },
     )
     .map_err(|error| format!("send register: {error}"))?;

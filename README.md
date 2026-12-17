@@ -6,7 +6,7 @@
 - `ccb-core`：房间、MergedRoom、去重、outbox 与投递渲染。
 - `ccb-extension`：指令、工具注册、权限判定、审批、委托。
 - `ccb-adapter-onebot`：OneBot 11 WebSocket 适配器（独立进程，走 `adapter_wire`）。
-- `ccb-adapter-agent-acp`：通用 ACP Agent 适配器与 MCP stdio 工具面。
+- `ccb-adapter-agent-acp`：通用 ACP Agent 适配器（独立进程，走 `adapter_wire`）与 MCP stdio 工具面。
 - `ccb-adapter-fixture`：测试用外部适配器进程，验证 stdio 适配器协议与宿主。
 - `ccb-gateway`：组合以上部分的网关进程。
 
@@ -20,7 +20,8 @@ cargo test --offline
 ## 运行
 
 部署与配置说明见 [`docs/running.md`](docs/running.md)；
-配置模板见 [`deploy/gateway.example.toml`](deploy/gateway.example.toml) 与
+配置模板见 [`deploy/gateway.example.toml`](deploy/gateway.example.toml)、
+[`deploy/agent-acp.example.toml`](deploy/agent-acp.example.toml) 与
 [`deploy/bootstrap.example.toml`](deploy/bootstrap.example.toml)。
 
 ```bash

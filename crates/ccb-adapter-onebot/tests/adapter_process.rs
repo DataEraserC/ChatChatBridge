@@ -289,11 +289,13 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             version,
             adapter_id,
             rooms,
+            senders,
         } => {
             assert_eq!(version, ADAPTER_WIRE_VERSION);
             assert_eq!(adapter_id.as_str(), "qq-test");
             let room_ids: Vec<_> = rooms.iter().map(|room| room.id.as_str()).collect();
             assert_eq!(room_ids, ["qq:group/123", "qq:private/42"]);
+            assert!(senders.is_empty());
         }
         other => panic!("expected register, got {other:?}"),
     }

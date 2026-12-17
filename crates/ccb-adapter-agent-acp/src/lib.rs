@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod adapter;
 pub mod mcp;
+pub mod process;
 pub mod remote;
 pub mod session;
 pub mod sqlite_session;

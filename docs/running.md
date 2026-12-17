@@ -6,29 +6,35 @@
 
 ## 组成与链路
 
-一个网关进程包含三部分：
+一个网关进程拉起若干独立适配器子进程，并提供一个 MCP 回连入口：
 
 1. **OneBot 11 适配器进程**：网关通过 `[[adapters]]` 拉起独立的
    `ccb-adapter-onebot` 子进程，它用桥接账号连接 OneBot WebSocket 服务，
    收群聊/私聊事件，并通过同一连接发送 `send_group_msg` / `send_private_msg`。
    房间 ID 形如 `<account>:group/<群号>` 或 `<account>:private/<用户号>`；
    `account` 与 `adapter_id` 默认都是 `qq`。
-2. **ACP Agent 适配器**：按 `[[agents]]` 启动 ACP Agent 子进程
-   （当前仍由网关内嵌实现，后续迁到独立进程）
+2. **ACP Agent 适配器进程**：网关通过 `[[adapters]]` 拉起独立的
+   `ccb-adapter-agent-acp` 子进程（每个 Agent 一份自己的 TOML 配置），
+   它再按配置的 `argv` 启动 ACP Agent
    （JSON-RPC 2.0 over stdio，`protocolVersion = 1`），
    在 `session/new` 时把本地 MCP 工具面注入给 Agent，并向其推送房间投递。
+   虚拟房间 `room_id` 到 ACP `sessionId` 的映射和会话选项由该适配器保存在自己的
+   SQLite 数据库中，与 CCB core 的数据库物理分离。
 3. **MCP 回连入口**：网关在 `127.0.0.1` 监听一个临时端口，生成一次性随机 token，
-   通过环境变量 `CCB_MCP_ENDPOINT` / `CCB_MCP_TOKEN` /
-   `CCB_AGENT_ROOM_ID` / `CCB_AGENT_SENDER_ID` 注入每个 Agent 会话的 MCP 配置。
-   Agent 通过 `ccb-mcp-stdio` 调 `tools/list`、`tools/call`，
-   网关按配置的 Agent 身份校验后执行 `ccb:*` 工具并返回结果。
+   通过环境变量 `CCB_GATEWAY_MCP_ENDPOINT` / `CCB_GATEWAY_MCP_TOKEN` 注入每个
+   `[[adapters]]` 子进程。ACP 适配器在 `register` 消息里声明
+   `(room_id, sender_id)` 身份绑定，再把这些值翻译为
+   `CCB_MCP_ENDPOINT` / `CCB_MCP_TOKEN` / `CCB_AGENT_ROOM_ID` / `CCB_AGENT_SENDER_ID`
+   传给 Agent 的 `ccb-mcp-stdio`。Agent 调 `tools/list`、`tools/call` 时，
+   网关按适配器注册的绑定校验 `room_id` / `sender_id`，再执行 `ccb:*` 工具。
 
-`core` 不知道平台类型：OneBot 事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
-路由；Agent 调用工具的结果也走同一套 Action / outbox。
+`core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
+路由；Agent 调用工具的结果也走同一套 Action / outbox。新增平台适配器或 Agent 适配器
+只需提供新的独立进程与配置，不需要修改或重新编译 `ccb-gateway`。
 
 核心状态（房间、消息、投影、投递）持久化在 `database_path` 指向的 SQLite 数据库里，
-默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 agent 适配器持久化在独立的
-`agent_sessions_path`，默认 `state/agent_sessions.sqlite3`。两个库物理分离、各自维护
+默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 ACP Agent 适配器持久化在它自己配置的
+`session_db_path`（默认 `state/agent_sessions.sqlite3`）。两个库物理分离、各自维护
 schema，目录不存在时启动会自动创建。
 
 ## 准备 OneBot 账号
@@ -53,42 +59,59 @@ schema，目录不存在时启动会自动创建。
 | `poll_interval_ms` | 主循环轮询间隔，默认 `50` |
 | `flush_interval_ms` | outbox 定时 flush 间隔，默认 `1000` |
 | `database_path` | CCB 核心状态 SQLite 路径，默认 `state/ccb.sqlite3` |
-| `agent_sessions_path` | ACP 适配器会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
-| `mcp_command` | 注入给 Agent 的 `ccb-mcp-stdio` 可执行文件路径；缺省时在网关二进制同目录或上一层目录查找 |
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与适配器进程的 `adapter_id` 一致）、可选 `capabilities` |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[[adapters]]` | 外部适配器子进程：`adapter_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`deliver_timeout_secs`（默认 10） |
-| `[[agents]]` | 一个 ACP Agent（当前内嵌实现）：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、初始化/会话/提示超时秒数；ACP 会话选项在数据库中配置 |
 
 ### 外部适配器进程
 
 `[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`）：
-进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id` 与房间清单），之后通过
-`ingest` 上报入站消息、接收 `deliver` 请求并返回 `DeliverResult`。适配器进程自行负责平台连接、
-房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
+进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id`、房间清单
+`rooms` 与 MCP 身份绑定 `senders`），之后通过 `ingest` 上报入站消息、接收 `deliver`
+请求并返回 `DeliverResult`。适配器进程自行负责平台连接、房间标识与自有状态存储；
+网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
 
-OneBot 适配器已经以独立进程提供：`ccb-adapter-onebot`。它接受
-`--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
-`--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
-它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
+- OneBot 适配器：`ccb-adapter-onebot` 接受
+  `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
+  `--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入
+  （不要把真实 token 写进仓库）。它注册的房间必须使用 `<account>:` 前缀，
+  例如 `qq:group/<group-id>`。
+- ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
+  一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
 
-当前 `[[agents]]` 仍走网关内的现有实现；后续会把 ACP Agent 适配器也迁到独立进程。
-`[[adapters]]` 声明的 `adapter_id` 不能与其它适配器或 `[[agents]]` 冲突；注册的房间在
-`[[merged_rooms]]` 链接前登记。
+### 配置 `agent-acp.toml`
+
+| 字段 | 说明 |
+| --- | --- |
+| `adapter_id` | 必须与网关 `[[adapters]]` 中该项的 `adapter_id` 一致 |
+| `room_id` | 提供给 CCB/MergedRoom 的稳定虚拟房间号，如 `agent:doubao/room-1` |
+| `sender_id` | 该 Agent 通过 MCP 调工具时使用的 sender 身份 |
+| `argv` | 启动 ACP Agent 的命令与参数，例如 `multi-instance doubao-cli 1 ... acp serve` |
+| `cwd` | 可选，ACP Agent 工作目录 |
+| `env` | 可选，传给 ACP Agent 子进程的环境变量表 |
+| `permission` | `allow` 或 `reject`，自动同意或拒绝 ACP 的 `session/request_permission` |
+| `mcp_command` | 可选，`ccb-mcp-stdio` 路径；缺省在适配器二进制同目录、上一层目录或 `PATH` 查找 |
+| `session_db_path` | ACP 会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
+| `initialize_timeout_secs` | 可选，ACP `initialize` 超时，默认 30s |
+| `session_timeout_secs` | 可选，`session/new` / `load` / 选项设置超时，默认 120s |
+| `prompt_timeout_secs` | 可选，`session/prompt` 超时，默认 300s |
 
 注意：
 
-- Agent 的 `room_id` 会自动登记成房间，`adapter_id` 不能与该房间已登记的其他适配器冲突。
-- `[[merged_rooms]]` 引用的房间必须先登记，否则启动失败。
+- 适配器注册的房间在 `[[merged_rooms]]` 链接前登记，因此 `[[merged_rooms]]` 可以直接引用
+  ACP 适配器或 OneBot 适配器注册的房间；引用了未登记房间仍会启动失败。
+- 一个 `[[adapters]]` 的 `adapter_id` 不能重复；适配器不能注册已被其它适配器占用的房间。
 - Agent 的 `argv` 必须启动支持 ACP `protocolVersion = 1` 的子进程。
   例如可用的 ACP 启动方式之一是 `multi-instance doubao-cli 1 ... acp serve`
   （具体实例名与参数按本机 ACP 配置填写）。
 - 工具调用中 `ccb:send` 的目标参数由网关从 MCP 参数中剥离成 Action 目标：
   `target_kind` 为 `merged_room` 或 `room`，`target_id` 为目标 ID，`content` 为消息内容。
-- ACP 会话映射与选项由 agent 适配器保存在 `agent_sessions_path` 的
-  `acp_agent_sessions` 表里，按虚拟房间 `room_id` 配置，不再写进 `gateway.toml`。
-  该表列包括 `room_id`、`session_id`、
+- MCP 调用只能使用适配器 `register.senders` 声明的 `(room_id, sender_id)`；
+  绑定到未注册房间、空 sender 或重复绑定都会被网关拒绝启动。
+- ACP 会话映射与选项由 ACP 适配器保存在 `session_db_path` 的
+  `acp_agent_sessions` 表里，按虚拟房间 `room_id` 配置，不写进 `gateway.toml` 或
+  `agent-acp.toml`。该表列包括 `room_id`、`session_id`、
   `status`（`active`/`broken`）、`error`、`session_mode` 与 `config_options`（JSON）：
   - 首次投递且没有会话记录时，适配器调用 `session/new` 并把返回的 `sessionId` 写入记录；
     之后进程重启或重连时，若已有 `session_id`，适配器调用 `session/load` 续接同一会话。
@@ -100,8 +123,9 @@ OneBot 适配器已经以独立进程提供：`ccb-adapter-onebot`。它接受
     `configOptions` 里的 mode 选择项，则按该项校验）。配置了错误或未声明的模式时会报错并
     断开该会话，不会悄悄回落到 Agent 默认模式。
   - `config_options` 是 JSON 对象，值为字符串（select）或布尔（boolean），用于覆盖 Agent
-    返回的 `configOptions`。会话建立/恢复时网关会打印
-    `acp session options: modes ...; config [...]`，列出服务端声明的全部选项及其
+    返回的 `configOptions`。会话建立/恢复时适配器会记录
+    `acp session options: modes ...; config [...]`（日志经网关打印为
+    `ccb-gateway: adapter <adapter-id>: ...`），列出服务端声明的全部选项及其
     `currentValue`；未在配置里覆盖的项保持服务端当前值。配置里出现的 key 必须被服务端声明，
     select 值必须在可选项内且类型匹配，否则报错并断开该会话；模型选择项（`model` 或
     category 为 `model`）会先于其它配置项应用，以兼容切换模型后重设依赖选项的 Agent。
@@ -164,6 +188,7 @@ ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
 4. 测试命令与审批时，可发送 `/approve <request-id>` 等指令；宽模式下必须有对应审批人。
 
 仓库自带的无外部依赖端到端测试用假 OneBot WebSocket 与假 ACP Agent 覆盖同一条链路：
+`ccb-adapter-onebot` 与 `ccb-adapter-agent-acp` 都以独立子进程运行：
 
 ```bash
 cargo test --offline -p ccb-gateway

@@ -1,7 +1,9 @@
 //! 外部适配器进程宿主：拉起子进程、完成注册握手、转发投递与入站结果。
 
 use crate::AdapterProcessConfig;
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, SenderBinding, WireResult,
+};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::AdapterId;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, IngestOutcome, PortError};
@@ -22,6 +24,7 @@ pub enum AdapterEvent {
 pub struct StartedExternalAdapter {
     pub adapter: ExternalAdapter,
     pub rooms: Vec<Room>,
+    pub senders: Vec<SenderBinding>,
 }
 
 pub struct ExternalAdapter {
@@ -39,6 +42,7 @@ pub struct ExternalAdapter {
 impl ExternalAdapter {
     pub fn start(
         config: &AdapterProcessConfig,
+        host_env: &[(String, String)],
         startup_timeout: Duration,
         deliver_timeout: Duration,
     ) -> Result<StartedExternalAdapter, String> {
@@ -46,6 +50,11 @@ impl ExternalAdapter {
         command
             .args(&config.args)
             .envs(&config.env)
+            .envs(
+                host_env
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -135,14 +144,23 @@ impl ExternalAdapter {
                     version,
                     adapter_id,
                     rooms,
+                    senders,
                 })) => {
-                    if let Err(error) =
-                        validate_registration(&config.adapter_id, version, &adapter_id, &rooms)
-                    {
+                    if let Err(error) = validate_registration(
+                        &config.adapter_id,
+                        version,
+                        &adapter_id,
+                        &rooms,
+                        &senders,
+                    ) {
                         adapter.terminate();
                         return Err(error);
                     }
-                    return Ok(StartedExternalAdapter { adapter, rooms });
+                    return Ok(StartedExternalAdapter {
+                        adapter,
+                        rooms,
+                        senders,
+                    });
                 }
                 Ok(AdapterEvent::Message(AdapterToHost::Log { message })) => {
                     eprintln!("ccb-gateway: adapter {}: {message}", config.adapter_id);
@@ -367,6 +385,7 @@ fn validate_registration(
     version: u32,
     adapter_id: &AdapterId,
     rooms: &[Room],
+    senders: &[SenderBinding],
 ) -> Result<(), String> {
     if version != ADAPTER_WIRE_VERSION {
         return Err(format!(
@@ -393,5 +412,87 @@ fn validate_registration(
             ));
         }
     }
+    let mut sender_rooms = BTreeSet::new();
+    for binding in senders {
+        if binding.sender_id.as_str().trim().is_empty() {
+            return Err(format!(
+                "adapter {adapter_id} registered an empty sender for room {}",
+                binding.room_id
+            ));
+        }
+        if !room_ids.contains(binding.room_id.as_str()) {
+            return Err(format!(
+                "adapter {adapter_id} bound sender {} to unregistered room {}",
+                binding.sender_id, binding.room_id
+            ));
+        }
+        if !sender_rooms.insert(binding.room_id.as_str().to_string()) {
+            return Err(format!(
+                "adapter {adapter_id} registered duplicate sender for room {}",
+                binding.room_id
+            ));
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ccb_proto::ids::{RoomId, SenderId};
+
+    fn room(adapter: &str, room: &str) -> Room {
+        Room::new(RoomId::new(room), AdapterId::new(adapter))
+    }
+
+    fn binding(room: &str, sender: &str) -> SenderBinding {
+        SenderBinding {
+            room_id: RoomId::new(room),
+            sender_id: SenderId::new(sender),
+        }
+    }
+
+    #[test]
+    fn registration_validates_sender_bindings() {
+        let adapter = AdapterId::new("agent");
+        let rooms = vec![room("agent", "agent:room/1")];
+        validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[binding("agent:room/1", "sender")],
+        )
+        .unwrap();
+        let error = validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[binding("agent:room/missing", "sender")],
+        )
+        .unwrap_err();
+        assert!(error.contains("unregistered room"), "{error}");
+        let error = validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[binding("agent:room/1", "  ")],
+        )
+        .unwrap_err();
+        assert!(error.contains("empty sender"), "{error}");
+        let error = validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[
+                binding("agent:room/1", "one"),
+                binding("agent:room/1", "two"),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("duplicate sender"), "{error}");
+    }
 }

@@ -3,12 +3,20 @@
 //! 适配器作为独立子进程运行，不链接进 `ccb`。启动后第一条有效消息必须是
 //! `register`；之后双方可双向发送 `ingest` / `deliver` / 结果 / 日志。
 
-use crate::ids::AdapterId;
+use crate::ids::{AdapterId, RoomId, SenderId};
 use crate::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
 pub const ADAPTER_WIRE_VERSION: u32 = 1;
+
+/// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SenderBinding {
+    pub room_id: RoomId,
+    pub sender_id: SenderId,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -18,6 +26,8 @@ pub enum AdapterToHost {
         adapter_id: AdapterId,
         #[serde(default)]
         rooms: Vec<Room>,
+        #[serde(default)]
+        senders: Vec<SenderBinding>,
     },
     Ingest {
         request_id: u64,
