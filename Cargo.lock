@@ -12,6 +12,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-agent-acp"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ccb-core"
 version = "0.1.0"
 dependencies = [

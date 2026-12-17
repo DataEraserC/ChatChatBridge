@@ -1,0 +1,18 @@
+[package]
+name = "ccb-agent-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "ccb-mcp-stdio"
+path = "src/bin/ccb-mcp-stdio.rs"
+
+[[bin]]
+name = "ccb-fake-acp"
+path = "src/bin/ccb-fake-acp.rs"

@@ -1,0 +1,466 @@
+//! ACP（Agent Client Protocol）stdio 客户端：一行一条 JSON-RPC 2.0。
+//!
+//! 只做桥需要的最小集合：initialize / session/new / session/load /
+//! session/prompt / session/cancel / session/close，以及应答 agent 发来的
+//! `session/request_permission` 与拒绝其它未声明支持的请求（fs/terminal）。
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+pub const PROTOCOL_VERSION: u64 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPolicy {
+    Allow,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpError {
+    Spawn(String),
+    Closed,
+    Timeout(String),
+    Protocol(String),
+    Rpc { code: i64, message: String },
+    UnsupportedVersion(String),
+}
+
+impl std::fmt::Display for AcpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AcpError::Spawn(m) => write!(f, "agent spawn failed: {m}"),
+            AcpError::Closed => f.write_str("agent connection closed"),
+            AcpError::Timeout(m) => write!(f, "acp timeout: {m}"),
+            AcpError::Protocol(m) => write!(f, "acp protocol error: {m}"),
+            AcpError::Rpc { code, message } => write!(f, "acp rpc error {code}: {message}"),
+            AcpError::UnsupportedVersion(v) => {
+                write!(f, "unsupported ACP protocol version: {v}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AcpError {}
+
+/// ACP `session/new` 的 `mcpServers` 条目（stdio 形态）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl McpServerSpec {
+    pub fn to_json(&self) -> Value {
+        let env: Vec<Value> = self
+            .env
+            .iter()
+            .map(|(name, value)| json!({"name": name, "value": value}))
+            .collect();
+        json!({
+            "name": self.name,
+            "command": self.command,
+            "args": self.args,
+            "env": env,
+        })
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, AcpError>>>>>;
+
+pub struct AcpConnection {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Pending,
+    closed: Arc<AtomicBool>,
+    next_id: u64,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl AcpConnection {
+    pub fn spawn(
+        argv: &[String],
+        cwd: Option<&Path>,
+        envs: &[(String, String)],
+        permission: PermissionPolicy,
+    ) -> Result<Self, AcpError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(AcpError::Spawn("empty argv".into()));
+        };
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| AcpError::Spawn(format!("{program}: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AcpError::Spawn("missing child stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AcpError::Spawn("missing child stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AcpError::Spawn("missing child stderr".into()))?;
+
+        let stdin = Arc::new(Mutex::new(stdin));
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+
+        let reader_stdin = stdin.clone();
+        let reader_pending = pending.clone();
+        let reader_closed = closed.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                handle_incoming(
+                    value,
+                    permission,
+                    &reader_stdin,
+                    &reader_pending,
+                    &reader_closed,
+                );
+            }
+            reader_closed.store(true, Ordering::SeqCst);
+            let mut map = reader_pending.lock().unwrap();
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(AcpError::Closed));
+            }
+        });
+
+        let tail = stderr_tail.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let mut tail = tail.lock().unwrap();
+                tail.push_back(line);
+                if tail.len() > 20 {
+                    tail.pop_front();
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            pending,
+            closed,
+            next_id: 0,
+            stderr_tail,
+        })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, AcpError> {
+        if self.is_closed() {
+            return Err(AcpError::Closed);
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if let Err(error) = write_frame(&self.stdin, &frame) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(error);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(AcpError::Timeout(format!(
+                    "{method} after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AcpError::Closed),
+        }
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) {
+        let frame = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        let _ = write_frame(&self.stdin, &frame);
+    }
+
+    pub fn initialize(&mut self, timeout: Duration) -> Result<Value, AcpError> {
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientCapabilities": {
+                "fs": {"readTextFile": false, "writeTextFile": false},
+                "terminal": false
+            },
+            "clientInfo": {"name": "ccb-acp", "version": env!("CARGO_PKG_VERSION")}
+        });
+        let result = self.request("initialize", params, timeout)?;
+        let version = result.get("protocolVersion").and_then(Value::as_u64);
+        if version != Some(PROTOCOL_VERSION) {
+            let theirs = result
+                .get("protocolVersion")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "null".into());
+            return Err(AcpError::UnsupportedVersion(theirs));
+        }
+        Ok(result)
+    }
+
+    pub fn session_new(
+        &mut self,
+        cwd: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+    ) -> Result<String, AcpError> {
+        let servers: Vec<Value> = mcp_servers.iter().map(McpServerSpec::to_json).collect();
+        let params = json!({"cwd": cwd, "mcpServers": servers});
+        let result = self.request("session/new", params, timeout)?;
+        result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| AcpError::Protocol("session/new missing sessionId".into()))
+    }
+
+    pub fn session_load(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        mcp_servers: &[McpServerSpec],
+        timeout: Duration,
+    ) -> Result<(), AcpError> {
+        let servers: Vec<Value> = mcp_servers.iter().map(McpServerSpec::to_json).collect();
+        let params = json!({"sessionId": session_id, "cwd": cwd, "mcpServers": servers});
+        self.request("session/load", params, timeout)?;
+        Ok(())
+    }
+
+    pub fn prompt(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<String, AcpError> {
+        let params = json!({
+            "sessionId": session_id,
+            "prompt": [{"type": "text", "text": text}]
+        });
+        let result = self.request("session/prompt", params, timeout)?;
+        Ok(result
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string())
+    }
+
+    pub fn cancel(&mut self, session_id: &str) {
+        self.notify("session/cancel", json!({"sessionId": session_id}));
+    }
+
+    pub fn close_session(&mut self, session_id: &str, timeout: Duration) -> Result<(), AcpError> {
+        self.request("session/close", json!({"sessionId": session_id}), timeout)?;
+        Ok(())
+    }
+
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn stop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut map = self.pending.lock().unwrap();
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(AcpError::Closed));
+        }
+    }
+}
+
+impl Drop for AcpConnection {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_frame(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> Result<(), AcpError> {
+    let mut text = serde_json::to_string(value)
+        .map_err(|e| AcpError::Protocol(format!("serialize frame: {e}")))?;
+    text.push('\n');
+    let mut guard = stdin.lock().unwrap();
+    guard
+        .write_all(text.as_bytes())
+        .and_then(|()| guard.flush())
+        .map_err(|_| AcpError::Closed)
+}
+
+fn handle_incoming(
+    value: Value,
+    permission: PermissionPolicy,
+    stdin: &Arc<Mutex<ChildStdin>>,
+    pending: &Pending,
+    closed: &Arc<AtomicBool>,
+) {
+    let method = value.get("method").and_then(Value::as_str);
+    let id = value.get("id").cloned();
+    match (method, id) {
+        (Some(method), Some(id)) if !id.is_null() => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            let (result, error) = if method == "session/request_permission" {
+                (Some(answer_permission(&params, permission)), None)
+            } else {
+                (
+                    None,
+                    Some(json!({"code": -32601, "message": format!("method not found: {method}")})),
+                )
+            };
+            let mut response = json!({"jsonrpc": "2.0", "id": id});
+            if let Some(result) = result {
+                response["result"] = result;
+            }
+            if let Some(error) = error {
+                response["error"] = error;
+            }
+            let _ = write_frame(stdin, &response);
+        }
+        (Some(_), _) => {}
+        (None, Some(id)) => {
+            let Some(key) = id.as_u64() else {
+                return;
+            };
+            let Some(tx) = pending.lock().unwrap().remove(&key) else {
+                return;
+            };
+            let outcome = if let Some(error) = value.get("error") {
+                let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("agent error")
+                    .to_string();
+                Err(AcpError::Rpc { code, message })
+            } else if closed.load(Ordering::SeqCst) {
+                Err(AcpError::Closed)
+            } else {
+                Ok(value.get("result").cloned().unwrap_or(Value::Null))
+            };
+            let _ = tx.send(outcome);
+        }
+        _ => {}
+    }
+}
+
+fn answer_permission(params: &Value, policy: PermissionPolicy) -> Value {
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let prefix = match policy {
+        PermissionPolicy::Allow => "allow",
+        PermissionPolicy::Reject => "reject",
+    };
+    let kind_of = |option: &Value| {
+        option
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let picked = options
+        .iter()
+        .find(|option| kind_of(option).starts_with(prefix))
+        .or_else(|| options.iter().find(|o| kind_of(o).starts_with("allow")))
+        .or_else(|| options.first());
+    match picked.and_then(|option| option.get("optionId").and_then(Value::as_str)) {
+        Some(option_id) => json!({
+            "outcome": {"outcome": "selected", "optionId": option_id}
+        }),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_answer_picks_by_policy() {
+        let params = json!({
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ]
+        });
+        assert_eq!(
+            answer_permission(&params, PermissionPolicy::Allow),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}})
+        );
+        assert_eq!(
+            answer_permission(&params, PermissionPolicy::Reject),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}})
+        );
+        assert_eq!(
+            answer_permission(&json!({}), PermissionPolicy::Allow),
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+
+    #[test]
+    fn mcp_spec_json_shape() {
+        let spec = McpServerSpec {
+            name: "ccb".into(),
+            command: "/bin/ccb-mcp-stdio".into(),
+            args: vec!["--flag".into()],
+            env: vec![("A".into(), "1".into())],
+        };
+        assert_eq!(
+            spec.to_json(),
+            json!({
+                "name": "ccb",
+                "command": "/bin/ccb-mcp-stdio",
+                "args": ["--flag"],
+                "env": [{"name": "A", "value": "1"}]
+            })
+        );
+    }
+}
