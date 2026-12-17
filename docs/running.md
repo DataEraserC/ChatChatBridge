@@ -66,7 +66,10 @@
   网关会报错并断开该会话，不会悄悄回落到 Agent 默认模式。
   ACP 的 mode、`configOptions`、模型选择和 `permission` 只影响 Agent 自己的行为与内部工具；
   它们不改变 CCB 权限判定（Agent 通过 MCP 调 `ccb:*` 仍走 `bootstrap.toml` 配置的权限模式）。
-  当前网关只接入会话 mode，尚未支持 `session/set_config_option` 与模型切换。
+  其中 `permission = "allow"` 会自动同意 Agent 发来的 `session/request_permission`，
+  即自动放行 Agent 内部工具的确认请求；需要更保守时用 `session_mode` 限制 Agent 能力，
+  或设为 `permission = "reject"`。当前网关只接入会话 mode，尚未支持
+  `session/set_config_option` 与模型切换。
 
 ## 配置 `bootstrap.toml`
 
