@@ -1,0 +1,195 @@
+use ccb_core::bridge::Bridge;
+use ccb_core::error::CoreError;
+use ccb_core::repository::Repository;
+use ccb_proto::error::{ContractViolation, ErrorCode};
+use ccb_proto::ids::MessageId;
+use ccb_proto::message::Message;
+use ccb_proto::port::{InboundEnvelope, IngestOutcome};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommand {
+    pub name: String,
+    pub raw_args: String,
+}
+
+/// 指令匹配只看 canonical `Message.content["text"]`，且只在入站时匹配一次。
+pub fn parse_command(content: &Value) -> Option<ParsedCommand> {
+    let text = content.get("text")?.as_str()?;
+    let rest = text.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let name = parts.next()?;
+    if name.is_empty() {
+        return None;
+    }
+    let raw_args = parts.next().unwrap_or("").trim().to_string();
+    Some(ParsedCommand {
+        name: name.to_string(),
+        raw_args,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandReply {
+    pub speaker: String,
+    pub content: Value,
+}
+
+pub struct CommandContext<'a> {
+    pub message: &'a Message,
+    pub command: &'a ParsedCommand,
+}
+
+pub trait CommandHandler {
+    fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError>;
+}
+
+pub struct CommandFn<F>(pub F);
+
+impl<F> CommandHandler for CommandFn<F>
+where
+    F: Fn(&CommandContext<'_>) -> Result<CommandReply, CoreError>,
+{
+    fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError> {
+        (self.0)(ctx)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandExecution {
+    Replied {
+        command: String,
+        reply: CommandReply,
+    },
+    Failed {
+        command: String,
+        error: CoreError,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CommandOutcome {
+    Replied {
+        command: String,
+        message_id: MessageId,
+    },
+    Failed {
+        command: String,
+        error: CoreError,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CommandIngest {
+    pub ingest: IngestOutcome,
+    pub command: Option<CommandOutcome>,
+}
+
+/// 插件注册的指令拦截器目录。
+#[derive(Default)]
+pub struct CommandEngine {
+    handlers: BTreeMap<String, Box<dyn CommandHandler>>,
+}
+
+impl CommandEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        handler: Box<dyn CommandHandler>,
+    ) -> Result<(), ContractViolation> {
+        let name = name.into();
+        if name.is_empty() || name.contains('/') || name.chars().any(char::is_whitespace) {
+            return Err(ContractViolation(format!(
+                "invalid command name {name:?}: must be a single non-empty token without '/'"
+            )));
+        }
+        if self.handlers.contains_key(&name) {
+            return Err(ContractViolation(format!(
+                "duplicate command interceptor: {name}"
+            )));
+        }
+        self.handlers.insert(name, handler);
+        Ok(())
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.handlers.contains_key(name)
+    }
+
+    /// 对 canonical 消息匹配一次指令；没有匹配返回 `None`。
+    pub fn execute(&self, message: &Message) -> Option<CommandExecution> {
+        let command = parse_command(&message.content)?;
+        let handler = self.handlers.get(&command.name)?;
+        let ctx = CommandContext {
+            message,
+            command: &command,
+        };
+        Some(match handler.handle(&ctx) {
+            Ok(reply) => CommandExecution::Replied {
+                command: command.name,
+                reply,
+            },
+            Err(error) => CommandExecution::Failed {
+                command: command.name,
+                error,
+            },
+        })
+    }
+}
+
+/// 入站管线：消息照常入库/广播（指令消息不吞），Accepted 后按 canonical 内容
+/// 匹配一次指令；有回复则作为公开 Message 投递到原广播域（含源房间）。
+pub fn ingest_with_commands<R: Repository>(
+    bridge: &mut Bridge<R>,
+    engine: &CommandEngine,
+    envelope: InboundEnvelope,
+) -> Result<CommandIngest, CoreError> {
+    let ingest = bridge.ingest(envelope)?;
+    let message_id = match &ingest {
+        IngestOutcome::Accepted { message_id } => message_id.clone(),
+        _ => {
+            return Ok(CommandIngest {
+                ingest,
+                command: None,
+            });
+        }
+    };
+
+    let message = bridge
+        .repository()
+        .get_message(&message_id)
+        .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "ingested message missing"))?;
+
+    let Some(execution) = engine.execute(&message) else {
+        return Ok(CommandIngest {
+            ingest,
+            command: None,
+        });
+    };
+
+    let command = match execution {
+        CommandExecution::Replied { command, reply } => {
+            let reply_id = bridge.publish_reply(
+                &message.origin_room_id,
+                reply.speaker,
+                reply.content,
+                Some(message.id.clone()),
+            )?;
+            CommandOutcome::Replied {
+                command,
+                message_id: reply_id,
+            }
+        }
+        CommandExecution::Failed { command, error } => CommandOutcome::Failed { command, error },
+    };
+
+    Ok(CommandIngest {
+        ingest,
+        command: Some(command),
+    })
+}

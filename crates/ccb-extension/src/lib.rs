@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod bus;
+pub mod commands;
 pub mod journal;
 pub mod permission;
 pub mod registry;

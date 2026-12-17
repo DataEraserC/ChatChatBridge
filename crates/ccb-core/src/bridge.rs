@@ -1,4 +1,4 @@
-use crate::broadcast::plan_broadcast;
+use crate::broadcast::{plan_broadcast, plan_reply_broadcast};
 use crate::error::CoreError;
 use crate::render::Renderer;
 use crate::repository::Repository;
@@ -146,6 +146,70 @@ impl<R: Repository> Bridge<R> {
         Ok(IngestOutcome::Accepted {
             message_id: message.id,
         })
+    }
+
+    /// 生成一条 CCB 自己的新消息（如指令的工具返回值）并投递：
+    /// 广播域与同源房间的消息相同，但**包含源房间自身**。
+    /// 该消息不经过入站管线，不会被再次当作新消息或重复匹配指令。
+    pub fn publish_reply(
+        &mut self,
+        origin_room_id: &RoomId,
+        speaker: impl Into<String>,
+        content: Value,
+        reply_to: Option<MessageId>,
+    ) -> Result<MessageId, CoreError> {
+        let room = self.repo.get_room(origin_room_id).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown room {origin_room_id}"),
+            )
+        })?;
+
+        self.next_id += 1;
+        let message_id = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+        let message = Message {
+            id: message_id,
+            origin_room_id: room.id.clone(),
+            speaker: speaker.into(),
+            content,
+            reply_to,
+            origin_bridge_id: Some(self.bridge_id.clone()),
+            native_message_id: None,
+        };
+        self.repo
+            .insert_message(message.clone())
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+
+        let origin_memberships = self.repo.memberships_for_room(&room.id);
+        let plan = plan_reply_broadcast(&room.id, &origin_memberships, |merged| {
+            self.repo.rooms_in_merged_room(merged)
+        });
+
+        for merged_room_id in &plan.projection_merged_rooms {
+            self.repo
+                .append_projection(merged_room_id.clone(), message.id.clone());
+        }
+
+        for target_room_id in &plan.target_rooms {
+            let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::TargetNotFound,
+                    format!("membership points to missing room {target_room_id}"),
+                )
+            })?;
+            let rendered = self.renderer.render(&message, &target_room);
+            let delivery = Delivery {
+                message_id: message.id.clone(),
+                target_room_id: target_room.id,
+                status: DeliveryStatus::Pending,
+                native_id: None,
+                error: None,
+                rendered_content: Some(rendered),
+            };
+            self.repo.insert_delivery(delivery);
+        }
+
+        Ok(message.id)
     }
 
     /// 处理 outbox 里所有 Pending 投递。重试复用已存的 `rendered_content` 快照；
