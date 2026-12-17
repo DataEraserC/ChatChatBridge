@@ -29,6 +29,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-adapter-fixture"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ccb-adapter-onebot"
 version = "0.1.0"
 dependencies = [

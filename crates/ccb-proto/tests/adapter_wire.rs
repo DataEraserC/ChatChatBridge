@@ -1,0 +1,123 @@
+use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::error::ErrorCode;
+use ccb_proto::ids::{AdapterId, MessageId, RoomId, SenderId};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::room::Room;
+use serde_json::json;
+
+fn roundtrip<T>(message: &T) -> T
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    serde_json::from_value(serde_json::to_value(message).unwrap()).unwrap()
+}
+
+#[test]
+fn adapter_wire_messages_round_trip() {
+    let register = AdapterToHost::Register {
+        version: ADAPTER_WIRE_VERSION,
+        adapter_id: AdapterId::new("fixture"),
+        rooms: vec![Room::new(
+            RoomId::new("fixture:room/1"),
+            AdapterId::new("fixture"),
+        )],
+    };
+    assert_eq!(roundtrip(&register), register);
+
+    let ingest = AdapterToHost::Ingest {
+        request_id: 1,
+        envelope: InboundEnvelope {
+            room_id: RoomId::new("fixture:room/1"),
+            sender_id: SenderId::new("alice"),
+            native_message_id: "native-1".into(),
+            content: json!({"text": "hi"}),
+            reply_to_native_id: None,
+            origin_bridge_id: None,
+        },
+    };
+    assert_eq!(roundtrip(&ingest), ingest);
+
+    let host_ingest_result = HostToAdapter::IngestResult {
+        request_id: 1,
+        result: WireResult::Ok {
+            value: IngestOutcome::Accepted {
+                message_id: MessageId::new("msg-1"),
+            },
+        },
+    };
+    assert_eq!(roundtrip(&host_ingest_result), host_ingest_result);
+
+    let deliver = HostToAdapter::Deliver {
+        request_id: 2,
+        request: DeliverRequest {
+            message_id: MessageId::new("msg-1"),
+            target_room_id: RoomId::new("fixture:room/2"),
+            rendered_content: json!({"text": "hi"}),
+        },
+    };
+    assert_eq!(roundtrip(&deliver), deliver);
+
+    let deliver_result = AdapterToHost::DeliverResult {
+        request_id: 2,
+        result: WireResult::Ok {
+            value: DeliverOutcome::Sent {
+                native_id: "out-1".into(),
+            },
+        },
+    };
+    assert_eq!(roundtrip(&deliver_result), deliver_result);
+
+    let error = HostToAdapter::IngestResult {
+        request_id: 3,
+        result: WireResult::Err {
+            error: PortError {
+                code: ErrorCode::TargetNotFound,
+                message: "unknown room".into(),
+                retryable: false,
+            },
+        },
+    };
+    assert_eq!(roundtrip(&error), error);
+    assert_eq!(roundtrip(&HostToAdapter::Shutdown), HostToAdapter::Shutdown);
+}
+
+#[test]
+fn adapter_wire_is_tagged_and_versioned() {
+    let value = serde_json::to_value(AdapterToHost::Log {
+        message: "ready".into(),
+    })
+    .unwrap();
+    assert_eq!(value, json!({"type": "log", "message": "ready"}));
+
+    let value = serde_json::to_value(HostToAdapter::Shutdown).unwrap();
+    assert_eq!(value, json!({"type": "shutdown"}));
+
+    let register = serde_json::to_value(AdapterToHost::Register {
+        version: ADAPTER_WIRE_VERSION,
+        adapter_id: AdapterId::new("fixture"),
+        rooms: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(register["type"], "register");
+    assert_eq!(register["version"], ADAPTER_WIRE_VERSION);
+
+    assert!(
+        serde_json::from_value::<AdapterToHost>(json!({
+            "type": "bogus"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<HostToAdapter>(json!({
+            "type": "deliver",
+            "request_id": 1,
+            "request": {
+                "message_id": "m1",
+                "target_room_id": "r1",
+                "rendered_content": {"text": "hi"},
+                "extra": true
+            }
+        }))
+        .is_err()
+    );
+}

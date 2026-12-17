@@ -230,3 +230,135 @@ mode = "wide"
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&agent_sessions_path);
 }
+
+#[test]
+fn external_adapter_process_registers_ingests_and_receives_delivery() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-fixture-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let agent_sessions_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-fixture-agent-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let capture_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-fixture-capture-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-fixture"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+agent_sessions_path = "{agent_sessions_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--text", "hello process",
+    "--capture", "{capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        agent_sessions_path = agent_sessions_path.display(),
+        fixture = fixture,
+        capture = capture_path.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let record = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Ok(text) = std::fs::read_to_string(&capture_path)
+            && let Some(line) = text.lines().find(|line| !line.trim().is_empty())
+        {
+            break serde_json::from_str::<Value>(line).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for external adapter delivery"
+        );
+    };
+    assert_eq!(record["request"]["target_room_id"], "fixture:room/2");
+    assert_eq!(
+        record["request"]["rendered_content"],
+        json!({"text": "hello process"})
+    );
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&agent_sessions_path);
+    let _ = std::fs::remove_file(&capture_path);
+}
+
+#[test]
+fn external_adapter_rejects_protocol_version_mismatch() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-bad-version-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let agent_sessions_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-bad-version-agent-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-bad-version"
+database_path = "{db_path}"
+agent_sessions_path = "{agent_sessions_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "bad"
+command = "{fixture}"
+args = ["--adapter-id", "bad", "--register-version", "999"]
+"#,
+        db_path = db_path.display(),
+        agent_sessions_path = agent_sessions_path.display(),
+        fixture = fixture,
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let error = match Gateway::new(config, &bootstrap) {
+        Ok(_) => panic!("version mismatch must fail startup"),
+        Err(error) => error,
+    };
+    assert!(error.contains("protocol version 999"), "{error}");
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&agent_sessions_path);
+}

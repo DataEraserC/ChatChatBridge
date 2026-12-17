@@ -1,0 +1,179 @@
+//! 测试用外部适配器进程：通过 adapter_wire 协议注册、入站、接收投递。
+
+use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::ids::{AdapterId, RoomId, SenderId};
+use ccb_proto::port::{DeliverOutcome, InboundEnvelope};
+use ccb_proto::room::Room;
+use serde_json::json;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+
+struct Args {
+    adapter_id: String,
+    rooms: Vec<String>,
+    inbound_room: Option<String>,
+    sender_id: String,
+    text: String,
+    capture: Option<String>,
+    register_version: u32,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut adapter_id = "fixture".to_string();
+    let mut rooms: Option<Vec<String>> = None;
+    let mut inbound_room = None;
+    let mut sender_id = "fixture-user".to_string();
+    let mut text = "hello".to_string();
+    let mut capture = None;
+    let mut register_version = ADAPTER_WIRE_VERSION;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
+        match arg.as_str() {
+            "--adapter-id" => adapter_id = next()?,
+            "--rooms" => {
+                rooms = Some(
+                    next()?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|room| !room.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+            "--inbound-room" => inbound_room = Some(next()?),
+            "--sender-id" => sender_id = next()?,
+            "--text" => text = next()?,
+            "--capture" => capture = Some(next()?),
+            "--register-version" => {
+                register_version = next()?
+                    .parse::<u32>()
+                    .map_err(|error| format!("invalid --register-version: {error}"))?;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let rooms = rooms.unwrap_or_else(|| {
+        vec![
+            format!("{adapter_id}:room/1"),
+            format!("{adapter_id}:room/2"),
+        ]
+    });
+    Ok(Args {
+        adapter_id,
+        rooms,
+        inbound_room,
+        sender_id,
+        text,
+        capture,
+        register_version,
+    })
+}
+
+fn send(out: &mut impl Write, message: &AdapterToHost) -> io::Result<()> {
+    let line = serde_json::to_string(message)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("ccb-adapter-fixture: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let adapter_id = AdapterId::new(args.adapter_id.clone());
+    let rooms: Vec<Room> = args
+        .rooms
+        .iter()
+        .map(|room| Room::new(RoomId::new(room.clone()), adapter_id.clone()))
+        .collect();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = BufWriter::new(stdout.lock());
+    send(
+        &mut writer,
+        &AdapterToHost::Register {
+            version: args.register_version,
+            adapter_id: adapter_id.clone(),
+            rooms,
+        },
+    )
+    .map_err(|error| format!("send register: {error}"))?;
+    if let Some(room) = &args.inbound_room {
+        send(
+            &mut writer,
+            &AdapterToHost::Ingest {
+                request_id: 1,
+                envelope: InboundEnvelope {
+                    room_id: RoomId::new(room.clone()),
+                    sender_id: SenderId::new(args.sender_id.clone()),
+                    native_message_id: "fixture-native-1".into(),
+                    content: json!({"text": args.text}),
+                    reply_to_native_id: None,
+                    origin_bridge_id: None,
+                },
+            },
+        )
+        .map_err(|error| format!("send ingest: {error}"))?;
+    }
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("read host message: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let message: HostToAdapter = serde_json::from_str(trimmed)
+            .map_err(|error| format!("decode host message {trimmed}: {error}"))?;
+        match message {
+            HostToAdapter::Deliver {
+                request_id,
+                request,
+            } => {
+                if let Some(path) = &args.capture {
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|error| format!("open capture {path}: {error}"))?;
+                    let record = json!({
+                        "request_id": request_id,
+                        "request": request,
+                    });
+                    writeln!(file, "{record}")
+                        .map_err(|error| format!("write capture {path}: {error}"))?;
+                    file.flush()
+                        .map_err(|error| format!("flush capture {path}: {error}"))?;
+                }
+                send(
+                    &mut writer,
+                    &AdapterToHost::DeliverResult {
+                        request_id,
+                        result: WireResult::Ok {
+                            value: DeliverOutcome::Sent {
+                                native_id: format!("fixture-{}", request.message_id),
+                            },
+                        },
+                    },
+                )
+                .map_err(|error| format!("send deliver result: {error}"))?;
+            }
+            HostToAdapter::IngestResult { .. } => {}
+            HostToAdapter::Shutdown => break,
+        }
+    }
+    Ok(())
+}

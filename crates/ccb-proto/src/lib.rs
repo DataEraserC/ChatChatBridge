@@ -10,6 +10,7 @@
 //! - 权限身份只有 `SenderRef(room_id, sender_id)`，verdict 只有 `allow | deny`。
 
 pub mod action;
+pub mod adapter_wire;
 pub mod dispatch;
 pub mod error;
 pub mod ids;

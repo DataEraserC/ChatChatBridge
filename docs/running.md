@@ -58,6 +58,18 @@ schema，目录不存在时启动会自动创建。
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[onebot]` | `url`（WS 地址，如 `ws://127.0.0.1:<port>/`）、`account`、`adapter_id`、`token`、`send_timeout_ms` |
 | `[[agents]]` | 一个 ACP Agent：`adapter_id`、`room_id`、`sender_id`、`argv`、可选 `cwd`、`env`、`permission`（`allow`/`reject`）、初始化/会话/提示超时秒数；ACP 会话选项在数据库中配置 |
+| `[[adapters]]` | 外部适配器子进程：`adapter_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`deliver_timeout_secs`（默认 10） |
+
+### 外部适配器进程
+
+`[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`）：
+进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id` 与房间清单），之后通过
+`ingest` 上报入站消息、接收 `deliver` 请求并返回 `DeliverResult`。适配器进程自行负责平台连接、
+房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
+
+当前 `[onebot]` 与 `[[agents]]` 仍走网关内的现有实现；后续会把它们也迁到独立进程。
+`[[adapters]]` 声明的 `adapter_id` 不能与其他适配器、`[onebot]` 或 `[[agents]]` 冲突；注册的房间在
+`[[merged_rooms]]` 链接前登记。
 
 注意：
 

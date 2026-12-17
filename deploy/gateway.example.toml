@@ -36,3 +36,11 @@ prompt_timeout_secs = 300
 # ACP 的 session_mode 与 config_options 不再写在 gateway.toml；
 # 它们由 agent 适配器保存在 agent_sessions_path 的 acp_agent_sessions 表中，
 # 按虚拟房间 room_id 配置，与 core 的 database_path 物理分离。
+
+# 外部适配器进程（通用入口；当前 [onebot]/[[agents]] 仍为内嵌实现）
+# [[adapters]]
+# adapter_id = "fixture"
+# command = "/opt/ccb/ccb-adapter-fixture"
+# args = ["--adapter-id", "fixture"]
+# startup_timeout_secs = 5
+# deliver_timeout_secs = 10

@@ -3,12 +3,15 @@
 //! 单线程主循环：`tick` 轮询平台入站 → 入站管线/指令 → 处理 MCP 子进程的回连请求
 //! → flush outbox（平台发送 + agent push）。
 
-use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
-use ccb_adapter_onebot::event::parse_event;
+mod adapter_process;
+
+use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_adapter_agent_acp::acp::{McpServerSpec, PermissionPolicy};
 use ccb_adapter_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
 use ccb_adapter_agent_acp::session::SharedAgentSessionStore;
 use ccb_adapter_agent_acp::sqlite_session::SqliteAgentSessionStore;
+use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
+use ccb_adapter_onebot::event::parse_event;
 use ccb_core::bridge::Bridge;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
@@ -20,6 +23,7 @@ use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_DISPATCH, CCB_SEND, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
+use ccb_proto::adapter_wire::{AdapterToHost, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
@@ -48,6 +52,8 @@ pub struct GatewayConfig {
     pub onebot: Option<OneBotConfig>,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
+    #[serde(default)]
+    pub adapters: Vec<AdapterProcessConfig>,
     #[serde(default)]
     pub mcp_listen: Option<String>,
     #[serde(default)]
@@ -90,6 +96,7 @@ impl Default for GatewayConfig {
             merged_rooms: Vec::new(),
             onebot: None,
             agents: Vec::new(),
+            adapters: Vec::new(),
             mcp_listen: None,
             mcp_command: None,
             poll_interval_ms: default_poll_ms(),
@@ -171,6 +178,23 @@ impl GatewayConfig {
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
         toml::from_str(input).map_err(|e| format!("invalid gateway config: {e}"))
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterProcessConfig {
+    pub adapter_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub deliver_timeout_secs: Option<u64>,
 }
 
 struct OneBotLink {
@@ -262,6 +286,7 @@ pub struct Gateway {
     engine: CommandEngine,
     onebot: Option<OneBotLink>,
     agents: BTreeMap<String, AcpAgentAdapter>,
+    external_adapters: BTreeMap<String, ExternalAdapter>,
     agent_senders: HashMap<String, String>,
     mcp_listener: TcpListener,
     mcp_endpoint: String,
@@ -311,6 +336,52 @@ impl Gateway {
                 ));
                 registered_rooms.insert(agent.room_id.clone(), agent.adapter_id.clone());
             }
+        }
+        let mut external_adapters = BTreeMap::new();
+        for adapter_config in &config.adapters {
+            if adapter_config.adapter_id.is_empty() {
+                return Err("adapter adapter_id must not be empty".into());
+            }
+            let duplicate_agent = config
+                .agents
+                .iter()
+                .any(|agent| agent.adapter_id == adapter_config.adapter_id);
+            let duplicate_onebot = config
+                .onebot
+                .as_ref()
+                .is_some_and(|onebot| onebot.adapter_id == adapter_config.adapter_id);
+            if external_adapters.contains_key(&adapter_config.adapter_id)
+                || duplicate_agent
+                || duplicate_onebot
+            {
+                return Err(format!(
+                    "duplicate adapter_id {}",
+                    adapter_config.adapter_id
+                ));
+            }
+            let startup_timeout =
+                Duration::from_secs(adapter_config.startup_timeout_secs.unwrap_or(5));
+            let deliver_timeout =
+                Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(10));
+            let mut started =
+                ExternalAdapter::start(adapter_config, startup_timeout, deliver_timeout)?;
+            for room in &started.rooms {
+                if let Some(existing) = registered_rooms.get(room.id.as_str())
+                    && existing != room.adapter_id.as_str()
+                {
+                    started.adapter.shutdown();
+                    return Err(format!(
+                        "adapter room {} already configured with adapter {existing}",
+                        room.id
+                    ));
+                }
+                bridge.register_room(room.clone());
+                registered_rooms.insert(
+                    room.id.as_str().to_string(),
+                    room.adapter_id.as_str().to_string(),
+                );
+            }
+            external_adapters.insert(adapter_config.adapter_id.clone(), started.adapter);
         }
         for merged in &config.merged_rooms {
             let merged_id = MergedRoomId::new(merged.id.clone());
@@ -409,6 +480,7 @@ impl Gateway {
             engine,
             onebot,
             agents,
+            external_adapters,
             agent_senders,
             mcp_listener,
             mcp_endpoint,
@@ -481,6 +553,10 @@ impl Gateway {
             }
         }
 
+        if self.poll_external_adapters() {
+            dirty = true;
+        }
+
         if self.serve_mcp() {
             dirty = true;
         }
@@ -500,12 +576,99 @@ impl Gateway {
 
     pub fn shutdown(self) {
         let Self {
-            agents, mut onebot, ..
+            agents,
+            mut onebot,
+            mut external_adapters,
+            ..
         } = self;
         drop(agents);
+        for (_, adapter) in external_adapters.iter_mut() {
+            adapter.shutdown();
+        }
         if let Some(link) = onebot.as_mut() {
             link.client.take();
         }
+    }
+
+    fn poll_external_adapters(&mut self) -> bool {
+        let adapter_ids: Vec<String> = self.external_adapters.keys().cloned().collect();
+        let mut dirty = false;
+        for adapter_id in adapter_ids {
+            let events = match self.external_adapters.get_mut(&adapter_id) {
+                Some(adapter) => adapter.poll(),
+                None => Vec::new(),
+            };
+            for event in events {
+                match event {
+                    AdapterEvent::Message(AdapterToHost::Ingest {
+                        request_id,
+                        envelope,
+                    }) => {
+                        let log_room = envelope.room_id.clone();
+                        let log_sender = envelope.sender_id.clone();
+                        eprintln!(
+                            "ccb-gateway: inbound adapter={adapter_id} room={log_room} sender={log_sender}"
+                        );
+                        let result = match self.runtime.ingest_with_commands(&self.engine, envelope)
+                        {
+                            Ok(outcome) => {
+                                if let Some(CommandOutcome::Failed { command, error }) =
+                                    &outcome.command.command
+                                {
+                                    eprintln!(
+                                        "ccb-gateway: command /{command} failed: {:?} {}",
+                                        error.code, error.message
+                                    );
+                                }
+                                WireResult::Ok {
+                                    value: outcome.command.ingest,
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "ccb-gateway: ingest failed: {:?} {}",
+                                    error.code, error.message
+                                );
+                                WireResult::Err {
+                                    error: PortError {
+                                        code: error.code,
+                                        message: error.message,
+                                        retryable: false,
+                                    },
+                                }
+                            }
+                        };
+                        dirty = true;
+                        if let Some(adapter) = self.external_adapters.get_mut(&adapter_id)
+                            && let Err(error) = adapter.send_ingest_result(request_id, result)
+                        {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id}: {:?} {}",
+                                error.code, error.message
+                            );
+                        }
+                    }
+                    AdapterEvent::Message(AdapterToHost::Log { message }) => {
+                        eprintln!("ccb-gateway: adapter {adapter_id}: {message}");
+                    }
+                    AdapterEvent::Message(AdapterToHost::Register { .. }) => {
+                        eprintln!("ccb-gateway: adapter {adapter_id} sent duplicate register");
+                    }
+                    AdapterEvent::Message(AdapterToHost::DeliverResult { .. }) => {
+                        eprintln!(
+                            "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
+                        );
+                    }
+                    AdapterEvent::Error(error) => {
+                        eprintln!("ccb-gateway: adapter {adapter_id}: {error}");
+                    }
+                    AdapterEvent::Exited => {
+                        eprintln!("ccb-gateway: adapter {adapter_id} exited");
+                    }
+                }
+            }
+        }
+        dirty
     }
 
     fn serve_mcp(&mut self) -> bool {
@@ -676,6 +839,7 @@ impl Gateway {
             runtime,
             onebot,
             agents,
+            external_adapters,
             ..
         } = self;
         let poll_wait = Duration::from_millis(5);
@@ -688,6 +852,9 @@ impl Gateway {
             }
             if let Some(agent) = agents.get(key) {
                 return Ok(agent.push(request));
+            }
+            if let Some(adapter) = external_adapters.get_mut(key) {
+                return adapter.deliver(request);
             }
             Err(PortError {
                 code: ErrorCode::TargetNotFound,
@@ -907,6 +1074,25 @@ session_mode = "plan"
         )
         .unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn config_parses_external_adapter_processes() {
+        let config = GatewayConfig::from_toml_str(
+            r#"
+[[adapters]]
+adapter_id = "fixture"
+command = "/opt/ccb/ccb-adapter-fixture"
+args = ["--adapter-id", "fixture"]
+startup_timeout_secs = 3
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.adapters.len(), 1);
+        assert_eq!(config.adapters[0].adapter_id, "fixture");
+        assert_eq!(config.adapters[0].command, "/opt/ccb/ccb-adapter-fixture");
+        assert_eq!(config.adapters[0].args, ["--adapter-id", "fixture"]);
+        assert_eq!(config.adapters[0].startup_timeout_secs, Some(3));
     }
 
     #[test]

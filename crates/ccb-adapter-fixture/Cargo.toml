@@ -1,0 +1,13 @@
+[package]
+name = "ccb-adapter-fixture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde_json.workspace = true
+
+[[bin]]
+name = "ccb-adapter-fixture"
+path = "src/main.rs"
