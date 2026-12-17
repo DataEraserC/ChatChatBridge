@@ -1,0 +1,85 @@
+use crate::action::Action;
+use crate::error::ErrorCode;
+use crate::ids::{ActionId, MessageId, RoomId, SenderId};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 适配器 → CCB 的入站消息（平台/agent 原生事件标准化后的形状）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundEnvelope {
+    pub room_id: RoomId,
+    pub sender_id: SenderId,
+    pub native_message_id: String,
+    pub content: Value,
+    #[serde(default)]
+    pub reply_to_native_id: Option<String>,
+    #[serde(default)]
+    pub origin_bridge_id: Option<String>,
+}
+
+/// 入站结果。适配器回显桥自己的投递时应得到 `IgnoredEcho`，不产生新消息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum IngestOutcome {
+    Accepted { message_id: MessageId },
+    Duplicate { message_id: MessageId },
+    IgnoredEcho,
+}
+
+/// 端口调用失败；`retryable` 决定调用方是否可重试。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+/// CCB → 适配器的一次投递。`rendered_content` 是按目标房间渲染后的内容。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliverRequest {
+    pub message_id: MessageId,
+    pub target_room_id: RoomId,
+    pub rendered_content: Value,
+}
+
+/// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeliverOutcome {
+    Sent { native_id: String },
+    Failed { error: String, retryable: bool },
+    Unknown { error: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ActionAck {
+    Accepted { action_id: ActionId },
+    Rejected { action_id: ActionId, reason: String },
+}
+
+/// 适配器接收核心投递的端口（平台适配器实现 `OutboundPort`）。
+pub trait OutboundPort {
+    fn deliver(&self, request: DeliverRequest) -> Result<DeliverOutcome, PortError>;
+}
+
+/// 核心接收适配器入站消息的端口（core 实现，适配器调用）。
+pub trait InboundPort {
+    fn ingest(&self, envelope: InboundEnvelope) -> Result<IngestOutcome, PortError>;
+}
+
+/// AgentRoom 的 CCB→agent 投递是 push；插话/唤醒/排队由适配器内部决定。
+/// Turn / Wake / Trigger 不属于 core 契约。
+pub trait AgentPushPort {
+    fn push(&self, request: DeliverRequest) -> Result<DeliverOutcome, PortError>;
+}
+
+/// Agent 调工具产生的 Action 进入 CCB 的入口（core 实现，适配器调用）。
+/// assistant 文本不走这里，也永远不会自动变成 Action。
+pub trait ActionSubmitPort {
+    fn submit(&self, action: Action) -> Result<ActionAck, PortError>;
+}

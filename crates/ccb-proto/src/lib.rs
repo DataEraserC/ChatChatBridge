@@ -15,5 +15,7 @@ pub mod error;
 pub mod ids;
 pub mod message;
 pub mod permission;
+pub mod plugin;
+pub mod port;
 pub mod room;
 pub mod tool;
