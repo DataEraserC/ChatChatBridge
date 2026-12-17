@@ -58,7 +58,9 @@ fn adapter_wire_messages_round_trip() {
         request: DeliverRequest {
             message_id: MessageId::new("msg-1"),
             target_room_id: RoomId::new("fixture:room/2"),
-            rendered_content: json!({"text": "hi"}),
+            origin_room_id: RoomId::new("fixture:room/1"),
+            speaker: "u1".into(),
+            content: json!({"text": "hi"}),
         },
     };
     assert_eq!(roundtrip(&deliver), deliver);
@@ -136,7 +138,9 @@ fn adapter_wire_is_tagged_and_versioned() {
             "request": {
                 "message_id": "m1",
                 "target_room_id": "r1",
-                "rendered_content": {"text": "hi"},
+                "origin_room_id": "r0",
+                "speaker": "u1",
+                "content": {"text": "hi"},
                 "extra": true
             }
         }))

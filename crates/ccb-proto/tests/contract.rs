@@ -7,6 +7,7 @@ use ccb_proto::permission::{
     Approval, ApprovalSnapshot, ApprovalStatus, AuditEntry, PermissionChars, PermissionRequest,
     ToolClass, Verdict,
 };
+use ccb_proto::port::DeliverRequest;
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, RoomMember, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
@@ -81,36 +82,35 @@ fn action_target_kind_only_allows_merged_room_or_room() {
 }
 
 #[test]
-fn message_canonical_is_not_rewritten_by_delivery_rendering() {
+fn deliver_request_carries_canonical_content_and_logical_source_only() {
     let msg = Message::new(
         MessageId::new("m1"),
         RoomId::new("qq:1"),
         "u1".into(),
         json!({"text": "/status"}),
     );
-    let canonical_json = serde_json::to_value(&msg).unwrap();
-    assert!(canonical_json.get("rendered_content").is_none());
-
-    let d_qq = Delivery {
+    let delivery = Delivery {
         message_id: msg.id.clone(),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
-        rendered_content: Some(json!({"text": "qq:1/u1: /status"})),
     };
-    let d_discord = Delivery {
-        message_id: msg.id.clone(),
-        target_room_id: RoomId::new("discord:1"),
-        status: DeliveryStatus::Pending,
-        native_id: None,
-        error: None,
-        rendered_content: Some(json!({"content": "**qq:1/u1**: /status"})),
-    };
+    let delivery_json = serde_json::to_value(&delivery).unwrap();
+    assert!(delivery_json.get("rendered_content").is_none());
 
-    assert_ne!(d_qq.rendered_content, d_discord.rendered_content);
-    assert_eq!(msg.content, json!({"text": "/status"}));
-    assert_eq!(serde_json::to_value(&msg).unwrap(), canonical_json);
+    let request = DeliverRequest {
+        message_id: msg.id,
+        target_room_id: delivery.target_room_id,
+        origin_room_id: msg.origin_room_id,
+        speaker: msg.speaker,
+        content: msg.content.clone(),
+    };
+    let request_json = serde_json::to_value(&request).unwrap();
+    assert_eq!(request_json["content"], json!({"text": "/status"}));
+    assert_eq!(request_json["origin_room_id"], "qq:1");
+    assert_eq!(request_json["speaker"], "u1");
+    assert!(request_json.get("rendered_content").is_none());
 }
 
 #[test]
@@ -121,12 +121,11 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
-        rendered_content: None,
     };
     let mut retried = base.clone();
     retried.status = DeliveryStatus::Sent;
     retried.native_id = Some("native-9".into());
-    retried.rendered_content = Some(json!({"text": "different render"}));
+    retried.error = Some("transient".into());
     assert_eq!(base.key(), retried.key());
     assert_eq!(
         base.key(),
@@ -348,7 +347,6 @@ fn all_contract_types_round_trip() {
         status: DeliveryStatus::Unknown,
         native_id: None,
         error: Some("ack lost".into()),
-        rendered_content: Some(json!({"text": "hello"})),
     };
     let action = Action {
         id: ActionId::new("act-1"),

@@ -109,7 +109,11 @@ fn db_error(context: &str, error: rusqlite::Error) -> StoreError {
 }
 
 fn parse_delivery(text: &str) -> Delivery {
-    serde_json::from_str(text).expect("decode delivery")
+    let mut value: serde_json::Value = serde_json::from_str(text).expect("decode delivery");
+    if let Some(object) = value.as_object_mut() {
+        object.remove("rendered_content");
+    }
+    serde_json::from_value(value).expect("decode delivery")
 }
 
 impl Repository for SqliteStore {

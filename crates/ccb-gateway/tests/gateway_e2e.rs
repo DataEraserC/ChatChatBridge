@@ -346,7 +346,10 @@ authority = "official.permission"
     assert_eq!(action["params"]["group_id"], "9001");
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "hello agent"}}])
+        json!([{
+            "type": "text",
+            "data": {"text": "[agent:doubao/room-1/doubao] hello agent"}
+        }])
     );
     let capture = std::fs::read_to_string(&plugin_capture).unwrap();
     let entries: Vec<Value> = capture
@@ -436,10 +439,13 @@ mode = "wide"
         );
     };
     assert_eq!(record["request"]["target_room_id"], "fixture:room/2");
+    assert_eq!(record["request"]["origin_room_id"], "fixture:room/1");
+    assert_eq!(record["request"]["speaker"], "alice");
     assert_eq!(
-        record["request"]["rendered_content"],
+        record["request"]["content"],
         json!({"text": "hello process"})
     );
+    assert!(record["request"].get("rendered_content").is_none());
     gateway.shutdown();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&capture_path);

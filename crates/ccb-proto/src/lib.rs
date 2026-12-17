@@ -5,7 +5,7 @@
 //! 契约不变量由 `tests/contract.rs` 看守：
 //! - core 只有一种 `Room`，没有 `kind` 分支；
 //! - `Action.target_kind` 只允许 `merged_room` / `room`；
-//! - `Message` 是 canonical，`Delivery.rendered_content` 不回写；
+//! - `Message` 是 canonical，投递只带规范内容与逻辑来源，展示归适配器；
 //! - 去重键是 `(message_id, target_room_id)`；
 //! - 权限身份只有 `SenderRef(room_id, sender_id)`，verdict 只有 `allow | deny`。
 

@@ -1,6 +1,5 @@
 use crate::broadcast::{plan_broadcast, plan_reply_broadcast};
 use crate::error::CoreError;
-use crate::render::Renderer;
 use crate::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
@@ -22,16 +21,14 @@ pub struct FlushReport {
 pub struct Bridge<R: Repository> {
     bridge_id: String,
     repo: R,
-    renderer: Box<dyn Renderer>,
     next_id: u64,
 }
 
 impl<R: Repository> Bridge<R> {
-    pub fn new(bridge_id: impl Into<String>, repo: R, renderer: Box<dyn Renderer>) -> Self {
+    pub fn new(bridge_id: impl Into<String>, repo: R) -> Self {
         Self {
             bridge_id: bridge_id.into(),
             repo,
-            renderer,
             next_id: 0,
         }
     }
@@ -131,14 +128,12 @@ impl<R: Repository> Bridge<R> {
                     format!("membership points to missing room {target_room_id}"),
                 )
             })?;
-            let rendered = self.renderer.render(&message, &target_room);
             let delivery = Delivery {
                 message_id: message.id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
-                rendered_content: Some(rendered),
             };
             self.repo.insert_delivery(delivery);
         }
@@ -197,14 +192,12 @@ impl<R: Repository> Bridge<R> {
                     format!("membership points to missing room {target_room_id}"),
                 )
             })?;
-            let rendered = self.renderer.render(&message, &target_room);
             let delivery = Delivery {
                 message_id: message.id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
-                rendered_content: Some(rendered),
             };
             self.repo.insert_delivery(delivery);
         }
@@ -253,14 +246,12 @@ impl<R: Repository> Bridge<R> {
                     format!("unknown room {target_room_id}"),
                 )
             })?;
-            let rendered = self.renderer.render(message, &target_room);
             let delivery = Delivery {
                 message_id: message.id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
-                rendered_content: Some(rendered),
             };
             self.repo.insert_delivery(delivery);
         }
@@ -315,7 +306,7 @@ impl<R: Repository> Bridge<R> {
         Ok(message.id)
     }
 
-    /// 处理 outbox 里所有 Pending 投递。重试复用已存的 `rendered_content` 快照；
+    /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
     /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
     pub fn flush_outbox<F>(&mut self, mut deliver: F) -> Result<FlushReport, CoreError>
     where
@@ -339,18 +330,18 @@ impl<R: Repository> Bridge<R> {
                         format!("delivery target room {} missing", delivery.target_room_id),
                     )
                 })?;
-            let rendered_content = match &delivery.rendered_content {
-                Some(value) => value.clone(),
-                None => self
-                    .repo
-                    .get_message(&delivery.message_id)
-                    .map(|m| m.content)
-                    .unwrap_or(Value::Null),
-            };
+            let message = self.repo.get_message(&delivery.message_id).ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::Internal,
+                    format!("delivery message {} missing", delivery.message_id),
+                )
+            })?;
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
                 target_room_id: delivery.target_room_id.clone(),
-                rendered_content,
+                origin_room_id: message.origin_room_id,
+                speaker: message.speaker,
+                content: message.content,
             };
             report.attempted += 1;
 

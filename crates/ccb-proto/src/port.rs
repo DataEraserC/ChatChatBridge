@@ -37,13 +37,15 @@ pub struct PortError {
     pub retryable: bool,
 }
 
-/// CCB → 适配器的一次投递。`rendered_content` 是按目标房间渲染后的内容。
+/// CCB → 适配器的一次投递：规范内容与逻辑来源，展示由适配器自行决定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliverRequest {
     pub message_id: MessageId,
     pub target_room_id: RoomId,
-    pub rendered_content: Value,
+    pub origin_room_id: RoomId,
+    pub speaker: String,
+    pub content: Value,
 }
 
 /// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。

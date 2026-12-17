@@ -60,7 +60,6 @@ fn repository_roundtrip_survives_reopen() {
             status: DeliveryStatus::Pending,
             native_id: None,
             error: None,
-            rendered_content: Some(json!({"text": "rendered"})),
         };
         assert!(store.insert_delivery(delivery.clone()));
         let mut sent = delivery;
@@ -161,7 +160,6 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
-        rendered_content: None,
     };
     let key = delivery.key();
     assert!(store.insert_delivery(delivery.clone()));
@@ -172,4 +170,30 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         store.get_delivery(&key).unwrap().status,
         DeliveryStatus::Pending
     );
+}
+
+#[test]
+fn legacy_delivery_rows_with_rendered_content_still_load() {
+    let path = temp_db_path("legacy-delivery");
+    drop(SqliteStore::open(&path).unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO deliveries(message_id, target_room_id, native_id, data) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            "m1",
+            "qq:group/1",
+            "out-1",
+            r#"{"message_id":"m1","target_room_id":"qq:group/1","status":"sent","native_id":"out-1","error":null,"rendered_content":{"text":"old snapshot"}}"#
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let deliveries = store.all_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
+    assert_eq!(deliveries[0].native_id.as_deref(), Some("out-1"));
+    let _ = std::fs::remove_file(&path);
 }

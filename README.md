@@ -3,7 +3,7 @@
 多聊天平台 × 多 Agent 的桥接进程。当前实现：
 
 - `ccb-proto`：`Room` / `MergedRoom` / `Message` / `Delivery` / `Action` 等契约。
-- `ccb-core`：房间、MergedRoom、去重、outbox 与投递渲染。
+- `ccb-core`：房间、MergedRoom、去重与 outbox 投递（只发规范内容与逻辑来源）。
 - `ccb-extension`：指令、工具注册、权限判定、审批、委托。
 - `ccb-adapter-onebot`：OneBot 11 WebSocket 适配器（独立进程，走 `adapter_wire`）。
 - `ccb-adapter-agent-acp`：通用 ACP Agent 适配器（独立进程，走 `adapter_wire`）与 MCP stdio 工具面。

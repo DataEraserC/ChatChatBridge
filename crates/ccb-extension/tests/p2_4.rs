@@ -1,6 +1,5 @@
 use ccb_core::bridge::Bridge;
 use ccb_core::memory::MemoryRepository;
-use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::{
     ApprovalError, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS, approval_command_handler,
 };
@@ -96,11 +95,7 @@ fn build_runtime(
     rooms: Vec<Room>,
     setup_tools: impl FnOnce(&mut ToolRegistry),
 ) -> Runtime<MemoryRepository> {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(CanonicalRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     for room in rooms {
         bridge.register_room(room);
     }
@@ -871,11 +866,7 @@ fn su_target_approval_policy_requires_target_approver() {
 
 #[test]
 fn strict_fallback_does_not_allow_su_and_member_directory_works() {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(CanonicalRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     bridge.register_room(room("P1", "a1"));
     bridge.register_room(room("P2", "a2"));
     let mut registry = ToolRegistry::new();

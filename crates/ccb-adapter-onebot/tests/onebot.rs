@@ -1,6 +1,6 @@
 use ccb_adapter_onebot::client::{OneBotClient, parse_deliver_response};
 use ccb_adapter_onebot::event::{
-    content_from_onebot, content_to_onebot, parse_event, send_action_for_room,
+    content_from_onebot, content_to_onebot, parse_event, render_delivery, send_action_for_room,
 };
 use ccb_adapter_onebot::ws::{base64_encode, sha1};
 use ccb_proto::ids::{MessageId, RoomId};
@@ -243,7 +243,9 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
             DeliverRequest {
                 message_id: MessageId::new("m1"),
                 target_room_id: RoomId::new("qq:group/123"),
-                rendered_content: json!({"text": "hello group"}),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"text": "hello group"}),
             },
             Duration::from_secs(2),
         )
@@ -257,7 +259,7 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
     let action = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "hello group"}}])
+        json!([{"type": "text", "data": {"text": "[qq:group/1/u1] hello group"}}])
     );
 }
 
@@ -271,7 +273,9 @@ fn pushed_event_is_queued_and_readable() {
             DeliverRequest {
                 message_id: MessageId::new("m1"),
                 target_room_id: RoomId::new("qq:private/42"),
-                rendered_content: json!({"text": "x"}),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"text": "x"}),
             },
             Duration::from_secs(2),
         )
@@ -285,6 +289,42 @@ fn pushed_event_is_queued_and_readable() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].envelope.room_id.as_str(), "qq:group/123");
     assert_eq!(parsed[0].envelope.content["text"], "hello");
+}
+
+#[test]
+fn render_delivery_attributes_source_without_losing_segments() {
+    let request = DeliverRequest {
+        message_id: MessageId::new("m1"),
+        target_room_id: RoomId::new("qq:group/2"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!({
+            "text": "hi",
+            "segments": [
+                {"type": "quote", "message_id": "9"},
+                {"type": "text", "text": "hi"}
+            ]
+        }),
+    };
+    assert_eq!(
+        render_delivery(&request).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[qq:group/1/u1] hi"}}),
+        ]
+    );
+
+    let image_only = DeliverRequest {
+        content: json!({"segments": [{"type": "image", "url": "http://x/y.png"}]}),
+        ..request
+    };
+    assert_eq!(
+        render_delivery(&image_only).unwrap(),
+        vec![
+            json!({"type": "text", "data": {"text": "[qq:group/1/u1] "}}),
+            json!({"type": "image", "data": {"file": "http://x/y.png"}}),
+        ]
+    );
 }
 
 #[test]

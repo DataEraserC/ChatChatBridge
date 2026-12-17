@@ -7,7 +7,6 @@ mod adapter_process;
 
 use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_core::bridge::Bridge;
-use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
@@ -165,7 +164,7 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
-        let mut bridge = Bridge::new(config.bridge_id.clone(), store, Box::new(CanonicalRenderer));
+        let mut bridge = Bridge::new(config.bridge_id.clone(), store);
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
             let mut built = Room::new(

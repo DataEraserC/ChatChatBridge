@@ -1,4 +1,4 @@
-use crate::event::{content_to_onebot, send_action_for_room};
+use crate::event::{render_delivery, send_action_for_room};
 use crate::ws::{WsClient, WsError};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
@@ -110,7 +110,7 @@ impl OneBotClient {
                 message: m,
                 retryable: false,
             })?;
-        let message = content_to_onebot(&request.rendered_content).map_err(|m| PortError {
+        let message = render_delivery(&request).map_err(|m| PortError {
             code: ErrorCode::InvalidArgument,
             message: m,
             retryable: false,

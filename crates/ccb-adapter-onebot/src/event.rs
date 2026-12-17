@@ -1,7 +1,7 @@
-//! OneBot 11 事件 → CCB 入站形状，以及 CCB 渲染内容 ↔ OneBot 消息段。
+//! OneBot 11 事件 → CCB 入站形状，以及 CCB 投递 → OneBot 消息段。
 
 use ccb_proto::ids::{RoomId, SenderId};
-use ccb_proto::port::InboundEnvelope;
+use ccb_proto::port::{DeliverRequest, InboundEnvelope};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,7 +159,7 @@ fn unescape_cq(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// CCB 渲染内容 → OneBot 消息段数组。
+/// CCB 规范内容 → OneBot 消息段数组。
 pub fn content_to_onebot(content: &Value) -> Result<Vec<Value>, String> {
     if let Some(text) = content.as_str() {
         return Ok(vec![json!({"type": "text", "data": {"text": text}})]);
@@ -178,6 +178,27 @@ pub fn content_to_onebot(content: &Value) -> Result<Vec<Value>, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "rendered content requires text or segments".to_string())?;
     Ok(vec![json!({"type": "text", "data": {"text": text}})])
+}
+
+/// CCB 投递 → OneBot 消息段：在内容前加上逻辑来源归属。
+pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
+    let mut segments = content_to_onebot(&request.content)?;
+    let attribution = format!("[{}/{}] ", request.origin_room_id, request.speaker);
+    if let Some(segment) = segments
+        .iter_mut()
+        .find(|segment| segment.get("type").and_then(Value::as_str) == Some("text"))
+        && let Some(data) = segment.get_mut("data").and_then(Value::as_object_mut)
+    {
+        let text = data
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        data.insert("text".into(), Value::String(format!("{attribution}{text}")));
+        return Ok(segments);
+    }
+    segments.insert(0, json!({"type": "text", "data": {"text": attribution}}));
+    Ok(segments)
 }
 
 fn neutral_segment_to_onebot(segment: &Value) -> Result<Value, String> {

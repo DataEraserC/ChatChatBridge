@@ -36,7 +36,9 @@
    判定回落 `strict` 并使 pending 审批失效；当前不会自动重启插件进程。
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
-路由；Agent 调用工具的结果也走同一套 Action / outbox。新增平台适配器或 Agent 适配器
+路由；Agent 调用工具的结果也走同一套 Action / outbox。CCB 只把规范内容与逻辑来源
+（`origin_room_id`、`speaker`）交给目标适配器，消息如何呈现由适配器自行决定：
+OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示。新增平台适配器或 Agent 适配器
 只需提供新的独立进程与配置，不需要修改或重新编译 `ccb-gateway`。
 
 核心状态（房间、消息、投影、投递）持久化在 `database_path` 指向的 SQLite 数据库里，

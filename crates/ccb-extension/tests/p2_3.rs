@@ -1,7 +1,6 @@
 use ccb_core::bridge::Bridge;
 use ccb_core::error::CoreError;
 use ccb_core::memory::MemoryRepository;
-use ccb_core::render::CanonicalRenderer;
 use ccb_core::repository::Repository;
 use ccb_extension::bootstrap::{FallbackMode, PermissionConfig, PermissionMode, StrictConfig};
 use ccb_extension::bus::{ActionBus, ActionResult};
@@ -102,11 +101,7 @@ fn link(bridge: &mut Bridge<MemoryRepository>, merged_id: &str, rooms: &[&str]) 
 }
 
 fn bridge_with(rooms: Vec<Room>) -> Bridge<MemoryRepository> {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(CanonicalRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     register_rooms(&mut bridge, rooms);
     bridge
 }
@@ -181,10 +176,6 @@ fn ccb_send_room_only_delivers_target_and_does_not_enter_history() {
     assert_eq!(deliveries[0].message_id, message_id);
     assert_eq!(deliveries[0].target_room_id, RoomId::new("P2"));
     assert_eq!(deliveries[0].status, DeliveryStatus::Pending);
-    assert_eq!(
-        deliveries[0].rendered_content.as_ref().unwrap(),
-        &json!({"text": "hello"})
-    );
     assert_eq!(runtime.bus().permissions().journal().len(), 1);
 }
 
@@ -495,11 +486,16 @@ fn dispatch_partial_failure_and_retry_only_failed_ops() {
     let deliveries = runtime.bridge().repository().all_deliveries();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].target_room_id, RoomId::new("P2"));
-    assert_eq!(
-        deliveries[0].rendered_content,
-        Some(json!({"text": "hi p2"}))
-    );
     let message_id = deliveries[0].message_id.clone();
+    assert_eq!(
+        runtime
+            .bridge()
+            .repository()
+            .get_message(&message_id)
+            .unwrap()
+            .content,
+        json!({"text": "hi p2"})
+    );
     assert!(
         runtime
             .bridge()

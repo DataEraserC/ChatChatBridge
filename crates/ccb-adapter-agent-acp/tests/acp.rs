@@ -157,7 +157,9 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
     let outcome = adapter.push(DeliverRequest {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("agent:doubao/room-1"),
-        rendered_content: json!({"text": "hello agent"}),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!({"text": "hello agent"}),
     });
     assert_eq!(
         outcome,
@@ -215,7 +217,9 @@ fn unsupported_protocol_version_is_rejected() {
     ];
     let mut connection = AcpConnection::spawn(&argv, None, &[], PermissionPolicy::Allow).unwrap();
     match connection.initialize(Duration::from_secs(5)) {
-        Err(ccb_adapter_agent_acp::AcpError::UnsupportedVersion(version)) => assert_eq!(version, "99"),
+        Err(ccb_adapter_agent_acp::AcpError::UnsupportedVersion(version)) => {
+            assert_eq!(version, "99")
+        }
         other => panic!("expected UnsupportedVersion, got {other:?}"),
     }
 }
@@ -363,7 +367,9 @@ fn collect_adapter_logs(
     adapter.push(DeliverRequest {
         message_id: MessageId::new("m-config"),
         target_room_id: RoomId::new("agent:doubao/room-1"),
-        rendered_content: json!(prompt),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!(prompt),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut lines = Vec::new();
@@ -530,7 +536,9 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
     adapter.push(DeliverRequest {
         message_id: MessageId::new("m-mode"),
         target_room_id: RoomId::new("agent:doubao/room-1"),
-        rendered_content: json!("MODE:"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_plan = false;
@@ -565,7 +573,9 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
     bad_adapter.push(DeliverRequest {
         message_id: MessageId::new("m-bad-mode"),
         target_room_id: RoomId::new("agent:doubao/room-1"),
-        rendered_content: json!("MODE:"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_reject = false;

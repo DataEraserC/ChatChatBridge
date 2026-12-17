@@ -315,7 +315,9 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
         request: DeliverRequest {
             message_id: MessageId::new("m1"),
             target_room_id: RoomId::new("qq:group/123"),
-            rendered_content: json!({"text": "hello group"}),
+            origin_room_id: RoomId::new("qq:group/1"),
+            speaker: "u1".into(),
+            content: json!({"text": "hello group"}),
         },
     });
     let result = io.recv();
@@ -339,7 +341,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
     assert_eq!(action["params"]["group_id"], "123");
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "hello group"}}])
+        json!([{"type": "text", "data": {"text": "[qq:group/1/u1] hello group"}}])
     );
 
     io.send(&HostToAdapter::Shutdown);

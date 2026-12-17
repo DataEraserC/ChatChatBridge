@@ -55,7 +55,7 @@ impl AgentAdapterConfig {
     }
 }
 
-/// CCB 渲染内容 → 投给 agent 的纯文本。
+/// CCB 规范内容 → 投给 agent 的纯文本（由 ACP 适配器自行呈现）。
 pub fn render_delivery(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_string();
@@ -202,7 +202,7 @@ impl WorkerState {
 
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
-        let text = render_delivery(&request.rendered_content);
+        let text = render_delivery(&request.content);
         if text.is_empty() {
             return Ok("empty".into());
         }

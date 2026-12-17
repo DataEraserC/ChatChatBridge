@@ -2,7 +2,7 @@ use crate::ids::{MergedRoomId, MessageId, RoomId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 落库的规范消息。渲染与平台降级不写回这里。
+/// 落库的规范消息。平台展示由适配器决定，不写回这里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Message {
@@ -55,8 +55,7 @@ pub struct DeliveryKey {
     pub target_room_id: RoomId,
 }
 
-/// 按目标房间的投递记录；`rendered_content` 是本房间的渲染结果，
-/// 不回写 `Message.content`，也不影响去重键。
+/// 按目标房间的投递记录；不含平台呈现快照，也不影响去重键。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
@@ -65,7 +64,6 @@ pub struct Delivery {
     pub status: DeliveryStatus,
     pub native_id: Option<String>,
     pub error: Option<String>,
-    pub rendered_content: Option<Value>,
 }
 
 impl Delivery {

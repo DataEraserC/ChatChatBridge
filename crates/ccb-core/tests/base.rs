@@ -1,13 +1,12 @@
 use ccb_core::bridge::Bridge;
 use ccb_core::memory::MemoryRepository;
-use ccb_core::render::{CanonicalRenderer, Renderer};
 use ccb_core::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
-use ccb_proto::message::{DeliveryStatus, Message};
+use ccb_proto::message::DeliveryStatus;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use ccb_proto::room::{MergedRoom, Room};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::cell::RefCell;
 
 fn room(id: &str, adapter: &str) -> Room {
@@ -32,11 +31,7 @@ fn envelope(room_id: &str, native_id: &str, text: &str) -> InboundEnvelope {
 }
 
 fn bridge_with(rooms: &[&str]) -> Bridge<MemoryRepository> {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(CanonicalRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     for (i, r) in rooms.iter().enumerate() {
         bridge.register_room(room(r, &format!("adapter-{i}")));
     }
@@ -146,42 +141,9 @@ fn room_outside_any_merged_room_is_stored_without_projections_or_deliveries() {
     assert!(bridge.repository().get_message(&msg).is_some());
 }
 
-struct PrefixRenderer;
-
-impl Renderer for PrefixRenderer {
-    fn render(&self, message: &Message, target_room: &Room) -> Value {
-        let text = message
-            .content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let prefix = format!("{}:{}: ", message.origin_room_id, message.speaker);
-        let plain = target_room
-            .capabilities
-            .get("plain_text_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if plain {
-            json!({"text": format!("{prefix}{text}")})
-        } else {
-            json!({"text": format!("**{prefix}{text}**")})
-        }
-    }
-}
-
 #[test]
-fn render_differs_per_target_room_and_canonical_stays_unchanged() {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(PrefixRenderer),
-    );
-    bridge.register_room(room("P1", "onebot"));
-    bridge.register_room(room("P2", "discord"));
-    let mut p3 = room("P3", "qq2");
-    p3.capabilities
-        .insert("plain_text_only".into(), json!(true));
-    bridge.register_room(p3);
+fn flush_requests_carry_canonical_content_and_source_per_target() {
+    let mut bridge = bridge_with(&["P1", "P2", "P3"]);
     bridge.register_merged_room(merged("M"));
     for r in ["P1", "P2", "P3"] {
         bridge
@@ -190,51 +152,42 @@ fn render_differs_per_target_room_and_canonical_stays_unchanged() {
     }
 
     let msg_id = accepted_id(bridge.ingest(envelope("P1", "n1", "hello")).unwrap());
-    let msg = bridge.repository().get_message(&msg_id).unwrap();
-    assert_eq!(msg.content, json!({"text": "hello"}));
-
     let deliveries = bridge.repository().all_deliveries();
     assert_eq!(deliveries.len(), 2);
-    assert_eq!(deliveries[0].target_room_id, RoomId::new("P2"));
-    assert_eq!(deliveries[1].target_room_id, RoomId::new("P3"));
-    let p2 = deliveries
-        .iter()
-        .find(|d| d.target_room_id == RoomId::new("P2"))
-        .unwrap();
-    let p3 = deliveries
-        .iter()
-        .find(|d| d.target_room_id == RoomId::new("P3"))
-        .unwrap();
-    assert_eq!(
-        p2.rendered_content.as_ref().unwrap(),
-        &json!({"text": "**P1:u1: hello**"})
-    );
-    assert_eq!(
-        p3.rendered_content.as_ref().unwrap(),
-        &json!({"text": "P1:u1: hello"})
-    );
-    assert_ne!(p2.rendered_content, p3.rendered_content);
-    for d in &deliveries {
-        assert_eq!(d.message_id, msg_id);
+    for delivery in &deliveries {
+        assert_eq!(delivery.message_id, msg_id);
+        let delivery_json = serde_json::to_value(delivery).unwrap();
+        assert!(delivery_json.get("rendered_content").is_none());
     }
-    // canonical 不被渲染写回
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    let report = bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-1".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.sent, 2);
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2);
+    let mut targets: Vec<_> = seen
+        .iter()
+        .map(|request| request.target_room_id.as_str().to_string())
+        .collect();
+    targets.sort();
+    assert_eq!(targets, vec!["P2", "P3"]);
+    for request in seen.iter() {
+        assert_eq!(request.message_id, msg_id);
+        assert_eq!(request.origin_room_id, RoomId::new("P1"));
+        assert_eq!(request.speaker, "u1");
+        assert_eq!(request.content, json!({"text": "hello"}));
+    }
     assert_eq!(
         bridge.repository().get_message(&msg_id).unwrap().content,
         json!({"text": "hello"})
     );
-}
-
-struct RecordingRenderer;
-
-impl Renderer for RecordingRenderer {
-    fn render(&self, message: &Message, target_room: &Room) -> Value {
-        let text = message
-            .content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        json!({"text": format!("{}: {}", target_room.id, text)})
-    }
 }
 
 #[test]
@@ -303,12 +256,8 @@ fn echo_of_own_delivery_is_ignored() {
 }
 
 #[test]
-fn outbox_flush_classifies_outcomes_and_retry_reuses_rendered_snapshot() {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(RecordingRenderer),
-    );
+fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     for r in ["P0", "P2", "P3", "P4"] {
         bridge.register_room(room(r, "adapter"));
     }
@@ -367,13 +316,15 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_rendered_snapshot() {
     assert_eq!(by_room("P4").native_id.as_deref(), Some("native-4"));
     for d in &deliveries {
         assert_eq!(d.message_id, msg);
-        assert_eq!(
-            d.rendered_content.as_ref().unwrap(),
-            &json!({"text": format!("{}: /status", d.target_room_id)})
-        );
+    }
+    for request in seen.borrow().iter() {
+        assert_eq!(request.message_id, msg);
+        assert_eq!(request.origin_room_id, RoomId::new("P0"));
+        assert_eq!(request.speaker, "u1");
+        assert_eq!(request.content, json!({"text": "/status"}));
     }
 
-    // 第二次 flush：只重试 P2；P3(Unknown)/P4(Sent) 不重试；渲染快照不变。
+    // 第二次 flush：只重试 P2；P3(Unknown)/P4(Sent) 不重试；重试仍发 canonical 内容与来源。
     seen.borrow_mut().clear();
     let report2 = bridge
         .flush_outbox(|_, req| {
@@ -388,10 +339,12 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_rendered_snapshot() {
     let retried = seen.borrow();
     assert_eq!(retried.len(), 1);
     assert_eq!(retried[0].target_room_id, RoomId::new("P2"));
-    assert_eq!(retried[0].rendered_content, json!({"text": "P2: /status"}));
+    assert_eq!(retried[0].origin_room_id, RoomId::new("P0"));
+    assert_eq!(retried[0].speaker, "u1");
+    assert_eq!(retried[0].content, json!({"text": "/status"}));
     assert_eq!(bridge.repository().all_deliveries().len(), 3);
 
-    // 投递/渲染结果不会变成新消息，也不会触发二次广播
+    // 投递不会变成新消息，也不会触发二次广播
     assert_eq!(
         bridge.repository().all_deliveries().len(),
         3,
@@ -455,10 +408,10 @@ fn delivery_dedup_key_holds_at_store_level() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
-        rendered_content: Some(json!({"text": "a"})),
     };
     assert!(repo.insert_delivery(delivery.clone()));
-    delivery.rendered_content = Some(json!({"text": "b"}));
+    delivery.native_id = Some("native-2".into());
+    delivery.error = Some("different".into());
     assert!(!repo.insert_delivery(delivery.clone()));
     delivery.target_room_id = RoomId::new("P3");
     assert!(repo.insert_delivery(delivery));

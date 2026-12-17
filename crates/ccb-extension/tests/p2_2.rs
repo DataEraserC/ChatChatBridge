@@ -1,7 +1,6 @@
 use ccb_core::bridge::Bridge;
 use ccb_core::error::CoreError;
 use ccb_core::memory::MemoryRepository;
-use ccb_core::render::{CanonicalRenderer, Renderer};
 use ccb_core::repository::Repository;
 use ccb_extension::bootstrap::{PermissionConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
@@ -18,7 +17,7 @@ use ccb_proto::permission::{PermissionChars, ToolClass};
 use ccb_proto::port::{InboundEnvelope, IngestOutcome};
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -44,11 +43,7 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
 }
 
 fn bridge_with(rooms: &[&str]) -> Bridge<MemoryRepository> {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(CanonicalRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     for (i, r) in rooms.iter().enumerate() {
         bridge.register_room(room(r, &format!("adapter-{i}")));
     }
@@ -213,26 +208,9 @@ fn unmatched_command_is_still_ingested_and_broadcast_without_reply() {
     );
 }
 
-struct PrefixRenderer;
-
-impl Renderer for PrefixRenderer {
-    fn render(&self, message: &Message, target_room: &Room) -> Value {
-        let text = message
-            .content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        json!({"text": format!("{}/{}/{text}", target_room.id, message.speaker)})
-    }
-}
-
 #[test]
 fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(PrefixRenderer),
-    );
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     bridge.register_room(room("qq:1", "onebot"));
     bridge.register_room(room("opencode:1", "acp"));
     link(&mut bridge, "M", &["qq:1", "opencode:1"]);
@@ -255,8 +233,10 @@ fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
     ));
     assert_eq!(calls.get(), 1);
 
-    // AI 指令消息本身落库 canonical 不变；投影到 QQ 房间时按目标房间重渲染
+    // AI 指令消息本身落库 canonical 不变；投递记录只保留目标房间与状态
     let instruction = bridge.repository().get_message(&instruction_id).unwrap();
+    assert_eq!(instruction.origin_room_id, RoomId::new("opencode:1"));
+    assert_eq!(instruction.speaker, "agent");
     assert_eq!(instruction.content, json!({"text": "/status"}));
     let qq_delivery = bridge
         .repository()
@@ -265,8 +245,9 @@ fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
         .find(|d| d.message_id == instruction_id && d.target_room_id == RoomId::new("qq:1"))
         .unwrap();
     assert_eq!(
-        qq_delivery.rendered_content.as_ref().unwrap(),
-        &json!({"text": "qq:1/agent//status"})
+        qq_delivery.target_room_id,
+        RoomId::new("qq:1"),
+        "AI 指令应投递到 qq:1，呈现由适配器决定"
     );
 
     // 回复覆盖 agent 源房间与 QQ 房间
@@ -307,24 +288,10 @@ fn command_in_room_without_merged_room_replies_only_to_source_room() {
     assert_eq!(deliveries[0].status, DeliveryStatus::Pending);
 }
 
-struct RenderedLooksLikeCommand;
-
-impl Renderer for RenderedLooksLikeCommand {
-    fn render(&self, _message: &Message, _target_room: &Room) -> Value {
-        json!({"text": "/status"})
-    }
-}
-
 #[test]
 fn matching_uses_canonical_only_and_replies_are_not_rematched() {
-    // canonical "hello" 的渲染结果看起来像指令 -> 不能触发指令
-    let mut bridge = Bridge::new(
-        "bridge-1",
-        MemoryRepository::new(),
-        Box::new(RenderedLooksLikeCommand),
-    );
-    bridge.register_room(room("P1", "a1"));
-    bridge.register_room(room("P2", "a2"));
+    // 只有 canonical 内容参与指令匹配；适配器展示不可能在 core 内触发指令
+    let mut bridge = bridge_with(&["P1", "P2"]);
     link(&mut bridge, "M", &["P1", "P2"]);
     let calls = Rc::new(Cell::new(0));
     let engine = status_engine(calls.clone(), "/status");

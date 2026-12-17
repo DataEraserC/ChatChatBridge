@@ -158,7 +158,9 @@ fn ports_are_usable_by_fake_implementations() {
     let req = DeliverRequest {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
-        rendered_content: json!({"text": "hello"}),
+        origin_room_id: RoomId::new("qq:1"),
+        speaker: "u1".into(),
+        content: json!({"text": "hello"}),
     };
     assert_eq!(
         adapter.push(req.clone()).unwrap(),
