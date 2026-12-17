@@ -6,7 +6,7 @@
 - `ccb-core`：房间、MergedRoom、去重、outbox 与投递渲染。
 - `ccb-extension`：指令、工具注册、权限判定、审批、委托。
 - `ccb-adapter-onebot`：OneBot 11 WebSocket 适配器。
-- `ccb-agent-acp`：通用 ACP Agent 适配器与 MCP stdio 工具面。
+- `ccb-adapter-agent-acp`：通用 ACP Agent 适配器与 MCP stdio 工具面。
 - `ccb-gateway`：组合以上部分的网关进程。
 
 ## 构建与测试

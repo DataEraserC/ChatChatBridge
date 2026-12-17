@@ -1,4 +1,4 @@
-use ccb_agent_acp::{
+use ccb_adapter_agent_acp::{
     AcpAgentAdapter, AcpConnection, AgentAdapterConfig, AgentSessionRecord, AgentSessionStatus,
     AgentSessionStore, McpServerSpec, MemoryAgentSessionStore, PermissionPolicy,
     SessionConfigOptionKind, SessionConfigValue, SharedAgentSessionStore,
@@ -215,7 +215,7 @@ fn unsupported_protocol_version_is_rejected() {
     ];
     let mut connection = AcpConnection::spawn(&argv, None, &[], PermissionPolicy::Allow).unwrap();
     match connection.initialize(Duration::from_secs(5)) {
-        Err(ccb_agent_acp::AcpError::UnsupportedVersion(version)) => assert_eq!(version, "99"),
+        Err(ccb_adapter_agent_acp::AcpError::UnsupportedVersion(version)) => assert_eq!(version, "99"),
         other => panic!("expected UnsupportedVersion, got {other:?}"),
     }
 }
@@ -244,7 +244,7 @@ fn session_modes_are_reported_and_can_be_set() {
     assert_eq!(stop_reason, "mode:plan");
 
     match connection.set_mode(&session.session_id, "unknown", Duration::from_secs(5)) {
-        Err(ccb_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
+        Err(ccb_adapter_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
         other => panic!("expected Rpc error for unknown mode, got {other:?}"),
     }
     connection.stop();
@@ -336,7 +336,7 @@ fn session_config_options_are_reported_and_can_be_set() {
         &SessionConfigValue::Select("turbo".into()),
         Duration::from_secs(5),
     ) {
-        Err(ccb_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
+        Err(ccb_adapter_agent_acp::AcpError::Rpc { code, .. }) => assert_eq!(code, -32602),
         other => panic!("expected Rpc error for unknown value, got {other:?}"),
     }
     connection.stop();

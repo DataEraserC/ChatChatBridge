@@ -1,5 +1,5 @@
-use ccb_agent_acp::session::{AgentSessionRecord, AgentSessionStatus, AgentSessionStore};
-use ccb_agent_acp::{SessionConfigValue, SqliteAgentSessionStore};
+use ccb_adapter_agent_acp::session::{AgentSessionRecord, AgentSessionStatus, AgentSessionStore};
+use ccb_adapter_agent_acp::{SessionConfigValue, SqliteAgentSessionStore};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

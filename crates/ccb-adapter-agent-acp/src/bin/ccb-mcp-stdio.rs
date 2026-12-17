@@ -1,7 +1,7 @@
 //! 由 ACP agent 通过 `mcpServers` 拉起的 MCP stdio 服务：
 //! 把 MCP 请求经本地 TCP 转发回桥进程的运行时工具面。
 
-use ccb_agent_acp::{McpServer, RemoteMcpBackend};
+use ccb_adapter_agent_acp::{McpServer, RemoteMcpBackend};
 use std::io::{self, BufReader, BufWriter};
 
 fn main() {

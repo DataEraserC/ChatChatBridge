@@ -5,10 +5,10 @@
 
 use ccb_adapter_onebot::client::{OneBotClient, SEND_TIMEOUT};
 use ccb_adapter_onebot::event::parse_event;
-use ccb_agent_acp::acp::{McpServerSpec, PermissionPolicy};
-use ccb_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
-use ccb_agent_acp::session::SharedAgentSessionStore;
-use ccb_agent_acp::sqlite_session::SqliteAgentSessionStore;
+use ccb_adapter_agent_acp::acp::{McpServerSpec, PermissionPolicy};
+use ccb_adapter_agent_acp::adapter::{AcpAgentAdapter, AgentAdapterConfig};
+use ccb_adapter_agent_acp::session::SharedAgentSessionStore;
+use ccb_adapter_agent_acp::sqlite_session::SqliteAgentSessionStore;
 use ccb_core::bridge::Bridge;
 use ccb_core::render::CanonicalRenderer;
 use ccb_extension::approval::approval_command_handler;

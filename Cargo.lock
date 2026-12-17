@@ -19,20 +19,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "ccb-adapter-onebot"
+name = "ccb-adapter-agent-acp"
 version = "0.1.0"
 dependencies = [
  "ccb-proto",
+ "rusqlite",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "ccb-agent-acp"
+name = "ccb-adapter-onebot"
 version = "0.1.0"
 dependencies = [
  "ccb-proto",
- "rusqlite",
  "serde",
  "serde_json",
 ]
@@ -61,8 +61,8 @@ dependencies = [
 name = "ccb-gateway"
 version = "0.1.0"
 dependencies = [
+ "ccb-adapter-agent-acp",
  "ccb-adapter-onebot",
- "ccb-agent-acp",
  "ccb-core",
  "ccb-extension",
  "ccb-proto",

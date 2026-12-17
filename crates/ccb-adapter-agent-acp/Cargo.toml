@@ -1,5 +1,5 @@
 [package]
-name = "ccb-agent-acp"
+name = "ccb-adapter-agent-acp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

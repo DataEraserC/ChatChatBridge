@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 ccb-adapter-onebot = { path = "../ccb-adapter-onebot" }
-ccb-agent-acp = { path = "../ccb-agent-acp" }
+ccb-adapter-agent-acp = { path = "../ccb-adapter-agent-acp" }
 ccb-core = { path = "../ccb-core" }
 ccb-extension = { path = "../ccb-extension" }
 ccb-proto = { path = "../ccb-proto" }
