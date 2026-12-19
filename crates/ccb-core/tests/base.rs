@@ -413,6 +413,121 @@ fn port_error_retryable_stays_pending_non_retryable_fails() {
 }
 
 #[test]
+fn sent_outcome_rejects_empty_or_blank_native_id() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    accepted_id(bridge.ingest(envelope("P0", "n2", "two")).unwrap());
+
+    let report = bridge
+        .flush_outbox(|_, req| {
+            Ok(DeliverOutcome::Sent {
+                native_id: if req.message_id == MessageId::new("bridge-1-msg-1") {
+                    "".into()
+                } else {
+                    "   ".into()
+                },
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        report,
+        ccb_core::bridge::FlushReport {
+            attempted: 2,
+            sent: 0,
+            failed: 2,
+            unknown: 0,
+            pending_retry: 0,
+        }
+    );
+    for delivery in bridge.repository().all_deliveries() {
+        assert_eq!(delivery.status, DeliveryStatus::Failed);
+        assert_eq!(delivery.native_id, None);
+        assert!(
+            delivery
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("empty native_id"))
+        );
+    }
+    let report = bridge
+        .flush_outbox(|_, _| panic!("failed delivery must not retry"))
+        .unwrap();
+    assert_eq!(report.attempted, 0);
+}
+
+#[test]
+fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    accepted_id(bridge.ingest(envelope("P0", "n2", "two")).unwrap());
+
+    let report = bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-dup".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        report,
+        ccb_core::bridge::FlushReport {
+            attempted: 2,
+            sent: 1,
+            failed: 1,
+            unknown: 0,
+            pending_retry: 0,
+        }
+    );
+    let deliveries = bridge.repository().all_deliveries();
+    let sent: Vec<_> = deliveries
+        .iter()
+        .filter(|delivery| delivery.status == DeliveryStatus::Sent)
+        .collect();
+    let failed: Vec<_> = deliveries
+        .iter()
+        .filter(|delivery| delivery.status == DeliveryStatus::Failed)
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(sent[0].native_id.as_deref(), Some("native-dup"));
+    assert_eq!(failed[0].native_id, None);
+    assert!(
+        failed[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("duplicate native_id")
+                && error.contains(&sent[0].message_id.to_string()))
+    );
+    assert_eq!(
+        bridge
+            .repository()
+            .delivery_by_native_id(&RoomId::new("P2"), "native-dup"),
+        Some(sent[0].key())
+    );
+    assert_eq!(
+        bridge.ingest(envelope("P2", "native-dup", "echo")).unwrap(),
+        IngestOutcome::IgnoredEcho
+    );
+
+    let report = bridge
+        .flush_outbox(|_, _| panic!("failed delivery must not retry"))
+        .unwrap();
+    assert_eq!(report.attempted, 0);
+}
+
+#[test]
 fn delivery_dedup_key_holds_at_store_level() {
     let mut repo = MemoryRepository::new();
     let mut delivery = ccb_proto::message::Delivery {

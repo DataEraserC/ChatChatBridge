@@ -354,10 +354,30 @@ impl<R: Repository> Bridge<R> {
 
             match deliver(&room.adapter_id, request) {
                 Ok(DeliverOutcome::Sent { native_id }) => {
-                    delivery.status = DeliveryStatus::Sent;
-                    delivery.native_id = Some(native_id);
-                    delivery.error = None;
-                    report.sent += 1;
+                    let error = if native_id.trim().is_empty() {
+                        Some("adapter returned Sent with empty native_id".to_string())
+                    } else {
+                        self.repo
+                            .delivery_by_native_id(&delivery.target_room_id, &native_id)
+                            .filter(|existing| existing != &delivery.key())
+                            .map(|existing| {
+                                format!(
+                                    "adapter returned duplicate native_id {native_id} in {} (already used by {})",
+                                    delivery.target_room_id, existing.message_id
+                                )
+                            })
+                    };
+                    if let Some(error) = error {
+                        delivery.status = DeliveryStatus::Failed;
+                        delivery.native_id = None;
+                        delivery.error = Some(error);
+                        report.failed += 1;
+                    } else {
+                        delivery.status = DeliveryStatus::Sent;
+                        delivery.native_id = Some(native_id);
+                        delivery.error = None;
+                        report.sent += 1;
+                    }
                 }
                 Ok(DeliverOutcome::Failed { error, retryable }) => {
                     delivery.error = Some(error);
