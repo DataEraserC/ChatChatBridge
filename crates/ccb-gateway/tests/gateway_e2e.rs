@@ -568,6 +568,176 @@ mode = "wide"
 }
 
 #[test]
+fn external_adapter_restarts_after_crash_without_retrying_unknown_delivery() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-restart-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let capture_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-restart-capture-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let start_capture_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-restart-starts-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let crash_marker_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-restart-crash-{}-{nonce}.marker",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-fixture-restart"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--text", "hello restart",
+    "--ingest-count", "2",
+    "--capture", "{capture_path}",
+    "--start-capture", "{start_capture_path}",
+    "--crash-after-deliver-once", "{crash_marker_path}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        capture_path = capture_path.display(),
+        start_capture_path = start_capture_path.display(),
+        crash_marker_path = crash_marker_path.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let delivery = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Some(delivery) = gateway
+            .runtime()
+            .bridge()
+            .repository()
+            .all_deliveries()
+            .into_iter()
+            .find(|delivery| delivery.status == DeliveryStatus::Unknown)
+        {
+            break delivery;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for unknown delivery after adapter crash"
+        );
+    };
+    assert_eq!(delivery.target_room_id.as_str(), "fixture:room/2");
+    assert_eq!(delivery.native_id, None);
+    assert!(
+        delivery
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("exited before delivery result")),
+        "{delivery:?}"
+    );
+    let capture_count = || {
+        std::fs::read_to_string(&capture_path)
+            .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+            .unwrap_or(0)
+    };
+    assert_eq!(capture_count(), 1);
+    let deliveries = gateway.runtime().bridge().repository().all_deliveries();
+    assert_eq!(
+        deliveries
+            .iter()
+            .filter(|candidate| candidate.status == DeliveryStatus::Unknown)
+            .count(),
+        1,
+        "{deliveries:?}"
+    );
+    let pending_delivery = deliveries
+        .iter()
+        .find(|candidate| candidate.status == DeliveryStatus::Pending)
+        .unwrap_or_else(|| panic!("expected pending delivery during crash flush: {deliveries:?}"));
+    assert_eq!(pending_delivery.target_room_id.as_str(), "fixture:room/2");
+    assert_ne!(pending_delivery.message_id, delivery.message_id);
+    let pending_message_id = pending_delivery.message_id.clone();
+
+    let restart_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        let starts = std::fs::read_to_string(&start_capture_path).unwrap_or_default();
+        if starts
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+            >= 2
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < restart_deadline,
+            "timed out waiting for adapter restart"
+        );
+    }
+    for _ in 0..20 {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+    }
+    assert_eq!(capture_count(), 2);
+    let deliveries = gateway.runtime().bridge().repository().all_deliveries();
+    assert_eq!(deliveries.len(), 2, "{deliveries:?}");
+    let unknown = deliveries
+        .iter()
+        .find(|candidate| candidate.message_id == delivery.message_id)
+        .unwrap();
+    assert_eq!(unknown.status, DeliveryStatus::Unknown);
+    assert_eq!(unknown.native_id, None);
+    assert!(
+        unknown
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("exited before delivery result")),
+        "{unknown:?}"
+    );
+    let recovered = deliveries
+        .iter()
+        .find(|candidate| candidate.message_id == pending_message_id)
+        .unwrap();
+    assert_eq!(recovered.status, DeliveryStatus::Sent, "{recovered:?}");
+    assert_eq!(
+        recovered.native_id.as_deref(),
+        Some(format!("fixture-{pending_message_id}").as_str())
+    );
+    assert_eq!(recovered.error, None);
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&capture_path);
+    let _ = std::fs::remove_file(&start_capture_path);
+    let _ = std::fs::remove_file(&crash_marker_path);
+}
+
+#[test]
 fn external_plugin_command_intercepts_and_delivers_reply() {
     let fixture = debug_binary("ccb-adapter-fixture");
     let plugin_bin = debug_binary("ccb-plugin-fixture");

@@ -22,7 +22,7 @@ use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_DISPATCH, CCB_SEND, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::adapter_wire::{AdapterToHost, WireResult};
+use ccb_proto::adapter_wire::{AdapterToHost, SenderBinding, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::message::DeliveryKey;
@@ -150,10 +150,33 @@ pub struct PluginConfig {
     pub request_timeout_secs: Option<u64>,
 }
 
+const ADAPTER_RESTART_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const ADAPTER_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+struct AdapterSlot {
+    config: AdapterProcessConfig,
+    startup_timeout: Duration,
+    deliver_timeout: Duration,
+    expected_rooms: Vec<Room>,
+    expected_senders: Vec<SenderBinding>,
+    adapter: Option<ExternalAdapter>,
+    restart_at: Option<Instant>,
+    backoff: Duration,
+}
+
+impl AdapterSlot {
+    fn schedule_restart(&mut self, now: Instant) -> Duration {
+        let delay = self.backoff;
+        self.restart_at = Some(now + delay);
+        self.backoff = (self.backoff * 2).min(ADAPTER_RESTART_BACKOFF_MAX);
+        delay
+    }
+}
+
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
-    external_adapters: BTreeMap<String, ExternalAdapter>,
+    external_adapters: BTreeMap<String, AdapterSlot>,
     plugins: BTreeMap<String, PluginHandle>,
     mcp_senders: HashMap<String, String>,
     mcp_listener: TcpListener,
@@ -251,7 +274,19 @@ impl Gateway {
                     ));
                 }
             }
-            external_adapters.insert(adapter_config.adapter_id.clone(), started.adapter);
+            external_adapters.insert(
+                adapter_config.adapter_id.clone(),
+                AdapterSlot {
+                    config: adapter_config.clone(),
+                    startup_timeout,
+                    deliver_timeout,
+                    expected_rooms: normalized_rooms(started.rooms),
+                    expected_senders: normalized_senders(started.senders),
+                    adapter: Some(started.adapter),
+                    restart_at: None,
+                    backoff: ADAPTER_RESTART_BACKOFF_INITIAL,
+                },
+            );
         }
         for merged in &config.merged_rooms {
             let merged_id = MergedRoomId::new(merged.id.clone());
@@ -419,7 +454,9 @@ impl Gateway {
             plugin.shutdown();
         }
         for (_, adapter) in external_adapters.iter_mut() {
-            adapter.shutdown();
+            if let Some(adapter) = adapter.adapter.as_mut() {
+                adapter.shutdown();
+            }
         }
     }
 
@@ -428,7 +465,11 @@ impl Gateway {
         let mut dirty = false;
         for adapter_id in adapter_ids {
             let events = match self.external_adapters.get_mut(&adapter_id) {
-                Some(adapter) => adapter.poll(),
+                Some(slot) => slot
+                    .adapter
+                    .as_mut()
+                    .map(ExternalAdapter::poll)
+                    .unwrap_or_default(),
                 None => Vec::new(),
             };
             for event in events {
@@ -472,9 +513,12 @@ impl Gateway {
                             }
                         };
                         dirty = true;
-                        if let Some(adapter) = self.external_adapters.get_mut(&adapter_id)
-                            && let Err(error) = adapter.send_ingest_result(request_id, result)
-                        {
+                        let sent = self
+                            .external_adapters
+                            .get_mut(&adapter_id)
+                            .and_then(|slot| slot.adapter.as_mut())
+                            .map(|adapter| adapter.send_ingest_result(request_id, result));
+                        if let Some(Err(error)) = sent {
                             eprintln!(
                                 "ccb-gateway: adapter {adapter_id}: {:?} {}",
                                 error.code, error.message
@@ -538,13 +582,89 @@ impl Gateway {
                     AdapterEvent::Error(error) => {
                         eprintln!("ccb-gateway: adapter {adapter_id}: {error}");
                     }
-                    AdapterEvent::Exited => {
-                        eprintln!("ccb-gateway: adapter {adapter_id} exited");
-                    }
+                    AdapterEvent::Exited => {}
+                }
+            }
+            let running = self
+                .external_adapters
+                .get(&adapter_id)
+                .and_then(|slot| slot.adapter.as_ref())
+                .is_some_and(ExternalAdapter::is_running);
+            if !running
+                && let Some(slot) = self.external_adapters.get_mut(&adapter_id)
+                && slot.adapter.take().is_some()
+            {
+                let delay = slot.schedule_restart(Instant::now());
+                eprintln!("ccb-gateway: adapter {adapter_id} exited; restarting in {delay:?}");
+            }
+        }
+
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .external_adapters
+            .iter()
+            .filter(|(_, slot)| {
+                slot.adapter.is_none() && slot.restart_at.is_some_and(|at| at <= now)
+            })
+            .map(|(adapter_id, _)| adapter_id.clone())
+            .collect();
+        for adapter_id in due {
+            match self.restart_adapter(&adapter_id) {
+                Ok(()) => {
+                    dirty = true;
+                }
+                Err(error) => {
+                    let delay = match self.external_adapters.get_mut(&adapter_id) {
+                        Some(slot) => slot.schedule_restart(Instant::now()),
+                        None => ADAPTER_RESTART_BACKOFF_INITIAL,
+                    };
+                    eprintln!(
+                        "ccb-gateway: adapter {adapter_id} restart failed: {error}; retrying in {delay:?}"
+                    );
                 }
             }
         }
         dirty
+    }
+
+    fn restart_adapter(&mut self, adapter_id: &str) -> Result<(), String> {
+        let (config, startup_timeout, deliver_timeout, expected_rooms, expected_senders) = {
+            let slot = self
+                .external_adapters
+                .get(adapter_id)
+                .ok_or_else(|| format!("unknown adapter {adapter_id}"))?;
+            (
+                slot.config.clone(),
+                slot.startup_timeout,
+                slot.deliver_timeout,
+                slot.expected_rooms.clone(),
+                slot.expected_senders.clone(),
+            )
+        };
+        let host_env = vec![
+            ("CCB_GATEWAY_MCP_ENDPOINT".into(), self.mcp_endpoint.clone()),
+            ("CCB_GATEWAY_MCP_TOKEN".into(), self.mcp_token.clone()),
+        ];
+        let started = ExternalAdapter::start(&config, &host_env, startup_timeout, deliver_timeout)?;
+        if let Err(error) = validate_restart_registration(
+            &expected_rooms,
+            &expected_senders,
+            &started.rooms,
+            &started.senders,
+        ) {
+            let mut adapter = started.adapter;
+            adapter.shutdown();
+            return Err(format!("restart registration rejected: {error}"));
+        }
+        let slot = self
+            .external_adapters
+            .get_mut(adapter_id)
+            .expect("adapter slot exists");
+        slot.adapter = Some(started.adapter);
+        slot.restart_at = None;
+        slot.backoff = ADAPTER_RESTART_BACKOFF_INITIAL;
+        eprintln!("ccb-gateway: adapter {adapter_id} restarted");
+        Ok(())
     }
 
     fn serve_mcp(&mut self) -> bool {
@@ -718,8 +838,15 @@ impl Gateway {
         } = self;
         let result = runtime.bridge_mut().flush_outbox(|adapter_id, request| {
             let key = adapter_id.as_str();
-            if let Some(adapter) = external_adapters.get_mut(key) {
-                return adapter.deliver(request);
+            if let Some(slot) = external_adapters.get_mut(key) {
+                if let Some(adapter) = slot.adapter.as_mut() {
+                    return adapter.deliver(request);
+                }
+                return Err(PortError {
+                    code: ErrorCode::Internal,
+                    message: format!("adapter {key} is restarting"),
+                    retryable: true,
+                });
             }
             Err(PortError {
                 code: ErrorCode::TargetNotFound,
@@ -851,6 +978,31 @@ fn tool_error(code: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "code": code, "message": message.into()})
 }
 
+fn normalized_rooms(mut rooms: Vec<Room>) -> Vec<Room> {
+    rooms.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    rooms
+}
+
+fn normalized_senders(mut senders: Vec<SenderBinding>) -> Vec<SenderBinding> {
+    senders.sort_by(|a, b| a.room_id.as_str().cmp(b.room_id.as_str()));
+    senders
+}
+
+fn validate_restart_registration(
+    expected_rooms: &[Room],
+    expected_senders: &[SenderBinding],
+    rooms: &[Room],
+    senders: &[SenderBinding],
+) -> Result<(), String> {
+    if normalized_rooms(rooms.to_vec()) != expected_rooms {
+        return Err("registered rooms differ from initial registration".into());
+    }
+    if normalized_senders(senders.to_vec()) != expected_senders {
+        return Err("registered senders differ from initial registration".into());
+    }
+    Ok(())
+}
+
 fn generate_token() -> String {
     let mut bytes = [0u8; 16];
     let filled = std::fs::File::open("/dev/urandom")
@@ -959,6 +1111,30 @@ request_timeout_secs = 2
         );
         assert_eq!(config.plugins[0].startup_timeout_secs, Some(3));
         assert_eq!(config.plugins[0].request_timeout_secs, Some(2));
+    }
+
+    #[test]
+    fn restart_registration_accepts_same_rooms_and_rejects_changes() {
+        let adapter = AdapterId::new("fixture");
+        let room = |id: &str| Room::new(RoomId::new(id), adapter.clone());
+        let rooms = normalized_rooms(vec![room("fixture:room/2"), room("fixture:room/1")]);
+        let senders = normalized_senders(vec![SenderBinding {
+            room_id: RoomId::new("fixture:room/1"),
+            sender_id: SenderId::new("alice"),
+        }]);
+        validate_restart_registration(
+            &rooms,
+            &senders,
+            &[room("fixture:room/1"), room("fixture:room/2")],
+            &senders,
+        )
+        .unwrap();
+        let error =
+            validate_restart_registration(&rooms, &senders, &[room("fixture:room/1")], &senders)
+                .unwrap_err();
+        assert!(error.contains("rooms differ"), "{error}");
+        let error = validate_restart_registration(&rooms, &senders, &rooms, &[]).unwrap_err();
+        assert!(error.contains("senders differ"), "{error}");
     }
 
     #[test]

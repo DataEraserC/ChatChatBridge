@@ -15,6 +15,9 @@ struct Args {
     sender_id: String,
     text: String,
     capture: Option<String>,
+    start_capture: Option<String>,
+    crash_after_deliver_once: Option<String>,
+    ingest_count: u64,
     register_version: u32,
     background_failure: bool,
 }
@@ -26,6 +29,9 @@ fn parse_args() -> Result<Args, String> {
     let mut sender_id = "fixture-user".to_string();
     let mut text = "hello".to_string();
     let mut capture = None;
+    let mut start_capture = None;
+    let mut crash_after_deliver_once = None;
+    let mut ingest_count = 1;
     let mut register_version = ADAPTER_WIRE_VERSION;
     let mut background_failure = false;
     let mut args = std::env::args().skip(1);
@@ -47,6 +53,13 @@ fn parse_args() -> Result<Args, String> {
             "--sender-id" => sender_id = next()?,
             "--text" => text = next()?,
             "--capture" => capture = Some(next()?),
+            "--start-capture" => start_capture = Some(next()?),
+            "--crash-after-deliver-once" => crash_after_deliver_once = Some(next()?),
+            "--ingest-count" => {
+                ingest_count = next()?
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid --ingest-count: {error}"))?;
+            }
             "--background-failure" => background_failure = true,
             "--register-version" => {
                 register_version = next()?
@@ -69,6 +82,9 @@ fn parse_args() -> Result<Args, String> {
         sender_id,
         text,
         capture,
+        start_capture,
+        crash_after_deliver_once,
+        ingest_count,
         register_version,
         background_failure,
     })
@@ -100,6 +116,21 @@ fn run() -> Result<(), String> {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
+    if let Some(path) = &args.start_capture {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("open start capture {path}: {error}"))?;
+        writeln!(
+            file,
+            "{}",
+            json!({"pid": std::process::id(), "adapter_id": args.adapter_id})
+        )
+        .map_err(|error| format!("write start capture {path}: {error}"))?;
+        file.flush()
+            .map_err(|error| format!("flush start capture {path}: {error}"))?;
+    }
     send(
         &mut writer,
         &AdapterToHost::Register {
@@ -111,21 +142,23 @@ fn run() -> Result<(), String> {
     )
     .map_err(|error| format!("send register: {error}"))?;
     if let Some(room) = &args.inbound_room {
-        send(
-            &mut writer,
-            &AdapterToHost::Ingest {
-                request_id: 1,
-                envelope: InboundEnvelope {
-                    room_id: RoomId::new(room.clone()),
-                    sender_id: SenderId::new(args.sender_id.clone()),
-                    native_message_id: "fixture-native-1".into(),
-                    content: json!({"text": args.text}),
-                    reply_to_native_id: None,
-                    origin_bridge_id: None,
+        for index in 1..=args.ingest_count {
+            send(
+                &mut writer,
+                &AdapterToHost::Ingest {
+                    request_id: index,
+                    envelope: InboundEnvelope {
+                        room_id: RoomId::new(room.clone()),
+                        sender_id: SenderId::new(args.sender_id.clone()),
+                        native_message_id: format!("fixture-native-{index}").into(),
+                        content: json!({"text": args.text}),
+                        reply_to_native_id: None,
+                        origin_bridge_id: None,
+                    },
                 },
-            },
-        )
-        .map_err(|error| format!("send ingest: {error}"))?;
+            )
+            .map_err(|error| format!("send ingest: {error}"))?;
+        }
     }
 
     let mut line = String::new();
@@ -162,6 +195,13 @@ fn run() -> Result<(), String> {
                         .map_err(|error| format!("write capture {path}: {error}"))?;
                     file.flush()
                         .map_err(|error| format!("flush capture {path}: {error}"))?;
+                }
+                if let Some(path) = &args.crash_after_deliver_once
+                    && !std::path::Path::new(path).exists()
+                {
+                    std::fs::write(path, b"crashed")
+                        .map_err(|error| format!("write crash marker {path}: {error}"))?;
+                    return Err("scripted crash after deliver request".into());
                 }
                 send(
                     &mut writer,

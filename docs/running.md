@@ -107,6 +107,13 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 `target_room_id`；该工具只允许把 `unknown` 重新入队为 `pending`，其他状态返回冲突，
 调用照常经过权限判定与审计。
 
+网关会监督外部适配器进程：检测到进程退出后按退避策略自动重启（初始 500ms，
+每次失败翻倍，上限 10s；重启成功后重置）。重启后的适配器必须重新注册，且房间集合
+与 MCP sender 绑定必须与初次注册一致，否则网关关闭新进程并继续退避。重启窗口内
+路由到该适配器的投递保持 `pending`，重启成功后自动 flush；投递请求写入后若进程退出、
+断开或超时，结果记为 `unknown` 而不自动重试，避免重复发送（后续确认或显式
+`ccb:retry_delivery` 与上文相同）。插件进程仍不自动重启。
+
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
   `--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入

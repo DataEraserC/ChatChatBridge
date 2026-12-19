@@ -219,6 +219,10 @@ impl ExternalAdapter {
         events
     }
 
+    pub fn is_running(&self) -> bool {
+        self.alive
+    }
+
     pub fn deliver(&mut self, request: DeliverRequest) -> Result<DeliverOutcome, PortError> {
         if !self.alive {
             return Err(self.not_running_error());
@@ -231,16 +235,19 @@ impl ExternalAdapter {
         };
         if let Err(error) = self.write_message(&message) {
             self.alive = false;
-            return Err(error);
+            return Ok(DeliverOutcome::Unknown {
+                error: Some(format!(
+                    "adapter {} deliver write failed: {}",
+                    self.adapter_id, error.message
+                )),
+            });
         }
         let deadline = Instant::now() + self.deliver_timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(PortError {
-                    code: ErrorCode::Internal,
-                    message: format!("adapter {} deliver timed out", self.adapter_id),
-                    retryable: true,
+                return Ok(DeliverOutcome::Unknown {
+                    error: Some(format!("adapter {} deliver timed out", self.adapter_id)),
                 });
             }
             let received = self.events.recv_timeout(remaining);
@@ -262,26 +269,27 @@ impl ExternalAdapter {
                 }
                 Ok(AdapterEvent::Exited) => {
                     self.alive = false;
-                    return Err(PortError {
-                        code: ErrorCode::Internal,
-                        message: format!(
+                    return Ok(DeliverOutcome::Unknown {
+                        error: Some(format!(
                             "adapter {} exited before delivery result",
                             self.adapter_id
-                        ),
-                        retryable: true,
+                        )),
                     });
                 }
                 Ok(event) => self.queued.push_back(event),
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err(PortError {
-                        code: ErrorCode::Internal,
-                        message: format!("adapter {} deliver timed out", self.adapter_id),
-                        retryable: true,
+                    return Ok(DeliverOutcome::Unknown {
+                        error: Some(format!("adapter {} deliver timed out", self.adapter_id)),
                     });
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.alive = false;
-                    return Err(self.not_running_error());
+                    return Ok(DeliverOutcome::Unknown {
+                        error: Some(format!(
+                            "adapter {} disconnected before delivery result",
+                            self.adapter_id
+                        )),
+                    });
                 }
             }
         }

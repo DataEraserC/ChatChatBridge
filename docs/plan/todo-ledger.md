@@ -11,11 +11,11 @@
 | --- | --- | --- | --- |
 | T1 | done | 插件指令能力与 `/approve` 迁移 | 已实现 manifest `command` 能力与 `commands`（`pattern`/`handler`）、`InvokeCommand` / `InvokeCommandResult` 协议、`RemoteCommandHandler` 与 `Reply`/`Approve`/`Reject` 宿主动作；网关不再硬编码 `/approve`，改由插件 manifest 声明并注册。真实链路 `/approve` 验证归入 T10。 |
 | T2 | hold | **未实现**：插件 `Alert` / `ConfigPage` 能力 | 已在 `PluginCapability` 留枚举值，尚无协议行为、宿主实现与需求细节。 |
-| T3 | pending | **未实现**：插件与外部适配器进程监督 | 当前不自动重启插件或适配器；需要健康检查、崩溃重启、退避与热重启策略。 |
+| T3 | pending | 插件与外部适配器进程监督 | 已完成外部适配器进程监督：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试。未实现：插件进程监督、健康检查与热重启。 |
 | T4 | hold | **未实现**：官方权限插件与 P5 | 当前仓库没有可用的官方权限插件；`permission.mode = "plugin"` 需要外部已配置插件。后续补官方插件、`RoomMember`、控制面、strict allowlist 初始化和安全加固。 |
 | T5 | done | 审批与审计持久化 | 审批状态快照与审计日志已持久化到 core SQLite；重启后恢复 pending 并按原签发时间计算 TTL，已用/已拒/已过期/已失效票据保持终态，待执行队列不复活；`req-N` 与 `audit-N` 编号接续。 |
 | T6 | hold | **未实现**：ACP 会话配置在线管理 | 当前修改会话 mode / config options 需等下一次新建或恢复才生效；需要在线控制接口，并跟踪 Agent 的 `current_mode_update` / `config_option_update`。 |
-| T7 | pending | **未实现**：投递可靠性加固 | 已完成：`Sent` 的 `native_id` 非空且同房间唯一校验；`adapter_wire` 新增 `delivery_update`，ACP 适配器后台失败异步回报并更新 core 投递状态；`Unknown` 迟到确认可纠正（含 `Unknown→Sent` 测试），并新增内置工具 `ccb:retry_delivery` 仅允许把 `Unknown` 显式重新入队为 `Pending`（走权限判定与审计）。未完成：适配器重启后的连接与投递恢复。 |
+| T7 | done | 投递可靠性加固 | 已完成：`Sent` 的 `native_id` 非空且同房间唯一校验；`adapter_wire` 新增 `delivery_update`，ACP 适配器后台失败异步回报并更新 core 投递状态；`Unknown` 迟到确认可纠正（含 `Unknown→Sent` 测试）；内置工具 `ccb:retry_delivery` 仅允许把 `Unknown` 显式重新入队为 `Pending`（走权限判定与审计）；外部适配器崩溃重启后退避重连，重启窗口内 pending 投递在重启后恢复，写入后退出/断开/超时记为 `Unknown` 不自动重试。 |
 | T8 | hold | **未实现**：发送者资料快照、头像去重与 `/get_avatar` | 入站消息携带可选发送者资料快照，持久化版本并按内容去重头像，提供 `/get_avatar` 查询历史投递来源资料；不采用 hook 插件方案。 |
 | T9 | hold | **未实现**：Discord 适配器呈现示例 | 用于验证每条消息可独立设置昵称/头像的适配器呈现能力，确保 core 不需要平台分支。 |
 | T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
