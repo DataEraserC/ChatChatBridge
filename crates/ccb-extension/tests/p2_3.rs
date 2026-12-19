@@ -9,7 +9,7 @@ use ccb_extension::permission::{PermissionPlugin, PermissionService};
 use ccb_extension::registry::{ToolFn, ToolRegistry};
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{
-    CCB_DISPATCH, CCB_DISPATCH_RETRY, CCB_SEND, register_builtin_descriptors,
+    CCB_DISPATCH, CCB_DISPATCH_RETRY, CCB_RETRY_DELIVERY, CCB_SEND, register_builtin_descriptors,
 };
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::dispatch::DispatchStatus;
@@ -17,6 +17,7 @@ use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
 use ccb_proto::message::DeliveryStatus;
 use ccb_proto::permission::{PermissionChars, PermissionRequest, ToolClass, Verdict};
+use ccb_proto::port::DeliverOutcome;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
@@ -645,4 +646,105 @@ fn dispatch_retry_ticket_checks_sender_expiry_and_is_consumed() {
     ));
     assert_eq!(calls.get(), 2);
     assert_eq!(runtime.bridge().repository().all_deliveries().len(), 1);
+}
+
+#[test]
+fn ccb_retry_delivery_requeues_only_unknown_delivery() {
+    let mut runtime = runtime_wide(vec![room("P1", "a1"), room("P2", "a2")], &["P1", "P2"]);
+    let sent = succeeded_value(runtime.call_tool(action(
+        "act-send",
+        CCB_SEND,
+        "P1",
+        "u1",
+        TargetKind::Room,
+        "P2",
+        json!({"content": {"text": "hello"}}),
+    )));
+    let message_id = sent["message_id"].as_str().unwrap().to_string();
+
+    let report = runtime
+        .bridge_mut()
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Unknown {
+                error: Some("ack lost".into()),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.unknown, 1);
+    let delivery = runtime
+        .bridge()
+        .repository()
+        .all_deliveries()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(delivery.status, DeliveryStatus::Unknown);
+
+    let retry_args = json!({"message_id": message_id, "target_room_id": "P2"});
+    let value = succeeded_value(runtime.call_tool(action(
+        "act-retry",
+        CCB_RETRY_DELIVERY,
+        "P1",
+        "u1",
+        TargetKind::Room,
+        "P2",
+        retry_args.clone(),
+    )));
+    assert_eq!(value["delivery"]["status"], "pending");
+    assert_eq!(value["delivery"]["error"], serde_json::Value::Null);
+    assert_eq!(runtime.bus().permissions().journal().len(), 2);
+
+    let conflict = runtime.call_tool(action(
+        "act-retry-again",
+        CCB_RETRY_DELIVERY,
+        "P1",
+        "u1",
+        TargetKind::Room,
+        "P2",
+        retry_args.clone(),
+    ));
+    assert!(matches!(
+        conflict,
+        ActionResult::Failed {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+
+    let report = runtime
+        .bridge_mut()
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-retry".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.sent, 1);
+    let delivery = runtime
+        .bridge()
+        .repository()
+        .all_deliveries()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(delivery.status, DeliveryStatus::Sent);
+    assert_eq!(delivery.native_id.as_deref(), Some("native-retry"));
+
+    let bad_args = runtime.call_tool(action(
+        "act-retry-bad",
+        CCB_RETRY_DELIVERY,
+        "P1",
+        "u1",
+        TargetKind::Room,
+        "P2",
+        json!({"message_id": message_id}),
+    ));
+    assert!(matches!(
+        bad_args,
+        ActionResult::Failed {
+            code: ErrorCode::InvalidArgument,
+            ..
+        }
+    ));
 }

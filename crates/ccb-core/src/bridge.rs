@@ -458,4 +458,32 @@ impl<R: Repository> Bridge<R> {
         self.repo.put_delivery(delivery.clone());
         Ok(delivery)
     }
+
+    /// 显式把一条 `Unknown` 投递重新放回 `Pending`，由下一次 flush 重投。
+    /// 仅人工/工具触发，不改变 `Unknown` 默认不自动重试的语义。
+    pub fn retry_delivery(&mut self, key: DeliveryKey) -> Result<Delivery, CoreError> {
+        let Some(mut delivery) = self.repo.get_delivery(&key) else {
+            return Err(CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!(
+                    "unknown delivery {} -> {}",
+                    key.message_id, key.target_room_id
+                ),
+            ));
+        };
+        if delivery.status != DeliveryStatus::Unknown {
+            return Err(CoreError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "delivery {} -> {} is {:?}, only Unknown can be retried",
+                    key.message_id, key.target_room_id, delivery.status
+                ),
+            ));
+        }
+        delivery.status = DeliveryStatus::Pending;
+        delivery.native_id = None;
+        delivery.error = None;
+        self.repo.put_delivery(delivery.clone());
+        Ok(delivery)
+    }
 }

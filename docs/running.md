@@ -101,6 +101,11 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 可再发送 `delivery_update`（带 `message_id`、`target_room_id` 与 `DeliverOutcome`）。
 网关校验目标房间归属后把投递状态更新为 `failed` 或 `unknown` 并保留错误信息，
 不会自动重试已进入终态的失败投递；不发送 `delivery_update` 的适配器保持原有同步结果行为。
+`unknown` 表示适配器无法确认消息是否已经送出（可能已送达也可能没有）；迟到确认仍可通过
+`delivery_update` 纠正为 `sent` 或 `failed`，但网关默认不自动重试。确认需要重发某条
+`unknown` 投递时，可调用内置工具 `ccb:retry_delivery`，参数为 `message_id` 与
+`target_room_id`；该工具只允许把 `unknown` 重新入队为 `pending`，其他状态返回冲突，
+调用照常经过权限判定与审计。
 
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、

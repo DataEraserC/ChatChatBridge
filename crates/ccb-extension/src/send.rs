@@ -4,14 +4,17 @@ use ccb_core::bridge::Bridge;
 use ccb_core::repository::Repository;
 use ccb_proto::action::{Action, TargetKind};
 use ccb_proto::error::{ContractViolation, ErrorCode};
-use ccb_proto::ids::{MergedRoomId, PluginId, RoomId};
+use ccb_proto::ids::{MergedRoomId, MessageId, PluginId, RoomId};
+use ccb_proto::message::DeliveryKey;
 use ccb_proto::permission::{PermissionChars, ToolClass};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
+use serde::Deserialize;
 use serde_json::json;
 
 pub const CCB_SEND: &str = "ccb:send";
 pub const CCB_DISPATCH: &str = "ccb:dispatch";
 pub const CCB_DISPATCH_RETRY: &str = "ccb:dispatch_retry";
+pub const CCB_RETRY_DELIVERY: &str = "ccb:retry_delivery";
 pub const CCB_REQUEST_APPROVAL: &str = "ccb:request_approval";
 pub const CCB_SU: &str = "ccb:su";
 
@@ -70,6 +73,22 @@ pub fn builtin_descriptors() -> Vec<ToolDescriptor> {
                 "properties": {
                     "dispatch_id": {"type": "string"},
                     "ticket_id": {"type": "string"}
+                }
+            }),
+            execution: json!({"kind": "builtin"}),
+        },
+        ToolDescriptor {
+            name: CCB_RETRY_DELIVERY.into(),
+            plugin_id: PluginId::new("core"),
+            layer: ToolLayer::Neutral,
+            class_a_f: ToolClass::B,
+            permission_chars: PermissionChars::from_iter(["s".to_string()]),
+            input_schema: json!({
+                "type": "object",
+                "required": ["message_id", "target_room_id"],
+                "properties": {
+                    "message_id": {"type": "string"},
+                    "target_room_id": {"type": "string"}
                 }
             }),
             execution: json!({"kind": "builtin"}),
@@ -157,6 +176,40 @@ pub fn execute_send<R: Repository>(bridge: &mut Bridge<R>, action: &Action) -> A
     match result {
         Ok(message_id) => ActionResult::Succeeded {
             value: json!({"message_id": message_id}),
+        },
+        Err(error) => ActionResult::Failed {
+            code: error.code,
+            message: error.message,
+        },
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryDeliveryArgs {
+    message_id: MessageId,
+    target_room_id: RoomId,
+}
+
+pub fn execute_retry_delivery<R: Repository>(
+    bridge: &mut Bridge<R>,
+    action: &Action,
+) -> ActionResult {
+    let args: RetryDeliveryArgs = match serde_json::from_value(action.args.clone()) {
+        Ok(args) => args,
+        Err(error) => {
+            return failed(
+                ErrorCode::InvalidArgument,
+                format!("invalid ccb:retry_delivery args: {error}"),
+            );
+        }
+    };
+    match bridge.retry_delivery(DeliveryKey {
+        message_id: args.message_id,
+        target_room_id: args.target_room_id,
+    }) {
+        Ok(delivery) => ActionResult::Succeeded {
+            value: json!({"delivery": delivery}),
         },
         Err(error) => ActionResult::Failed {
             code: error.code,

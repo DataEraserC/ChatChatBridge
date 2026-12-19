@@ -597,6 +597,106 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
 }
 
 #[test]
+fn delivery_update_reconciles_unknown_to_sent() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    let report = bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Unknown {
+                error: Some("ack lost".into()),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.unknown, 1);
+    let key = ccb_proto::message::DeliveryKey {
+        message_id: msg,
+        target_room_id: RoomId::new("P2"),
+    };
+    let updated = bridge
+        .apply_delivery_update(
+            key,
+            DeliverOutcome::Sent {
+                native_id: "native-late".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.status, DeliveryStatus::Sent);
+    assert_eq!(updated.native_id.as_deref(), Some("native-late"));
+    assert_eq!(updated.error, None);
+    assert_eq!(
+        bridge
+            .flush_outbox(|_, _| panic!("reconciled delivery must not retry"))
+            .unwrap()
+            .attempted,
+        0
+    );
+}
+
+#[test]
+fn retry_delivery_requeues_only_unknown_delivery() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Unknown {
+                error: Some("ack lost".into()),
+            })
+        })
+        .unwrap();
+    let key = ccb_proto::message::DeliveryKey {
+        message_id: msg.clone(),
+        target_room_id: RoomId::new("P2"),
+    };
+
+    let requeued = bridge.retry_delivery(key.clone()).unwrap();
+    assert_eq!(requeued.status, DeliveryStatus::Pending);
+    assert_eq!(requeued.native_id, None);
+    assert_eq!(requeued.error, None);
+    let conflict = bridge.retry_delivery(key.clone()).unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    let report = bridge
+        .flush_outbox(|_, req| {
+            seen.borrow_mut().push(req.clone());
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-retry".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.attempted, 1);
+    assert_eq!(report.sent, 1);
+    let seen = seen.borrow();
+    assert_eq!(seen[0].message_id, msg);
+    assert_eq!(seen[0].target_room_id, RoomId::new("P2"));
+    assert_eq!(seen[0].origin_room_id, RoomId::new("P0"));
+    assert_eq!(seen[0].speaker, "u1");
+    assert_eq!(seen[0].content, json!({"text": "one"}));
+
+    let conflict = bridge.retry_delivery(key).unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    let missing = bridge
+        .retry_delivery(ccb_proto::message::DeliveryKey {
+            message_id: MessageId::new("missing"),
+            target_room_id: RoomId::new("P2"),
+        })
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::TargetNotFound);
+}
+
+#[test]
 fn delivery_dedup_key_holds_at_store_level() {
     let mut repo = MemoryRepository::new();
     let mut delivery = ccb_proto::message::Delivery {
