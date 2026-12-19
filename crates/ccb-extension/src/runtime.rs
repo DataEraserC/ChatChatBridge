@@ -144,14 +144,17 @@ impl<R: Repository> Runtime<R> {
                 approval_failed(ErrorCode::ApprovalRejected, "approval rejected by policy")
             }
             ApprovalPolicy::Pending { approver } => {
-                let approval = approvals.borrow_mut().create_approval(
+                let approval = match approvals.borrow_mut().create_approval(
                     &pending.request,
                     &pending.action,
                     ApprovalStatus::Pending,
                     approver,
                     DEFAULT_APPROVAL_TTL_SECS,
                     now,
-                );
+                ) {
+                    Ok(approval) => approval,
+                    Err(error) => return approval_failed(error.code(), error.message()),
+                };
                 ActionResult::Succeeded {
                     value: json!({
                         "status": "pending",
@@ -164,14 +167,17 @@ impl<R: Repository> Runtime<R> {
                 }
             }
             ApprovalPolicy::AutoApprove => {
-                let approval = approvals.borrow_mut().create_approval(
+                let approval = match approvals.borrow_mut().create_approval(
                     &pending.request,
                     &pending.action,
                     ApprovalStatus::Approved,
                     pending.request.requester.clone(),
                     DEFAULT_APPROVAL_TTL_SECS,
                     now,
-                );
+                ) {
+                    Ok(approval) => approval,
+                    Err(error) => return approval_failed(error.code(), error.message()),
+                };
                 let inner = self.execute_authorized_tool(&pending.action, now);
                 ActionResult::Succeeded {
                     value: json!({

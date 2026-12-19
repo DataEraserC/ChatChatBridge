@@ -1,5 +1,7 @@
+use ccb_core::repository::ApprovalAuditStore;
 use ccb_extension::bootstrap::BootstrapConfig;
 use ccb_gateway::{Gateway, GatewayConfig};
+use ccb_store::SqliteStore;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -365,6 +367,29 @@ authority = "official.permission"
 
     gateway.shutdown();
     server.join.join().unwrap();
+    let persisted = SqliteStore::open(&db_path).unwrap();
+    let journal = persisted.load_journal_records().unwrap();
+    assert!(
+        journal.iter().any(
+            |record| record.request.tool == "ccb:send" && record.audit.id.as_str() == "audit-1"
+        ),
+        "{journal:?}"
+    );
+    drop(persisted);
+    let restart_text = format!(
+        r#"
+bridge_id = "bridge-e2e"
+database_path = "{db_path}"
+"#,
+        db_path = db_path.display()
+    );
+    let restarted = Gateway::new(
+        GatewayConfig::from_toml_str(&restart_text).unwrap(),
+        &BootstrapConfig::from_toml_str("[permission]\nmode = \"wide\"").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restarted.runtime().bus().permissions().journal().len(), 1);
+    restarted.shutdown();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&agent_sessions_path);
     let _ = std::fs::remove_file(&agent_config_path);

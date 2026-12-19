@@ -1,5 +1,6 @@
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
+use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -40,4 +41,12 @@ pub trait Repository {
     fn put_delivery(&mut self, delivery: Delivery);
     fn all_deliveries(&self) -> Vec<Delivery>;
     fn delivery_by_native_id(&self, room_id: &RoomId, native_id: &str) -> Option<DeliveryKey>;
+}
+
+/// 审批与审计持久化接口。core 只定义契约；具体存储由下层实现（SQLite）。
+pub trait ApprovalAuditStore {
+    fn load_approval_state(&self) -> Result<PersistedApprovalState, StoreError>;
+    fn save_approval_state(&self, state: &PersistedApprovalState) -> Result<(), StoreError>;
+    fn load_journal_records(&self) -> Result<Vec<PersistedJournalRecord>, StoreError>;
+    fn append_journal_record(&self, record: &PersistedJournalRecord) -> Result<(), StoreError>;
 }

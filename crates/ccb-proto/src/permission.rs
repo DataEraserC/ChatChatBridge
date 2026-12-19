@@ -1,3 +1,4 @@
+use crate::action::Action;
 use crate::ids::{ActionId, ApprovalId, AuditEntryId, RequestId, RoomId, TicketId};
 use crate::room::SenderRef;
 use serde::{Deserialize, Serialize};
@@ -136,4 +137,43 @@ pub struct AuditEntry {
     pub request_id: RequestId,
     pub verdict: Verdict,
     pub reason: String,
+}
+
+/// 预持久化的审批状态快照；`issued_at_unix_ms` 让票据跨重启仍按原签发时间计算 TTL。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedPendingRequest {
+    pub request: PermissionRequest,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedApprovalRecord {
+    pub approval: Approval,
+    pub action: Action,
+    pub issued_at_unix_ms: u64,
+    pub consumed: bool,
+}
+
+/// 审批状态全量快照。`ready`（已批准待执行队列）不持久化，重启后不会自动补执行。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedApprovalState {
+    #[serde(default)]
+    pub denied: Vec<PersistedPendingRequest>,
+    #[serde(default)]
+    pub approvals: Vec<PersistedApprovalRecord>,
+    #[serde(default)]
+    pub next_approval: u64,
+    #[serde(default)]
+    pub next_ticket: u64,
+}
+
+/// 一条审计记录：原请求 + 判定结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedJournalRecord {
+    pub request: PermissionRequest,
+    pub audit: AuditEntry,
 }

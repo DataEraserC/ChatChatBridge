@@ -60,10 +60,18 @@ impl PermissionService {
         self.approvals = Some(handle);
     }
 
-    fn invalidate_pending_approvals(&self) {
+    pub fn set_journal(&mut self, journal: AuditJournal) {
+        self.journal = journal;
+    }
+
+    fn invalidate_pending_approvals(&self) -> Result<(), String> {
         if let Some(handle) = &self.approvals {
-            handle.borrow_mut().invalidate_all_pending();
+            handle
+                .borrow_mut()
+                .invalidate_all_pending()
+                .map_err(|error| error.message())?;
         }
+        Ok(())
     }
 
     pub fn from_bootstrap(config: &BootstrapConfig) -> Self {
@@ -78,14 +86,16 @@ impl PermissionService {
         &self.journal
     }
 
-    pub fn evaluate(&mut self, request: PermissionRequest) -> PermissionDecision {
-        let (verdict, reason) = self.decide(&request);
-        self.journal.record(request, verdict, reason.clone());
-        PermissionDecision { verdict, reason }
+    pub fn evaluate(&mut self, request: PermissionRequest) -> Result<PermissionDecision, String> {
+        let (verdict, reason) = self.decide(&request)?;
+        self.journal
+            .record(request, verdict, reason.clone())
+            .map_err(|error| format!("persist audit journal: {error}"))?;
+        Ok(PermissionDecision { verdict, reason })
     }
 
-    fn decide(&self, request: &PermissionRequest) -> (Verdict, String) {
-        match self.config.mode {
+    fn decide(&self, request: &PermissionRequest) -> Result<(Verdict, String), String> {
+        Ok(match self.config.mode {
             PermissionMode::Wide => (Verdict::Allow, "wide mode".into()),
             PermissionMode::Strict => self.strict_decide(request),
             PermissionMode::Plugin => match &self.plugin {
@@ -100,16 +110,16 @@ impl PermissionService {
                         (verdict, format!("plugin {authority} verdict"))
                     }
                     Err(error) => {
-                        self.invalidate_pending_approvals();
+                        self.invalidate_pending_approvals()?;
                         self.strict_fallback(request, &error)
                     }
                 },
                 None => {
-                    self.invalidate_pending_approvals();
+                    self.invalidate_pending_approvals()?;
                     self.strict_fallback(request, "plugin not loaded")
                 }
             },
-        }
+        })
     }
 
     pub fn request_approval_policy(
@@ -121,12 +131,12 @@ impl PermissionService {
                 Some(plugin) => match plugin.request_approval(request) {
                     Ok(policy) => Ok(policy),
                     Err(error) => {
-                        self.invalidate_pending_approvals();
+                        self.invalidate_pending_approvals()?;
                         Err(error)
                     }
                 },
                 None => {
-                    self.invalidate_pending_approvals();
+                    self.invalidate_pending_approvals()?;
                     Err("plugin not loaded".into())
                 }
             },
@@ -144,12 +154,12 @@ impl PermissionService {
                 Some(plugin) => match plugin.validate_approver(approval, approver) {
                     Ok(ok) => Ok(ok),
                     Err(error) => {
-                        self.invalidate_pending_approvals();
+                        self.invalidate_pending_approvals()?;
                         Err(error)
                     }
                 },
                 None => {
-                    self.invalidate_pending_approvals();
+                    self.invalidate_pending_approvals()?;
                     Err("plugin not loaded".into())
                 }
             },

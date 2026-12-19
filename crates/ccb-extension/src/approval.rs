@@ -1,15 +1,20 @@
 use crate::commands::{CommandContext, CommandFn, CommandHandler, CommandReply};
 use ccb_core::error::CoreError;
+use ccb_core::repository::{ApprovalAuditStore, StoreError};
 use ccb_proto::action::Action;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ApprovalId, RequestId, SenderId, TicketId};
-use ccb_proto::permission::{Approval, ApprovalSnapshot, ApprovalStatus, PermissionRequest};
+use ccb_proto::permission::{
+    Approval, ApprovalSnapshot, ApprovalStatus, PermissionRequest, PersistedApprovalRecord,
+    PersistedApprovalState, PersistedPendingRequest,
+};
 use ccb_proto::room::SenderRef;
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 审批票据默认 TTL（秒）。4.2 未定项先按此基线。
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 300;
@@ -18,6 +23,23 @@ pub type ApprovalHandle = Rc<RefCell<ApprovalStore>>;
 
 pub fn new_approval_handle() -> ApprovalHandle {
     Rc::new(RefCell::new(ApprovalStore::new()))
+}
+
+pub fn new_approval_handle_with_store(
+    store: Arc<dyn ApprovalAuditStore>,
+) -> Result<ApprovalHandle, StoreError> {
+    Ok(Rc::new(RefCell::new(ApprovalStore::with_store(store)?)))
+}
+
+pub(crate) fn parse_sequence_suffix(value: &str, prefix: &str) -> Option<u64> {
+    value.strip_prefix(prefix)?.parse().ok()
+}
+
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub use ccb_proto::plugin::ApprovalPolicy;
@@ -33,6 +55,7 @@ pub struct ApprovalRecord {
     pub approval: Approval,
     pub action: Action,
     pub issued_at: Instant,
+    pub issued_at_unix_ms: u64,
     pub consumed: bool,
 }
 
@@ -51,6 +74,7 @@ pub enum ApprovalError {
     Rejected,
     Invalidated,
     SnapshotMismatch,
+    Storage(String),
 }
 
 impl ApprovalError {
@@ -62,17 +86,19 @@ impl ApprovalError {
             ApprovalError::Rejected => ErrorCode::ApprovalRejected,
             ApprovalError::Invalidated => ErrorCode::TicketInvalid,
             ApprovalError::SnapshotMismatch => ErrorCode::TicketInvalid,
+            ApprovalError::Storage(_) => ErrorCode::Internal,
         }
     }
 
-    pub fn message(&self) -> &'static str {
+    pub fn message(&self) -> String {
         match self {
-            ApprovalError::NotFound => "unknown approval ticket",
-            ApprovalError::AlreadyUsed => "approval ticket already used",
-            ApprovalError::Expired => "approval ticket expired",
-            ApprovalError::Rejected => "approval rejected",
-            ApprovalError::Invalidated => "approval invalidated",
-            ApprovalError::SnapshotMismatch => "approval snapshot mismatch",
+            ApprovalError::NotFound => "unknown approval ticket".into(),
+            ApprovalError::AlreadyUsed => "approval ticket already used".into(),
+            ApprovalError::Expired => "approval ticket expired".into(),
+            ApprovalError::Rejected => "approval rejected".into(),
+            ApprovalError::Invalidated => "approval invalidated".into(),
+            ApprovalError::SnapshotMismatch => "approval snapshot mismatch".into(),
+            ApprovalError::Storage(error) => format!("approval storage error: {error}"),
         }
     }
 }
@@ -96,6 +122,7 @@ pub struct ApprovalStore {
     ready: Vec<ApprovedAction>,
     next_approval: u64,
     next_ticket: u64,
+    store: Option<Arc<dyn ApprovalAuditStore>>,
 }
 
 impl ApprovalStore {
@@ -103,8 +130,137 @@ impl ApprovalStore {
         Self::default()
     }
 
-    pub fn record_denied(&mut self, request: &PermissionRequest, action: &Action) {
-        if !self.denied.contains_key(&request.id) {
+    pub fn with_store(store: Arc<dyn ApprovalAuditStore>) -> Result<Self, StoreError> {
+        let state = store.load_approval_state()?;
+        let now_unix_ms = unix_ms_now();
+        let now = Instant::now();
+        let mut denied = BTreeMap::new();
+        let mut denied_order = Vec::new();
+        for pending in state.denied {
+            denied_order.push(pending.request.id.clone());
+            denied.insert(
+                pending.request.id.clone(),
+                PendingRequest {
+                    request: pending.request,
+                    action: pending.action,
+                },
+            );
+        }
+        let mut approvals = BTreeMap::new();
+        let mut tickets = BTreeMap::new();
+        let mut max_approval = 0;
+        let mut max_ticket = 0;
+        let mut expired_any = false;
+        for persisted in state.approvals {
+            let mut approval = persisted.approval;
+            let elapsed_ms = now_unix_ms.saturating_sub(persisted.issued_at_unix_ms);
+            if approval.status == ApprovalStatus::Pending
+                && elapsed_ms > approval.ttl.saturating_mul(1000)
+            {
+                approval.status = ApprovalStatus::Expired;
+                expired_any = true;
+            }
+            if let Some(seq) = parse_sequence_suffix(approval.id.as_str(), "approval-") {
+                max_approval = max_approval.max(seq);
+            }
+            if let Some(seq) =
+                parse_sequence_suffix(approval.ticket_id.as_str(), "approval-ticket-")
+            {
+                max_ticket = max_ticket.max(seq);
+            }
+            let issued_at = if approval.status == ApprovalStatus::Expired {
+                now
+            } else {
+                now.checked_sub(Duration::from_millis(elapsed_ms))
+                    .unwrap_or(now)
+            };
+            tickets.insert(approval.ticket_id.clone(), approval.id.clone());
+            approvals.insert(
+                approval.id.clone(),
+                ApprovalRecord {
+                    approval,
+                    action: persisted.action,
+                    issued_at,
+                    issued_at_unix_ms: persisted.issued_at_unix_ms,
+                    consumed: persisted.consumed,
+                },
+            );
+        }
+        let restored = Self {
+            denied,
+            denied_order,
+            approvals,
+            tickets,
+            ready: Vec::new(),
+            next_approval: state.next_approval.max(max_approval),
+            next_ticket: state.next_ticket.max(max_ticket),
+            store: Some(store),
+        };
+        if expired_any {
+            restored.persist_store()?;
+        }
+        Ok(restored)
+    }
+
+    fn persisted_state(&self) -> PersistedApprovalState {
+        PersistedApprovalState {
+            denied: self
+                .denied_order
+                .iter()
+                .filter_map(|request_id| self.denied.get(request_id))
+                .map(|pending| PersistedPendingRequest {
+                    request: pending.request.clone(),
+                    action: pending.action.clone(),
+                })
+                .collect(),
+            approvals: self
+                .approvals
+                .values()
+                .map(|record| PersistedApprovalRecord {
+                    approval: record.approval.clone(),
+                    action: record.action.clone(),
+                    issued_at_unix_ms: record.issued_at_unix_ms,
+                    consumed: record.consumed,
+                })
+                .collect(),
+            next_approval: self.next_approval,
+            next_ticket: self.next_ticket,
+        }
+    }
+
+    fn persist_store(&self) -> Result<(), StoreError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        store.save_approval_state(&self.persisted_state())
+    }
+
+    fn persist(&self) -> Result<(), ApprovalError> {
+        self.persist_store()
+            .map_err(|error| ApprovalError::Storage(error.to_string()))
+    }
+
+    pub fn max_request_seq(&self) -> u64 {
+        self.denied
+            .keys()
+            .chain(
+                self.approvals
+                    .values()
+                    .map(|record| &record.approval.request_id),
+            )
+            .filter_map(|id| parse_sequence_suffix(id.as_str(), "req-"))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn record_denied(
+        &mut self,
+        request: &PermissionRequest,
+        action: &Action,
+    ) -> Result<(), ApprovalError> {
+        let previous = self.denied.get(&request.id).cloned();
+        let was_new = previous.is_none();
+        if was_new {
             self.denied_order.push(request.id.clone());
         }
         self.denied.insert(
@@ -114,6 +270,18 @@ impl ApprovalStore {
                 action: action.clone(),
             },
         );
+        if let Err(error) = self.persist() {
+            if let Some(previous) = previous {
+                self.denied.insert(request.id.clone(), previous);
+            } else {
+                self.denied.remove(&request.id);
+                if was_new {
+                    self.denied_order.pop();
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn denied(&self, request_id: &RequestId) -> Option<&PendingRequest> {
@@ -141,7 +309,9 @@ impl ApprovalStore {
         approver: SenderRef,
         ttl: u64,
         now: Instant,
-    ) -> Approval {
+    ) -> Result<Approval, ApprovalError> {
+        let previous_next_approval = self.next_approval;
+        let previous_next_ticket = self.next_ticket;
         self.next_approval += 1;
         self.next_ticket += 1;
         let id = ApprovalId::new(format!("approval-{}", self.next_approval));
@@ -159,16 +329,24 @@ impl ApprovalStore {
         };
         let consumed = status == ApprovalStatus::Approved;
         self.approvals.insert(
-            id,
+            id.clone(),
             ApprovalRecord {
                 approval: approval.clone(),
                 action: action.clone(),
                 issued_at: now,
+                issued_at_unix_ms: unix_ms_now(),
                 consumed,
             },
         );
-        self.tickets.insert(ticket_id, approval.id.clone());
-        approval
+        self.tickets.insert(ticket_id.clone(), approval.id.clone());
+        if let Err(error) = self.persist() {
+            self.approvals.remove(&id);
+            self.tickets.remove(&ticket_id);
+            self.next_approval = previous_next_approval;
+            self.next_ticket = previous_next_ticket;
+            return Err(error);
+        }
+        Ok(approval)
     }
 
     fn resolve_id(&self, handle: &str) -> Option<ApprovalId> {
@@ -202,6 +380,13 @@ impl ApprovalStore {
             .map(|record| &record.approval)
     }
 
+    pub fn approvals(&self) -> Vec<Approval> {
+        self.approvals
+            .values()
+            .map(|record| record.approval.clone())
+            .collect()
+    }
+
     pub fn record(&self, id: &ApprovalId) -> Option<&ApprovalRecord> {
         self.approvals.get(id)
     }
@@ -223,8 +408,13 @@ impl ApprovalStore {
         let Some(id) = self.resolve_id(handle) else {
             return Err(ApprovalError::NotFound);
         };
-        let (action, ticket_id) = {
-            let Some(record) = self.approvals.get_mut(&id) else {
+        enum Check {
+            Expired,
+            SnapshotMismatch,
+            Ready { action: Action, ticket_id: TicketId },
+        }
+        let check = {
+            let Some(record) = self.approvals.get(&id) else {
                 return Err(ApprovalError::NotFound);
             };
             match record.approval.status {
@@ -240,29 +430,74 @@ impl ApprovalStore {
             if now.saturating_duration_since(record.issued_at)
                 > Duration::from_secs(record.approval.ttl)
             {
-                record.approval.status = ApprovalStatus::Expired;
-                return Err(ApprovalError::Expired);
+                Check::Expired
+            } else {
+                let snapshot_ok = self
+                    .denied
+                    .get(&record.approval.request_id)
+                    .is_some_and(|pending| record.approval.snapshot.matches(&pending.request))
+                    && action_matches_snapshot(&record.action, &record.approval.snapshot);
+                if snapshot_ok {
+                    Check::Ready {
+                        action: record.action.clone(),
+                        ticket_id: record.approval.ticket_id.clone(),
+                    }
+                } else {
+                    Check::SnapshotMismatch
+                }
             }
-            let snapshot_ok = self
-                .denied
-                .get(&record.approval.request_id)
-                .is_some_and(|pending| record.approval.snapshot.matches(&pending.request))
-                && action_matches_snapshot(&record.action, &record.approval.snapshot);
-            if !snapshot_ok {
-                record.approval.status = ApprovalStatus::Invalidated;
-                return Err(ApprovalError::SnapshotMismatch);
+        };
+        match check {
+            Check::Expired => {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Expired;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                    }
+                    return Err(error);
+                }
+                Err(ApprovalError::Expired)
             }
-            record.approval.status = ApprovalStatus::Approved;
-            record.consumed = true;
-            (record.action.clone(), record.approval.ticket_id.clone())
-        };
-        let approved = ApprovedAction {
-            approval_id: id.clone(),
-            ticket_id,
-            action,
-        };
-        self.ready.push(approved.clone());
-        Ok(approved)
+            Check::SnapshotMismatch => {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Invalidated;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                    }
+                    return Err(error);
+                }
+                Err(ApprovalError::SnapshotMismatch)
+            }
+            Check::Ready { action, ticket_id } => {
+                let previous_consumed = self
+                    .approvals
+                    .get(&id)
+                    .map(|record| record.consumed)
+                    .unwrap_or(false);
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Approved;
+                    record.consumed = true;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                        record.consumed = previous_consumed;
+                    }
+                    return Err(error);
+                }
+                let approved = ApprovedAction {
+                    approval_id: id.clone(),
+                    ticket_id,
+                    action,
+                };
+                self.ready.push(approved.clone());
+                Ok(approved)
+            }
+        }
     }
 
     pub fn approve_at(
@@ -274,24 +509,134 @@ impl ApprovalStore {
         self.approve_at_by_handle(id.as_str(), approver, now)
     }
 
-    pub fn take_ready(&mut self) -> Vec<ApprovedAction> {
-        std::mem::take(&mut self.ready)
-    }
-
-    pub fn invalidate_all_pending(&mut self) {
-        for record in self.approvals.values_mut() {
-            if record.approval.status == ApprovalStatus::Pending {
-                record.approval.status = ApprovalStatus::Invalidated;
+    /// 拒绝只结束 pending 票据，不进入待执行队列；同样核对 TTL 与快照。
+    pub fn reject_at_by_handle(
+        &mut self,
+        handle: &str,
+        now: Instant,
+    ) -> Result<Approval, ApprovalError> {
+        let Some(id) = self.resolve_id(handle) else {
+            return Err(ApprovalError::NotFound);
+        };
+        enum Check {
+            Expired,
+            SnapshotMismatch,
+            Ready,
+        }
+        let check = {
+            let Some(record) = self.approvals.get(&id) else {
+                return Err(ApprovalError::NotFound);
+            };
+            match record.approval.status {
+                ApprovalStatus::Pending => {}
+                ApprovalStatus::Approved => return Err(ApprovalError::AlreadyUsed),
+                ApprovalStatus::Rejected => return Err(ApprovalError::Rejected),
+                ApprovalStatus::Expired => return Err(ApprovalError::Expired),
+                ApprovalStatus::Invalidated => return Err(ApprovalError::Invalidated),
+            }
+            if now.saturating_duration_since(record.issued_at)
+                > Duration::from_secs(record.approval.ttl)
+            {
+                Check::Expired
+            } else {
+                let snapshot_ok = self
+                    .denied
+                    .get(&record.approval.request_id)
+                    .is_some_and(|pending| record.approval.snapshot.matches(&pending.request))
+                    && action_matches_snapshot(&record.action, &record.approval.snapshot);
+                if snapshot_ok {
+                    Check::Ready
+                } else {
+                    Check::SnapshotMismatch
+                }
+            }
+        };
+        match check {
+            Check::Expired => {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Expired;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                    }
+                    return Err(error);
+                }
+                Err(ApprovalError::Expired)
+            }
+            Check::SnapshotMismatch => {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Invalidated;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                    }
+                    return Err(error);
+                }
+                Err(ApprovalError::SnapshotMismatch)
+            }
+            Check::Ready => {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Rejected;
+                }
+                if let Err(error) = self.persist() {
+                    if let Some(record) = self.approvals.get_mut(&id) {
+                        record.approval.status = ApprovalStatus::Pending;
+                    }
+                    return Err(error);
+                }
+                Ok(self
+                    .approvals
+                    .get(&id)
+                    .expect("rejected approval remains")
+                    .approval
+                    .clone())
             }
         }
     }
 
-    pub fn invalidate_approval(&mut self, id: &ApprovalId) {
-        if let Some(record) = self.approvals.get_mut(id)
-            && record.approval.status == ApprovalStatus::Pending
-        {
-            record.approval.status = ApprovalStatus::Invalidated;
+    pub fn take_ready(&mut self) -> Vec<ApprovedAction> {
+        std::mem::take(&mut self.ready)
+    }
+
+    pub fn invalidate_all_pending(&mut self) -> Result<(), ApprovalError> {
+        let mut changed = Vec::new();
+        for (id, record) in self.approvals.iter_mut() {
+            if record.approval.status == ApprovalStatus::Pending {
+                record.approval.status = ApprovalStatus::Invalidated;
+                changed.push(id.clone());
+            }
         }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.persist() {
+            for id in changed {
+                if let Some(record) = self.approvals.get_mut(&id) {
+                    record.approval.status = ApprovalStatus::Pending;
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn invalidate_approval(&mut self, id: &ApprovalId) -> Result<(), ApprovalError> {
+        let Some(record) = self.approvals.get_mut(id) else {
+            return Ok(());
+        };
+        if record.approval.status != ApprovalStatus::Pending {
+            return Ok(());
+        }
+        record.approval.status = ApprovalStatus::Invalidated;
+        if let Err(error) = self.persist() {
+            if let Some(record) = self.approvals.get_mut(id) {
+                record.approval.status = ApprovalStatus::Pending;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -330,7 +675,9 @@ where
                 ));
             }
             Err(error) => {
-                approvals.borrow_mut().invalidate_approval(&approval.id);
+                if let Err(storage) = approvals.borrow_mut().invalidate_approval(&approval.id) {
+                    return Err(CoreError::new(ErrorCode::Internal, storage.message()));
+                }
                 return Err(CoreError::new(
                     ErrorCode::ApprovalRejected,
                     format!("approver validation unavailable: {error}"),
@@ -393,15 +740,17 @@ mod tests {
         let approver = SenderRef::new(RoomId::new("P2"), SenderId::new("admin"));
         let now = Instant::now();
         let mut store = ApprovalStore::new();
-        store.record_denied(&request, &action);
-        let approval = store.create_approval(
-            &request,
-            &action,
-            ApprovalStatus::Pending,
-            approver.clone(),
-            DEFAULT_APPROVAL_TTL_SECS,
-            now,
-        );
+        store.record_denied(&request, &action).unwrap();
+        let approval = store
+            .create_approval(
+                &request,
+                &action,
+                ApprovalStatus::Pending,
+                approver.clone(),
+                DEFAULT_APPROVAL_TTL_SECS,
+                now,
+            )
+            .unwrap();
         // 原动作参数被篡改后，与批准快照不一致，不得执行
         store.approvals.get_mut(&approval.id).unwrap().action.args = json!({"target": "tampered"});
         let result = store.approve_at_by_handle(&approval.ticket_id.as_str(), &approver, now);

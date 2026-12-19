@@ -24,14 +24,25 @@ pub struct ActionBus {
 }
 
 impl ActionBus {
-    pub fn new(registry: ToolRegistry, mut permissions: PermissionService) -> Self {
-        let approvals = new_approval_handle();
+    pub fn new(registry: ToolRegistry, permissions: PermissionService) -> Self {
+        Self::with_approvals(registry, permissions, new_approval_handle())
+    }
+
+    pub fn with_approvals(
+        registry: ToolRegistry,
+        mut permissions: PermissionService,
+        approvals: ApprovalHandle,
+    ) -> Self {
         permissions.set_approval_handle(approvals.clone());
+        let next_seq = approvals
+            .borrow()
+            .max_request_seq()
+            .max(permissions.journal().max_request_seq());
         Self {
             registry,
             permissions,
             approvals,
-            next_seq: 0,
+            next_seq,
         }
     }
 
@@ -77,11 +88,24 @@ impl ActionBus {
             permission_chars: descriptor.permission_chars.clone(),
         };
 
-        let decision = self.permissions.evaluate(request.clone());
+        let decision = match self.permissions.evaluate(request.clone()) {
+            Ok(decision) => decision,
+            Err(error) => {
+                return Err(ActionResult::Failed {
+                    code: ErrorCode::Internal,
+                    message: error,
+                });
+            }
+        };
         match decision.verdict {
             Verdict::Deny => {
                 let request_id = request.id.clone();
-                self.approvals.borrow_mut().record_denied(&request, action);
+                if let Err(error) = self.approvals.borrow_mut().record_denied(&request, action) {
+                    return Err(ActionResult::Failed {
+                        code: ErrorCode::Internal,
+                        message: error.message(),
+                    });
+                }
                 Err(ActionResult::Denied { request_id })
             }
             Verdict::Allow => Ok(()),

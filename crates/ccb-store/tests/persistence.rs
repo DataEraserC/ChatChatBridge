@@ -1,7 +1,16 @@
-use ccb_core::repository::Repository;
-use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
+use ccb_core::repository::{ApprovalAuditStore, Repository};
+use ccb_proto::action::{Action, ActionStatus, TargetKind};
+use ccb_proto::ids::{
+    ActionId, AdapterId, ApprovalId, AuditEntryId, MergedRoomId, MessageId, RequestId, RoomId,
+    SenderId, TicketId,
+};
 use ccb_proto::message::{Delivery, DeliveryStatus, Message};
-use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
+use ccb_proto::permission::{
+    Approval, ApprovalSnapshot, ApprovalStatus, AuditEntry, PermissionChars, PermissionRequest,
+    PersistedApprovalRecord, PersistedApprovalState, PersistedJournalRecord,
+    PersistedPendingRequest, ToolClass, Verdict,
+};
+use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, SenderRef};
 use ccb_store::SqliteStore;
 use serde_json::json;
 use std::path::PathBuf;
@@ -195,5 +204,80 @@ fn legacy_delivery_rows_with_rendered_content_still_load() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
     assert_eq!(deliveries[0].native_id.as_deref(), Some("out-1"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn approval_and_journal_state_roundtrip_survives_reopen() {
+    let path = temp_db_path("approval-audit");
+    let sender = SenderRef::new(RoomId::new("P1"), SenderId::new("u1"));
+    let requester = SenderRef::new(RoomId::new("P2"), SenderId::new("admin"));
+    let request = PermissionRequest {
+        id: RequestId::new("req-1"),
+        action_id: ActionId::new("act-1"),
+        requester: sender.clone(),
+        effective_sender: sender.clone(),
+        source_room_id: RoomId::new("P1"),
+        tool: "qq:ban".into(),
+        args: json!({"target": "x"}),
+        class_a_f: ToolClass::A,
+        permission_chars: PermissionChars::default(),
+    };
+    let action = Action {
+        id: ActionId::new("act-1"),
+        action_type: "qq:ban".into(),
+        source_room_id: RoomId::new("P1"),
+        sender: sender.clone(),
+        effective_sender: sender,
+        target_kind: TargetKind::Room,
+        target_id: "P2".into(),
+        args: json!({"target": "x"}),
+        permission_chars: PermissionChars::default(),
+        status: ActionStatus::Pending,
+    };
+    let approval = Approval {
+        id: ApprovalId::new("approval-1"),
+        request_id: request.id.clone(),
+        status: ApprovalStatus::Pending,
+        requester: request.requester.clone(),
+        effective_sender: request.effective_sender.clone(),
+        approver: requester,
+        ttl: 300,
+        ticket_id: TicketId::new("approval-ticket-1"),
+        snapshot: ApprovalSnapshot::from_request(&request),
+    };
+    let state = PersistedApprovalState {
+        denied: vec![PersistedPendingRequest {
+            request: request.clone(),
+            action: action.clone(),
+        }],
+        approvals: vec![PersistedApprovalRecord {
+            approval,
+            action,
+            issued_at_unix_ms: 1_700_000_000_000,
+            consumed: false,
+        }],
+        next_approval: 1,
+        next_ticket: 1,
+    };
+    let journal = PersistedJournalRecord {
+        request: request.clone(),
+        audit: AuditEntry {
+            id: AuditEntryId::new("audit-1"),
+            request_id: request.id.clone(),
+            verdict: Verdict::Deny,
+            reason: "policy deny".into(),
+        },
+    };
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        store.save_approval_state(&state).unwrap();
+        store.append_journal_record(&journal).unwrap();
+    }
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.load_approval_state().unwrap(), state);
+    assert_eq!(store.load_journal_records().unwrap(), vec![journal.clone()]);
+    assert!(store.append_journal_record(&journal).is_err());
     let _ = std::fs::remove_file(&path);
 }

@@ -7,10 +7,12 @@ mod adapter_process;
 
 use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_core::bridge::Bridge;
-use ccb_extension::approval::approval_command_handler;
+use ccb_core::repository::ApprovalAuditStore;
+use ccb_extension::approval::{approval_command_handler, new_approval_handle_with_store};
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
 use ccb_extension::commands::{CommandEngine, CommandOutcome};
+use ccb_extension::journal::AuditJournal;
 use ccb_extension::permission::{PermissionPlugin, PermissionService};
 use ccb_extension::plugin_host::{
     PluginHandle, PluginProcessConfig, PluginToolExecutor, RemotePermissionPlugin, start_plugin,
@@ -32,6 +34,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +167,7 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
+        let state_store: Arc<dyn ApprovalAuditStore> = Arc::new(store.clone());
         let mut bridge = Bridge::new(config.bridge_id.clone(), store);
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
@@ -339,7 +343,13 @@ impl Gateway {
             }
             _ => (PermissionService::from_bootstrap(bootstrap), None),
         };
-        let bus = ActionBus::new(registry, authority_plugin.0);
+        let journal = AuditJournal::with_store(state_store.clone())
+            .map_err(|error| format!("load audit journal: {error}"))?;
+        let mut permissions = authority_plugin.0;
+        permissions.set_journal(journal);
+        let approvals = new_approval_handle_with_store(state_store.clone())
+            .map_err(|error| format!("load approvals: {error}"))?;
+        let bus = ActionBus::with_approvals(registry, permissions, approvals);
         let mut runtime = Runtime::new(bridge, bus);
 
         let engine = build_command_engine(&mut runtime, bootstrap, authority_plugin.1)?;

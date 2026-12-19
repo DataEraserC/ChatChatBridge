@@ -1,9 +1,10 @@
-//! CCB 核心状态 SQLite 持久化底座：只实现 core 的 `Repository`。
+//! CCB 核心状态 SQLite 持久化底座：实现 core 的 `Repository` 与审批/审计存储。
 //! ACP 会话映射与配置由 agent 适配器自己的数据库维护。
 
-use ccb_core::repository::{Repository, StoreError};
+use ccb_core::repository::{ApprovalAuditStore, Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
+use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -86,7 +87,16 @@ impl SqliteStore {
                  PRIMARY KEY (message_id, target_room_id)
              );
              CREATE INDEX IF NOT EXISTS deliveries_target_native_idx
-                 ON deliveries(target_room_id, native_id);",
+                 ON deliveries(target_room_id, native_id);
+             CREATE TABLE IF NOT EXISTS approval_state (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS journal_records (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT NOT NULL UNIQUE,
+                 data TEXT NOT NULL
+             );",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
         Ok(Self {
@@ -443,5 +453,63 @@ impl Repository for SqliteStore {
                 message_id: MessageId::new(message_id),
                 target_room_id: room_id.clone(),
             })
+    }
+}
+
+impl ApprovalAuditStore for SqliteStore {
+    fn load_approval_state(&self) -> Result<PersistedApprovalState, StoreError> {
+        let data: Option<String> = self
+            .lock()
+            .query_row("SELECT data FROM approval_state WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(|error| db_error("load approval state", error))?;
+        match data {
+            Some(text) => serde_json::from_str(&text)
+                .map_err(|error| StoreError(format!("decode approval state: {error}"))),
+            None => Ok(PersistedApprovalState::default()),
+        }
+    }
+
+    fn save_approval_state(&self, state: &PersistedApprovalState) -> Result<(), StoreError> {
+        let data = to_json("approval state", state)?;
+        self.lock()
+            .execute(
+                "INSERT INTO approval_state(id, data) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                [data],
+            )
+            .map_err(|error| db_error("save approval state", error))?;
+        Ok(())
+    }
+
+    fn load_journal_records(&self) -> Result<Vec<PersistedJournalRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT data FROM journal_records ORDER BY seq")
+            .map_err(|error| db_error("prepare journal records", error))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| db_error("query journal records", error))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let text = row.map_err(|error| db_error("read journal record", error))?;
+            let record: PersistedJournalRecord = serde_json::from_str(&text)
+                .map_err(|error| StoreError(format!("decode journal record: {error}")))?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    fn append_journal_record(&self, record: &PersistedJournalRecord) -> Result<(), StoreError> {
+        let data = to_json("journal record", record)?;
+        self.lock()
+            .execute(
+                "INSERT INTO journal_records(id, data) VALUES (?1, ?2)",
+                params![record.audit.id.as_str(), data],
+            )
+            .map_err(|error| db_error("append journal record", error))?;
+        Ok(())
     }
 }
