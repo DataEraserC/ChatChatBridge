@@ -477,6 +477,180 @@ mode = "wide"
 }
 
 #[test]
+fn external_plugin_command_intercepts_and_delivers_reply() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let plugin_bin = debug_binary("ccb-plugin-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-command-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let adapter_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-command-adapter-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let plugin_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-command-plugin-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-command"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--text", "/fixture-echo hi there",
+    "--capture", "{adapter_capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[plugins]]
+plugin_id = "official.permission"
+command = "{plugin_bin}"
+args = ["--plugin-id", "official.permission", "--capture", "{plugin_capture}"]
+startup_timeout_secs = 5
+request_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        adapter_capture = adapter_capture.display(),
+        plugin_bin = plugin_bin,
+        plugin_capture = plugin_capture.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let records: Vec<Value> = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Ok(text) = std::fs::read_to_string(&adapter_capture) {
+            let records: Vec<Value> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if records.len() >= 3 {
+                break records;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for plugin command reply deliveries"
+        );
+    };
+    let plugin_log = std::fs::read_to_string(&plugin_capture).unwrap();
+    let plugin_entries: Vec<Value> = plugin_log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        plugin_entries.iter().any(|entry| {
+            entry["op"] == "invoke_command"
+                && entry["command"] == "fixture-echo"
+                && entry["handler"] == "echo"
+        }),
+        "{plugin_log}"
+    );
+    let mut reply_targets: Vec<_> = records
+        .iter()
+        .filter(|record| record["request"]["speaker"] == "tool:fixture")
+        .map(|record| {
+            assert_eq!(record["request"]["origin_room_id"], "fixture:room/1");
+            assert_eq!(
+                record["request"]["content"],
+                json!({"text": "echo:hi there"})
+            );
+            record["request"]["target_room_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    reply_targets.sort();
+    assert_eq!(reply_targets, vec!["fixture:room/1", "fixture:room/2"]);
+    assert!(records.iter().any(|record| {
+        record["request"]["speaker"] == "alice"
+            && record["request"]["target_room_id"] == "fixture:room/2"
+            && record["request"]["content"] == json!({"text": "/fixture-echo hi there"})
+    }));
+
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&adapter_capture);
+    let _ = std::fs::remove_file(&plugin_capture);
+}
+
+#[test]
+fn external_plugin_duplicate_command_fails_gateway_startup() {
+    let plugin_bin = debug_binary("ccb-plugin-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-dup-command-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-dup"
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[plugins]]
+plugin_id = "first.plugin"
+command = "{plugin_bin}"
+args = ["--plugin-id", "first.plugin", "--omit-tools"]
+
+[[plugins]]
+plugin_id = "second.plugin"
+command = "{plugin_bin}"
+args = ["--plugin-id", "second.plugin", "--omit-tools"]
+"#,
+        db_path = db_path.display(),
+        plugin_bin = plugin_bin,
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let error = match Gateway::new(config, &bootstrap) {
+        Ok(_) => panic!("duplicate plugin commands must fail startup"),
+        Err(error) => error,
+    };
+    assert!(error.contains("duplicate command interceptor"), "{error}");
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
 fn external_adapter_rejects_protocol_version_mismatch() {
     let fixture = debug_binary("ccb-adapter-fixture");
     let nonce = SystemTime::now()

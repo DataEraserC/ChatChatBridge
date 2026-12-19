@@ -8,14 +8,15 @@ mod adapter_process;
 use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_core::bridge::Bridge;
 use ccb_core::repository::ApprovalAuditStore;
-use ccb_extension::approval::{approval_command_handler, new_approval_handle_with_store};
+use ccb_extension::approval::new_approval_handle_with_store;
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
 use ccb_extension::commands::{CommandEngine, CommandOutcome};
 use ccb_extension::journal::AuditJournal;
-use ccb_extension::permission::{PermissionPlugin, PermissionService};
+use ccb_extension::permission::PermissionService;
 use ccb_extension::plugin_host::{
-    PluginHandle, PluginProcessConfig, PluginToolExecutor, RemotePermissionPlugin, start_plugin,
+    PluginHandle, PluginProcessConfig, PluginToolExecutor, RemoteCommandHandler,
+    RemotePermissionPlugin, start_plugin,
 };
 use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
@@ -352,7 +353,7 @@ impl Gateway {
         let bus = ActionBus::with_approvals(registry, permissions, approvals);
         let mut runtime = Runtime::new(bridge, bus);
 
-        let engine = build_command_engine(&mut runtime, bootstrap, authority_plugin.1)?;
+        let engine = build_command_engine(&mut runtime, &plugins, &plugin_manifests)?;
 
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
@@ -703,25 +704,34 @@ impl Gateway {
 
 fn build_command_engine(
     runtime: &mut Runtime<SqliteStore>,
-    bootstrap: &BootstrapConfig,
-    authority_plugin: Option<RemotePermissionPlugin>,
+    plugins: &BTreeMap<String, PluginHandle>,
+    plugin_manifests: &BTreeMap<String, PluginManifest>,
 ) -> Result<CommandEngine, String> {
     let approvals = runtime.approvals();
-    let permission = bootstrap.permission.clone();
     let mut engine = CommandEngine::new();
-    engine
-        .register(
-            "approve",
-            approval_command_handler(approvals, move |approval, who| match permission.mode {
-                PermissionMode::Wide => Ok(who == &approval.approver),
-                PermissionMode::Strict => Ok(permission.admins.contains(who)),
-                PermissionMode::Plugin => match &authority_plugin {
-                    Some(plugin) => plugin.validate_approver(approval, who),
-                    None => Err("plugin mode authority is not loaded by gateway".into()),
-                },
-            }),
-        )
-        .map_err(|e| format!("register /approve: {e}"))?;
+    for (plugin_id, manifest) in plugin_manifests {
+        let handle = plugins
+            .get(plugin_id)
+            .cloned()
+            .expect("plugin manifest registered with handle");
+        for command in &manifest.commands {
+            engine
+                .register(
+                    command.pattern.clone(),
+                    Box::new(RemoteCommandHandler::new(
+                        handle.clone(),
+                        command.handler.clone(),
+                        approvals.clone(),
+                    )),
+                )
+                .map_err(|e| {
+                    format!(
+                        "register plugin {plugin_id} command /{}: {e}",
+                        command.pattern
+                    )
+                })?;
+        }
+    }
     Ok(engine)
 }
 

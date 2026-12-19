@@ -32,8 +32,13 @@
    第一条有效消息必须是 `manifest`；`permission.mode = "plugin"` 时，网关把
    `permission.authority` 指向的插件作为权限权威，判定、审批策略和批准人实时校验
    都转发给该进程。声明 `tool` 能力的插件会在 manifest 里列出工具，网关登记进
-   统一 Tool Registry，工具调用时转发给插件执行。权限插件崩溃、超时或返回错误时
-   判定回落 `strict` 并使 pending 审批失效；当前不会自动重启插件进程。
+   统一 Tool Registry，工具调用时转发给插件执行。声明 `command` 能力的插件在
+   manifest 的 `commands` 列表里声明 `{pattern, handler}` 指令拦截器，网关按指令名
+   精确匹配后把 `InvokeCommand` 转发给插件；插件只返回 `Reply`、`Approve` 或
+   `Reject` 动作，公开回复发布与审批状态机（pending、TTL、快照、一次性消费）仍由
+   网关/core 执行。`/approve` 不再由网关硬编码，而是由插件 manifest 声明。
+   权限插件崩溃、超时或返回错误时判定回落 `strict` 并使 pending 审批失效；当前不会
+   自动重启插件进程。
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。CCB 只把规范内容与逻辑来源
@@ -108,13 +113,20 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 - 权限插件：`bootstrap.toml` 的 `permission.mode = "plugin"` 要求
   `permission.authority` 指向已配置的 `[[plugins]]` 项，且该插件 manifest 声明
   `permission` 能力；插件负责 `evaluate`、`request_approval` 与
-  `validate_approver`（`/approve` 实时校验）。插件在运行中不可用时按
-  `fallback = "strict"` 回落并令 pending 审批失效。
+  `validate_approver`。插件在运行中不可用时按 `fallback = "strict"` 回落并令
+  pending 审批失效。
+- 指令插件：manifest 声明 `command` 能力并列出 `commands`（每项 `pattern` 与
+  `handler`；`pattern` 是不含 `/` 与空白的精确指令名，且不能重复声明）。网关启动时
+  把各插件的指令注册进 `CommandEngine`，重复指令名会使启动失败。宿主转发指令时带
+  上当前审批快照；插件实时判断批准人资格，返回 `handled`（`Reply`/`Approve`/`Reject`）动作后由宿主核对
+  pending/TTL/快照/一次性消费，插件无法绕过这些状态机约束。某个插件返回
+  `not_handled` 时指令失败而不是静默吞掉。
 - 工具插件：manifest 声明 `tool` 能力并列出 `tools`；网关把描述符登记进
-  Tool Registry，调用时通过 `call_tool` 转发给插件进程。当前不支持插件注册
-  自定义指令拦截器、`alert`/`config_page` 能力与插件热重启。
-- 测试用外部插件见 `ccb-plugin-fixture`；插件 manifest 校验、权限与工具调用
-  由 `cargo test --offline -p ccb-plugin-fixture` 覆盖。
+  Tool Registry，调用时通过 `call_tool` 转发给插件进程。当前不支持
+  `alert`/`config_page` 能力与插件热重启。
+- 测试用外部插件见 `ccb-plugin-fixture`（声明权限、工具与指令能力，内置
+  `/approve`、`/reject`、`/fixture-echo` 示例）；插件 manifest 校验、权限/工具/指令
+  调用由 `cargo test --offline -p ccb-plugin-fixture` 覆盖。
 
 ### 配置 `agent-acp.toml`
 
@@ -221,7 +233,9 @@ ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
    `ccb-gateway: flush sent=<n> failed=<n> unknown=<n> pending_retry=<n>`。
 
 3. 用 OneBot HTTP API（如 `get_group_msg_history`）或群客户端确认桥接账号已发出目标消息。
-4. 测试命令与审批时，可发送 `/approve <request-id>` 等指令；宽模式下必须有对应审批人。
+4. 测试命令与审批时，可发送 `/approve <ticket-id>` 等指令；该拦截器需由已配置插件
+   的 manifest 声明（`ccb-plugin-fixture` 提供示例实现），网关不再硬编码 `/approve`。
+   审批票据只在 `permission.mode = "plugin"` 下产生。
 
 仓库自带的无外部依赖端到端测试用假 OneBot WebSocket 与假 ACP Agent 覆盖同一条链路：
 `ccb-adapter-onebot` 与 `ccb-adapter-agent-acp` 都以独立子进程运行：

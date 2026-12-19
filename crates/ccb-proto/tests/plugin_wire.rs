@@ -1,11 +1,16 @@
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::ids::{ActionId, PluginId, RequestId, RoomId, SenderId};
+use ccb_proto::error::ErrorCode;
+use ccb_proto::ids::{ActionId, MessageId, PluginId, RequestId, RoomId, SenderId};
+use ccb_proto::message::Message;
 use ccb_proto::permission::{
     Approval, ApprovalSnapshot, ApprovalStatus, PermissionChars, PermissionRequest, ToolClass,
     Verdict,
 };
 use ccb_proto::plugin::{ApprovalPolicy, PluginCapability, PluginManifest, PluginTransport};
-use ccb_proto::plugin_wire::{HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost};
+use ccb_proto::plugin_wire::{
+    CommandAction, CommandInvocation, HostToPlugin, PLUGIN_WIRE_VERSION, PluginCommandResult,
+    PluginResult, PluginToHost,
+};
 use ccb_proto::room::SenderRef;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -31,6 +36,7 @@ fn plugin_wire_messages_round_trip() {
         capabilities: BTreeSet::from([PluginCapability::Permission]),
         transport: PluginTransport::StdioJson,
         tools: Vec::new(),
+        commands: Vec::new(),
         config_schema: None,
     };
     let to_host = PluginToHost::Manifest {
@@ -108,6 +114,59 @@ fn plugin_wire_messages_round_trip() {
         },
     };
     assert_eq!(roundtrip(&approval_result), approval_result);
+
+    let message = Message::new(
+        MessageId::new("m1"),
+        RoomId::new("P1"),
+        "u1".into(),
+        json!({"text": "/approve ticket-1"}),
+    );
+    let invocation = CommandInvocation {
+        handler: "approve".into(),
+        command: "approve".into(),
+        raw_args: "ticket-1".into(),
+        message,
+        sender: sender("P1", "u1"),
+        approvals: vec![approval.clone()],
+    };
+    let invoke = HostToPlugin::InvokeCommand {
+        request_id: 10,
+        invocation: invocation.clone(),
+    };
+    assert_eq!(roundtrip(&invoke), invoke);
+
+    let handled = PluginCommandResult::Handled {
+        action: CommandAction::Approve {
+            handle: approval.ticket_id.to_string(),
+        },
+    };
+    let invoke_result = PluginToHost::InvokeCommandResult {
+        request_id: 10,
+        result: handled,
+    };
+    assert_eq!(roundtrip(&invoke_result), invoke_result);
+
+    let reply = PluginCommandResult::Handled {
+        action: CommandAction::Reply {
+            speaker: "tool:test".into(),
+            content: json!({"text": "done"}),
+        },
+    };
+    assert_eq!(roundtrip(&reply), reply);
+    let rejected = PluginCommandResult::Handled {
+        action: CommandAction::Reject {
+            handle: "approval-ticket-1".into(),
+            reason: "denied".into(),
+        },
+    };
+    assert_eq!(roundtrip(&rejected), rejected);
+    let not_handled = PluginCommandResult::NotHandled;
+    assert_eq!(roundtrip(&not_handled), not_handled);
+    let error = PluginCommandResult::Error {
+        code: ErrorCode::PermissionDenied,
+        message: "not eligible".into(),
+    };
+    assert_eq!(roundtrip(&error), error);
 }
 
 #[test]
@@ -121,6 +180,7 @@ fn plugin_wire_is_tagged_and_strict() {
             capabilities: BTreeSet::from([PluginCapability::Permission]),
             transport: PluginTransport::StdioJson,
             tools: Vec::new(),
+            commands: Vec::new(),
             config_schema: None,
         },
     })
@@ -148,4 +208,11 @@ fn plugin_wire_is_tagged_and_strict() {
         }))
         .is_err()
     );
+    let result = serde_json::to_value(PluginCommandResult::Error {
+        code: ErrorCode::InvalidArgument,
+        message: "bad".into(),
+    })
+    .unwrap();
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["code"], "invalid_argument");
 }

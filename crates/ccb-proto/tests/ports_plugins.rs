@@ -230,6 +230,7 @@ fn plugin_manifest_validation() {
         capabilities: [PluginCapability::Tool].into_iter().collect(),
         transport: PluginTransport::StdioJson,
         tools: vec![tool("qq:poke", ToolLayer::Curated, "plugin.qq")],
+        commands: Vec::new(),
         config_schema: None,
     };
     valid_tool_plugin.validate().unwrap();
@@ -249,6 +250,7 @@ fn plugin_manifest_validation() {
         capabilities: [PluginCapability::Tool].into_iter().collect(),
         transport: PluginTransport::StdioJson,
         tools: vec![],
+        commands: Vec::new(),
         config_schema: None,
     };
     assert!(no_tools.validate().is_err());
@@ -260,6 +262,7 @@ fn plugin_manifest_validation() {
         capabilities: Default::default(),
         transport: PluginTransport::StdioJson,
         tools: vec![],
+        commands: Vec::new(),
         config_schema: None,
     };
     assert!(no_caps.validate().is_err());
@@ -271,9 +274,63 @@ fn plugin_manifest_validation() {
         capabilities: [PluginCapability::Tool].into_iter().collect(),
         transport: PluginTransport::StdioJson,
         tools: vec![tool("ccb:send", ToolLayer::Curated, "plugin.bad")],
+        commands: Vec::new(),
         config_schema: None,
     };
     assert!(bad_layer.validate().is_err());
+}
+
+#[test]
+fn plugin_manifest_validates_declared_commands() {
+    use ccb_proto::plugin::CommandDescriptor;
+
+    let valid = PluginManifest {
+        id: PluginId::new("plugin.commands"),
+        name: "Commands".into(),
+        version: "0.1.0".into(),
+        capabilities: [PluginCapability::Command].into_iter().collect(),
+        transport: PluginTransport::StdioJson,
+        tools: Vec::new(),
+        commands: vec![
+            CommandDescriptor {
+                pattern: "approve".into(),
+                handler: "approve".into(),
+                description: None,
+            },
+            CommandDescriptor {
+                pattern: "reject".into(),
+                handler: "reject".into(),
+                description: Some("reject a pending ticket".into()),
+            },
+        ],
+        config_schema: None,
+    };
+    valid.validate().unwrap();
+
+    let mut without_capability = valid.clone();
+    without_capability.capabilities = [PluginCapability::Permission].into_iter().collect();
+    assert!(without_capability.validate().is_err());
+
+    let mut no_commands = valid.clone();
+    no_commands.commands.clear();
+    assert!(no_commands.validate().is_err());
+
+    for bad_pattern in ["", "/approve", "two words", "tab\tname"] {
+        let mut bad = valid.clone();
+        bad.commands[0].pattern = bad_pattern.into();
+        assert!(
+            bad.validate().is_err(),
+            "pattern {bad_pattern:?} must be rejected"
+        );
+    }
+
+    let mut empty_handler = valid.clone();
+    empty_handler.commands[0].handler = "  ".into();
+    assert!(empty_handler.validate().is_err());
+
+    let mut duplicate = valid;
+    duplicate.commands[1].pattern = "approve".into();
+    assert!(duplicate.validate().is_err());
 }
 
 #[test]

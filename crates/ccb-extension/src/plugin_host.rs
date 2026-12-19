@@ -1,16 +1,21 @@
 //! 外部插件进程宿主：拉起插件、校验 manifest，并通过 stdio 协议转发请求。
 
-use crate::approval::ApprovalPolicy;
+use crate::approval::{ApprovalHandle, ApprovalPolicy};
+use crate::commands::{CommandContext, CommandHandler, CommandReply};
 use crate::permission::PermissionPlugin;
 use crate::registry::ToolExecutor;
 use ccb_core::error::CoreError;
 use ccb_proto::action::Action;
 use ccb_proto::error::ErrorCode;
+use ccb_proto::ids::SenderId;
 use ccb_proto::permission::{Approval, PermissionRequest, Verdict};
 use ccb_proto::plugin::PluginManifest;
-use ccb_proto::plugin_wire::{HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost};
+use ccb_proto::plugin_wire::{
+    CommandAction, CommandInvocation, HostToPlugin, PLUGIN_WIRE_VERSION, PluginCommandResult,
+    PluginResult, PluginToHost,
+};
 use ccb_proto::room::SenderRef;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -41,6 +46,16 @@ enum PluginEvent {
     Exited,
 }
 
+struct RpcFailure {
+    code: Option<ErrorCode>,
+    message: String,
+}
+
+enum RpcReply<T> {
+    Value(T),
+    Failed(RpcFailure),
+}
+
 struct PluginRuntime {
     plugin_id: String,
     manifest: PluginManifest,
@@ -65,21 +80,28 @@ impl PluginRuntime {
             .map_err(|error| format!("write plugin {} stdin: {error}", self.plugin_id))
     }
 
-    fn rpc<T>(
+    fn rpc_raw<T>(
         &mut self,
         label: &str,
         build: impl FnOnce(u64) -> HostToPlugin,
-        extract: impl Fn(&PluginToHost, u64) -> Option<PluginResult<T>>,
-    ) -> Result<T, String> {
+        extract: impl Fn(&PluginToHost, u64) -> Option<RpcReply<T>>,
+    ) -> Result<T, RpcFailure> {
+        let transport = |message: String| RpcFailure {
+            code: None,
+            message,
+        };
         if !self.alive {
-            return Err(format!("plugin {} is not running", self.plugin_id));
+            return Err(transport(format!(
+                "plugin {} is not running",
+                self.plugin_id
+            )));
         }
         self.next_request_id += 1;
         let request_id = self.next_request_id;
         let message = build(request_id);
         if let Err(error) = self.write_message(&message) {
             self.terminate();
-            return Err(error);
+            return Err(transport(error));
         }
         let deadline = Instant::now() + self.request_timeout;
         loop {
@@ -90,7 +112,7 @@ impl PluginRuntime {
                     self.plugin_id, self.request_timeout
                 );
                 self.terminate();
-                return Err(message);
+                return Err(transport(message));
             }
             let event = match self.events.recv_timeout(remaining) {
                 Ok(event) => event,
@@ -100,24 +122,22 @@ impl PluginRuntime {
                         self.plugin_id, self.request_timeout
                     );
                     self.terminate();
-                    return Err(message);
+                    return Err(transport(message));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.alive = false;
-                    return Err(format!(
+                    return Err(transport(format!(
                         "plugin {} exited before {label} result",
                         self.plugin_id
-                    ));
+                    )));
                 }
             };
             match event {
                 PluginEvent::Message(message) => {
-                    if let Some(result) = extract(&message, request_id) {
-                        return match result {
-                            PluginResult::Ok { value } => Ok(value),
-                            PluginResult::Err { error } => {
-                                Err(format!("plugin {} {label} failed: {error}", self.plugin_id))
-                            }
+                    if let Some(reply) = extract(&message, request_id) {
+                        return match reply {
+                            RpcReply::Value(value) => Ok(value),
+                            RpcReply::Failed(failure) => Err(failure),
                         };
                     }
                     eprintln!(
@@ -128,17 +148,37 @@ impl PluginRuntime {
                 PluginEvent::Error(error) => {
                     let message = format!("plugin {}: {error}", self.plugin_id);
                     self.terminate();
-                    return Err(message);
+                    return Err(transport(message));
                 }
                 PluginEvent::Exited => {
                     self.alive = false;
-                    return Err(format!(
+                    return Err(transport(format!(
                         "plugin {} exited before {label} result",
                         self.plugin_id
-                    ));
+                    )));
                 }
             }
         }
+    }
+
+    fn rpc<T>(
+        &mut self,
+        label: &str,
+        build: impl FnOnce(u64) -> HostToPlugin,
+        extract: impl Fn(&PluginToHost, u64) -> Option<PluginResult<T>>,
+    ) -> Result<T, String> {
+        let plugin_id = self.plugin_id.clone();
+        let label_owned = label.to_string();
+        self.rpc_raw(label, build, move |message, request_id| {
+            extract(message, request_id).map(|result| match result {
+                PluginResult::Ok { value } => RpcReply::Value(value),
+                PluginResult::Err { error } => RpcReply::Failed(RpcFailure {
+                    code: None,
+                    message: format!("plugin {plugin_id} {label_owned} failed: {error}"),
+                }),
+            })
+        })
+        .map_err(|failure| failure.message)
     }
 
     fn shutdown(&mut self) {
@@ -286,9 +326,54 @@ impl PluginHandle {
         )
     }
 
+    pub fn invoke_command(
+        &self,
+        invocation: &CommandInvocation,
+    ) -> Result<PluginCommandResult, PluginCommandError> {
+        self.inner
+            .borrow_mut()
+            .rpc_raw(
+                "invoke_command",
+                |request_id| HostToPlugin::InvokeCommand {
+                    request_id,
+                    invocation: invocation.clone(),
+                },
+                |message, request_id| match message {
+                    PluginToHost::InvokeCommandResult {
+                        request_id: id,
+                        result,
+                    } if *id == request_id => Some(match result.clone() {
+                        PluginCommandResult::Error { code, message } => {
+                            RpcReply::Failed(RpcFailure {
+                                code: Some(code),
+                                message,
+                            })
+                        }
+                        handled => RpcReply::Value(handled),
+                    }),
+                    _ => None,
+                },
+            )
+            .map_err(|failure| match failure.code {
+                Some(code) => PluginCommandError::Plugin {
+                    code,
+                    message: failure.message,
+                },
+                None => PluginCommandError::Transport(failure.message),
+            })
+    }
+
     pub fn shutdown(&self) {
         self.inner.borrow_mut().shutdown();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginCommandError {
+    /// 插件进程活着并返回了带错误码的指令结果。
+    Plugin { code: ErrorCode, message: String },
+    /// 宿主与插件进程的通信失败（超时、退出、协议错误）。
+    Transport(String),
 }
 
 pub fn start_plugin(config: &PluginProcessConfig) -> Result<StartedPlugin, String> {
@@ -368,6 +453,7 @@ pub fn start_plugin(config: &PluginProcessConfig) -> Result<StartedPlugin, Strin
         capabilities: Default::default(),
         transport: Default::default(),
         tools: Vec::new(),
+        commands: Vec::new(),
         config_schema: None,
     };
     let mut runtime = PluginRuntime {
@@ -485,5 +571,99 @@ impl ToolExecutor for PluginToolExecutor {
                 format!("plugin tool {} failed: {error}", action.action_type),
             )
         })
+    }
+}
+
+/// 把 manifest 声明的指令转发给插件进程；批准/拒绝动作由宿主状态机最终校验。
+pub struct RemoteCommandHandler {
+    handle: PluginHandle,
+    handler: String,
+    approvals: ApprovalHandle,
+}
+
+impl RemoteCommandHandler {
+    pub fn new(
+        handle: PluginHandle,
+        handler: impl Into<String>,
+        approvals: ApprovalHandle,
+    ) -> Self {
+        Self {
+            handle,
+            handler: handler.into(),
+            approvals,
+        }
+    }
+}
+
+impl CommandHandler for RemoteCommandHandler {
+    fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError> {
+        let sender = SenderRef::new(
+            ctx.message.origin_room_id.clone(),
+            SenderId::new(ctx.message.speaker.clone()),
+        );
+        let invocation = CommandInvocation {
+            handler: self.handler.clone(),
+            command: ctx.command.name.clone(),
+            raw_args: ctx.command.raw_args.clone(),
+            message: ctx.message.clone(),
+            sender: sender.clone(),
+            approvals: self.approvals.borrow().approvals(),
+        };
+        let result = self
+            .handle
+            .invoke_command(&invocation)
+            .map_err(|error| match error {
+                PluginCommandError::Plugin { code, message } => CoreError::new(code, message),
+                PluginCommandError::Transport(message) => {
+                    match self.approvals.borrow_mut().invalidate_all_pending() {
+                        Ok(()) => CoreError::new(
+                            ErrorCode::ApprovalRejected,
+                            format!("command plugin unavailable: {message}"),
+                        ),
+                        Err(error) => CoreError::new(ErrorCode::Internal, error.message()),
+                    }
+                }
+            })?;
+        match result {
+            PluginCommandResult::Handled { action } => match action {
+                CommandAction::Reply { speaker, content } => Ok(CommandReply { speaker, content }),
+                CommandAction::Approve { handle } => {
+                    let approved = self
+                        .approvals
+                        .borrow_mut()
+                        .approve_at_by_handle(&handle, &sender, Instant::now())
+                        .map_err(|error| CoreError::new(error.code(), error.message()))?;
+                    Ok(CommandReply {
+                        speaker: "tool:approval".into(),
+                        content: json!({
+                            "text": format!("approved {}", approved.ticket_id),
+                            "approval_id": approved.approval_id,
+                            "ticket_id": approved.ticket_id,
+                        }),
+                    })
+                }
+                CommandAction::Reject { handle, reason } => {
+                    let rejected = self
+                        .approvals
+                        .borrow_mut()
+                        .reject_at_by_handle(&handle, Instant::now())
+                        .map_err(|error| CoreError::new(error.code(), error.message()))?;
+                    Ok(CommandReply {
+                        speaker: "tool:approval".into(),
+                        content: json!({
+                            "text": format!("rejected {}", rejected.ticket_id),
+                            "approval_id": rejected.id,
+                            "ticket_id": rejected.ticket_id,
+                            "reason": reason,
+                        }),
+                    })
+                }
+            },
+            PluginCommandResult::NotHandled => Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                format!("plugin did not handle /{}", ctx.command.name),
+            )),
+            PluginCommandResult::Error { code, message } => Err(CoreError::new(code, message)),
+        }
     }
 }

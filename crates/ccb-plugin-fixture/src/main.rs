@@ -1,9 +1,15 @@
-//! 测试用外部插件进程：声明 Permission + Tool 能力，按协议响应宿主请求。
+//! 测试用外部插件进程：声明 Permission + Tool + Command 能力，按协议响应宿主请求。
 
+use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::PluginId;
 use ccb_proto::permission::Verdict;
-use ccb_proto::plugin::{ApprovalPolicy, PluginCapability, PluginManifest, PluginTransport};
-use ccb_proto::plugin_wire::{HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost};
+use ccb_proto::plugin::{
+    ApprovalPolicy, CommandDescriptor, PluginCapability, PluginManifest, PluginTransport,
+};
+use ccb_proto::plugin_wire::{
+    CommandAction, CommandInvocation, HostToPlugin, PLUGIN_WIRE_VERSION, PluginCommandResult,
+    PluginResult, PluginToHost,
+};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -15,6 +21,7 @@ struct Args {
     deny_tools: BTreeSet<String>,
     approval_policy: ApprovalPolicy,
     fail_evaluate: bool,
+    omit_tools: bool,
     wire_version: u32,
     capture: Option<String>,
 }
@@ -26,6 +33,7 @@ fn parse_args() -> Result<Args, String> {
     let mut approver_room = "qq:group/9001".to_string();
     let mut approver_sender = "admin".to_string();
     let mut fail_evaluate = false;
+    let mut omit_tools = false;
     let mut wire_version = PLUGIN_WIRE_VERSION;
     let mut capture = None;
     let mut args = std::env::args().skip(1);
@@ -45,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
             "--approver-room" => approver_room = next()?,
             "--approver-sender" => approver_sender = next()?,
             "--fail-evaluate" => fail_evaluate = true,
+            "--omit-tools" => omit_tools = true,
             "--wire-version" => {
                 wire_version = next()?
                     .parse::<u32>()
@@ -70,6 +79,7 @@ fn parse_args() -> Result<Args, String> {
         deny_tools,
         approval_policy,
         fail_evaluate,
+        omit_tools,
         wire_version,
         capture,
     })
@@ -105,24 +115,48 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let plugin_id = PluginId::new(args.plugin_id);
-    let manifest = PluginManifest {
-        id: plugin_id.clone(),
-        name: "CCB fixture plugin".into(),
-        version: "0.1.0".into(),
-        capabilities: [PluginCapability::Permission, PluginCapability::Tool]
+    let plugin_id = PluginId::new(args.plugin_id.clone());
+    let mut capabilities: BTreeSet<PluginCapability> =
+        [PluginCapability::Permission, PluginCapability::Command]
             .into_iter()
-            .collect(),
-        transport: PluginTransport::StdioJson,
-        tools: vec![ToolDescriptor {
+            .collect();
+    let mut tools = Vec::new();
+    if !args.omit_tools {
+        capabilities.insert(PluginCapability::Tool);
+        tools.push(ToolDescriptor {
             name: "fixture:echo".into(),
-            plugin_id,
+            plugin_id: plugin_id.clone(),
             layer: ToolLayer::Curated,
             class_a_f: ccb_proto::permission::ToolClass::A,
             permission_chars: Default::default(),
             input_schema: json!({"type": "object"}),
             execution: json!({"kind": "plugin"}),
-        }],
+        });
+    }
+    let manifest = PluginManifest {
+        id: plugin_id.clone(),
+        name: "CCB fixture plugin".into(),
+        version: "0.1.0".into(),
+        capabilities,
+        transport: PluginTransport::StdioJson,
+        tools,
+        commands: vec![
+            CommandDescriptor {
+                pattern: "approve".into(),
+                handler: "approve".into(),
+                description: None,
+            },
+            CommandDescriptor {
+                pattern: "reject".into(),
+                handler: "reject".into(),
+                description: None,
+            },
+            CommandDescriptor {
+                pattern: "fixture-echo".into(),
+                handler: "echo".into(),
+                description: Some("echo raw args".into()),
+            },
+        ],
         config_schema: None,
     };
 
@@ -260,8 +294,118 @@ fn run() -> Result<(), String> {
                 )
                 .map_err(|error| format!("send call_tool result: {error}"))?;
             }
+            HostToPlugin::InvokeCommand {
+                request_id,
+                invocation,
+            } => {
+                let result = handle_command(&args, &invocation)?;
+                send(
+                    &mut writer,
+                    &PluginToHost::InvokeCommandResult { request_id, result },
+                )
+                .map_err(|error| format!("send invoke_command result: {error}"))?;
+            }
             HostToPlugin::Shutdown => break,
         }
     }
     Ok(())
+}
+
+fn find_approval<'a>(
+    invocation: &'a CommandInvocation,
+    handle: &str,
+) -> Option<&'a ccb_proto::permission::Approval> {
+    invocation.approvals.iter().find(|approval| {
+        approval.ticket_id.as_str() == handle
+            || approval.id.as_str() == handle
+            || approval.request_id.as_str() == handle
+    })
+}
+
+fn handle_command(
+    args: &Args,
+    invocation: &CommandInvocation,
+) -> Result<PluginCommandResult, String> {
+    append_capture(
+        &args.capture,
+        json!({
+            "op": "invoke_command",
+            "handler": invocation.handler,
+            "command": invocation.command,
+            "sender": invocation.sender,
+        }),
+    )?;
+    if args.fail_evaluate {
+        return Ok(PluginCommandResult::Error {
+            code: ErrorCode::Internal,
+            message: "scripted command failure".into(),
+        });
+    }
+    match invocation.handler.as_str() {
+        "approve" => {
+            let handle = invocation.raw_args.trim();
+            if handle.is_empty() {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: "approval command requires a ticket id".into(),
+                });
+            }
+            let Some(approval) = find_approval(invocation, handle) else {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::NotFound,
+                    message: format!("unknown approval {handle}"),
+                });
+            };
+            if invocation.sender != approval.approver {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::PermissionDenied,
+                    message: "sender is not an eligible approver".into(),
+                });
+            }
+            Ok(PluginCommandResult::Handled {
+                action: CommandAction::Approve {
+                    handle: approval.ticket_id.to_string(),
+                },
+            })
+        }
+        "reject" => {
+            let handle = invocation.raw_args.trim();
+            if handle.is_empty() {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::InvalidArgument,
+                    message: "reject command requires a ticket id".into(),
+                });
+            }
+            let Some(approval) = find_approval(invocation, handle) else {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::NotFound,
+                    message: format!("unknown approval {handle}"),
+                });
+            };
+            if invocation.sender != approval.approver {
+                return Ok(PluginCommandResult::Error {
+                    code: ErrorCode::PermissionDenied,
+                    message: "sender is not an eligible approver".into(),
+                });
+            }
+            Ok(PluginCommandResult::Handled {
+                action: CommandAction::Reject {
+                    handle: approval.ticket_id.to_string(),
+                    reason: format!("rejected by {}", invocation.sender.sender_id),
+                },
+            })
+        }
+        "echo" => Ok(PluginCommandResult::Handled {
+            action: CommandAction::Reply {
+                speaker: "tool:fixture".into(),
+                content: json!({
+                    "text": format!("echo:{}", invocation.raw_args),
+                }),
+            },
+        }),
+        other => Ok(PluginCommandResult::Error {
+            code: ErrorCode::CapabilityUnsupported,
+            message: format!("unknown command handler {other}"),
+        }),
+    }
 }

@@ -20,8 +20,20 @@ pub enum ApprovalPolicy {
 pub enum PluginCapability {
     Tool,
     Permission,
+    Command,
     Alert,
     ConfigPage,
+}
+
+/// 插件 manifest 声明的指令拦截器：`/pattern` 命中后把 `handler` 与命令上下文
+/// 转发给插件进程。`pattern` 是精确的指令名（不含 `/` 与空白）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandDescriptor {
+    pub pattern: String,
+    pub handler: String,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// 载体默认进程 + JSON over stdio；native 可信层单独存在，
@@ -47,6 +59,8 @@ pub struct PluginManifest {
     pub transport: PluginTransport,
     #[serde(default)]
     pub tools: Vec<ToolDescriptor>,
+    #[serde(default)]
+    pub commands: Vec<CommandDescriptor>,
     #[serde(default)]
     pub config_schema: Option<Value>,
 }
@@ -76,6 +90,43 @@ impl PluginManifest {
                 "plugin {:?} has the tool capability but lists no tools",
                 self.id
             )));
+        }
+        let declares_commands = self.capabilities.contains(&PluginCapability::Command);
+        if !self.commands.is_empty() && !declares_commands {
+            return Err(ContractViolation(format!(
+                "plugin {:?} lists commands without the command capability",
+                self.id
+            )));
+        }
+        if declares_commands && self.commands.is_empty() {
+            return Err(ContractViolation(format!(
+                "plugin {:?} has the command capability but lists no commands",
+                self.id
+            )));
+        }
+        let mut patterns = BTreeSet::new();
+        for command in &self.commands {
+            if command.pattern.is_empty()
+                || command.pattern.contains('/')
+                || command.pattern.chars().any(char::is_whitespace)
+            {
+                return Err(ContractViolation(format!(
+                    "plugin {:?} has invalid command pattern {:?}: must be a single non-empty token without '/'",
+                    self.id, command.pattern
+                )));
+            }
+            if command.handler.trim().is_empty() {
+                return Err(ContractViolation(format!(
+                    "plugin {:?} command {:?} has an empty handler",
+                    self.id, command.pattern
+                )));
+            }
+            if !patterns.insert(command.pattern.as_str()) {
+                return Err(ContractViolation(format!(
+                    "plugin {:?} declares duplicate command pattern {:?}",
+                    self.id, command.pattern
+                )));
+            }
         }
         for tool in &self.tools {
             if tool.plugin_id != self.id {

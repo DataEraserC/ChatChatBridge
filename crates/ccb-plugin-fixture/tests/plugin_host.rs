@@ -1,8 +1,14 @@
+use ccb_extension::approval::ApprovalStore;
+use ccb_extension::commands::{CommandEngine, CommandExecution};
 use ccb_extension::permission::PermissionPlugin;
-use ccb_extension::plugin_host::{PluginProcessConfig, RemotePermissionPlugin, start_plugin};
+use ccb_extension::plugin_host::{
+    PluginProcessConfig, RemoteCommandHandler, RemotePermissionPlugin, start_plugin,
+};
 use ccb_extension::registry::ToolExecutor;
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::ids::{ActionId, ApprovalId, RequestId, RoomId, SenderId, TicketId};
+use ccb_proto::error::ErrorCode;
+use ccb_proto::ids::{ActionId, ApprovalId, MessageId, RequestId, RoomId, SenderId, TicketId};
+use ccb_proto::message::Message;
 use ccb_proto::permission::{
     Approval, ApprovalSnapshot, ApprovalStatus, PermissionChars, PermissionRequest, ToolClass,
     Verdict,
@@ -11,7 +17,7 @@ use ccb_proto::plugin::{ApprovalPolicy, PluginCapability};
 use ccb_proto::room::SenderRef;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn config(plugin_id: &str, args: Vec<&str>) -> PluginProcessConfig {
     PluginProcessConfig {
@@ -186,4 +192,308 @@ fn external_plugin_rejects_protocol_and_manifest_id_mismatch() {
         wrong_id.contains("does not match configured plugin_id"),
         "{wrong_id}"
     );
+}
+
+fn action_for(request: &PermissionRequest) -> Action {
+    Action {
+        id: request.action_id.clone(),
+        action_type: request.tool.clone(),
+        source_room_id: request.source_room_id.clone(),
+        sender: request.requester.clone(),
+        effective_sender: request.effective_sender.clone(),
+        target_kind: TargetKind::Room,
+        target_id: "P2".into(),
+        args: request.args.clone(),
+        permission_chars: request.permission_chars.clone(),
+        status: ActionStatus::Pending,
+    }
+}
+
+fn pending_store(approver: &SenderRef) -> (ccb_extension::approval::ApprovalHandle, Approval) {
+    let request = request("ccb:send");
+    let action = action_for(&request);
+    let mut store = ApprovalStore::new();
+    store.record_denied(&request, &action).unwrap();
+    let approval = store
+        .create_approval(
+            &request,
+            &action,
+            ApprovalStatus::Pending,
+            approver.clone(),
+            300,
+            Instant::now(),
+        )
+        .unwrap();
+    (std::rc::Rc::new(std::cell::RefCell::new(store)), approval)
+}
+
+fn command_engine(
+    handle: ccb_extension::plugin_host::PluginHandle,
+    approvals: ccb_extension::approval::ApprovalHandle,
+    commands: &[(&str, &str)],
+) -> CommandEngine {
+    let mut engine = CommandEngine::new();
+    for (pattern, handler) in commands {
+        engine
+            .register(
+                *pattern,
+                Box::new(RemoteCommandHandler::new(
+                    handle.clone(),
+                    *handler,
+                    approvals.clone(),
+                )),
+            )
+            .unwrap();
+    }
+    engine
+}
+
+fn command_message(room: &str, sender_id: &str, text: &str) -> Message {
+    Message::new(
+        MessageId::new("m1"),
+        RoomId::new(room),
+        sender_id.into(),
+        json!({"text": text}),
+    )
+}
+
+#[test]
+fn external_plugin_manifest_declares_commands_and_echo_replies() {
+    let started = start_plugin(&config("official.permission", vec![])).unwrap();
+    assert!(
+        started
+            .manifest
+            .capabilities
+            .contains(&PluginCapability::Command)
+    );
+    let patterns: Vec<_> = started
+        .manifest
+        .commands
+        .iter()
+        .map(|command| command.pattern.as_str())
+        .collect();
+    assert_eq!(patterns, vec!["approve", "reject", "fixture-echo"]);
+
+    let (approvals, _) = pending_store(&sender("P2", "admin"));
+    let engine = command_engine(
+        started.handle.clone(),
+        approvals,
+        &[("fixture-echo", "echo")],
+    );
+    let execution = engine
+        .execute(&command_message("P1", "u1", "/fixture-echo hello world"))
+        .expect("command matched");
+    match execution {
+        CommandExecution::Replied { command, reply } => {
+            assert_eq!(command, "fixture-echo");
+            assert_eq!(reply.speaker, "tool:fixture");
+            assert_eq!(reply.content, json!({"text": "echo:hello world"}));
+        }
+        other => panic!("expected reply, got {other:?}"),
+    }
+    started.handle.shutdown();
+}
+
+#[test]
+fn remote_approve_command_validates_approver_and_consumes_ticket_once() {
+    let started = start_plugin(&config(
+        "official.permission",
+        vec!["--approver-room", "P2", "--approver-sender", "admin"],
+    ))
+    .unwrap();
+    let approver = sender("P2", "admin");
+    let (approvals, approval) = pending_store(&approver);
+    let engine = command_engine(
+        started.handle.clone(),
+        approvals.clone(),
+        &[("approve", "approve")],
+    );
+
+    let wrong_sender = engine
+        .execute(&command_message(
+            "P2",
+            "other",
+            &format!("/approve {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match wrong_sender {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(
+        approvals.borrow().approval(&approval.id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+
+    let missing_arg = engine
+        .execute(&command_message("P2", "admin", "/approve"))
+        .unwrap();
+    match missing_arg {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    let unknown = engine
+        .execute(&command_message("P2", "admin", "/approve no-such-ticket"))
+        .unwrap();
+    match unknown {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::NotFound);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+
+    let approved = engine
+        .execute(&command_message(
+            "P2",
+            "admin",
+            &format!("/approve {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match approved {
+        CommandExecution::Replied { command, reply } => {
+            assert_eq!(command, "approve");
+            assert_eq!(reply.speaker, "tool:approval");
+            assert_eq!(
+                reply.content["text"],
+                format!("approved {}", approval.ticket_id)
+            );
+            assert_eq!(reply.content["ticket_id"], approval.ticket_id.as_str());
+        }
+        other => panic!("expected reply, got {other:?}"),
+    }
+    assert_eq!(
+        approvals.borrow().approval(&approval.id).unwrap().status,
+        ApprovalStatus::Approved
+    );
+    assert_eq!(approvals.borrow_mut().take_ready().len(), 1);
+
+    let replay = engine
+        .execute(&command_message(
+            "P2",
+            "admin",
+            &format!("/approve {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match replay {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::TicketInvalid);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert!(approvals.borrow_mut().take_ready().is_empty());
+    started.handle.shutdown();
+}
+
+#[test]
+fn remote_reject_command_marks_ticket_rejected_without_ready_action() {
+    let started = start_plugin(&config("official.permission", vec![])).unwrap();
+    let approver = sender("P2", "admin");
+    let (approvals, approval) = pending_store(&approver);
+    let engine = command_engine(
+        started.handle.clone(),
+        approvals.clone(),
+        &[("reject", "reject")],
+    );
+
+    let wrong = engine
+        .execute(&command_message(
+            "P2",
+            "other",
+            &format!("/reject {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match wrong {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+
+    let rejected = engine
+        .execute(&command_message(
+            "P2",
+            "admin",
+            &format!("/reject {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match rejected {
+        CommandExecution::Replied { command, reply } => {
+            assert_eq!(command, "reject");
+            assert_eq!(
+                reply.content["text"],
+                format!("rejected {}", approval.ticket_id)
+            );
+            assert_eq!(reply.content["reason"], "rejected by admin");
+        }
+        other => panic!("expected reply, got {other:?}"),
+    }
+    assert_eq!(
+        approvals.borrow().approval(&approval.id).unwrap().status,
+        ApprovalStatus::Rejected
+    );
+    assert!(approvals.borrow_mut().take_ready().is_empty());
+
+    started.handle.shutdown();
+}
+
+#[test]
+fn remote_command_preserves_plugin_error_code_and_invalidates_on_transport_failure() {
+    let failing = start_plugin(&config("official.permission", vec!["--fail-evaluate"])).unwrap();
+    let approver = sender("P2", "admin");
+    let (approvals, approval) = pending_store(&approver);
+    let engine = command_engine(
+        failing.handle.clone(),
+        approvals.clone(),
+        &[("approve", "approve")],
+    );
+    let execution = engine
+        .execute(&command_message(
+            "P2",
+            "admin",
+            &format!("/approve {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match execution {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert_eq!(error.message, "scripted command failure");
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(
+        approvals.borrow().approval(&approval.id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    failing.handle.shutdown();
+
+    let started = start_plugin(&config("official.permission", vec![])).unwrap();
+    let (approvals, approval) = pending_store(&approver);
+    let engine = command_engine(
+        started.handle.clone(),
+        approvals.clone(),
+        &[("approve", "approve")],
+    );
+    started.handle.shutdown();
+    let execution = engine
+        .execute(&command_message(
+            "P2",
+            "admin",
+            &format!("/approve {}", approval.ticket_id),
+        ))
+        .unwrap();
+    match execution {
+        CommandExecution::Failed { error, .. } => {
+            assert_eq!(error.code, ErrorCode::ApprovalRejected);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(
+        approvals.borrow().approval(&approval.id).unwrap().status,
+        ApprovalStatus::Invalidated
+    );
+    assert!(approvals.borrow_mut().take_ready().is_empty());
 }
