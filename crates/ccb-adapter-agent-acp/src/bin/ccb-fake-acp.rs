@@ -231,6 +231,95 @@ fn main() {
                         })
                         .unwrap_or_else(|| "config:none".into());
                     json!({"stopReason": summary})
+                } else if let Some(mode) = text.strip_prefix("AUTO_MODE:") {
+                    let mode = mode.trim().to_string();
+                    let accepted = if let Some(state) = sessions.get_mut(&session_id) {
+                        if mode == "default" || mode == "plan" {
+                            state.mode = mode.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if accepted {
+                        write_frame(
+                            &mut out,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": session_id,
+                                    "update": {
+                                        "sessionUpdate": "current_mode_update",
+                                        "currentModeId": mode
+                                    }
+                                }
+                            }),
+                        );
+                        json!({"stopReason": format!("auto-mode:{mode}")})
+                    } else {
+                        json!({"stopReason": "auto-mode:error"})
+                    }
+                } else if let Some(rest) = text.strip_prefix("AUTO_CONFIG:") {
+                    let mut parts = rest.trim().splitn(2, ':');
+                    let config_id = parts.next().unwrap_or_default();
+                    let raw = parts.next().unwrap_or_default();
+                    let changed = if let Some(state) = sessions.get_mut(&session_id) {
+                        match config_id {
+                            "model" if raw == "fast" || raw == "smart" => {
+                                state.model = raw.to_string();
+                                true
+                            }
+                            "_permissions"
+                                if raw == "ask_always"
+                                    || raw == "ask_risky"
+                                    || raw == "always_allow" =>
+                            {
+                                state.permissions = raw.to_string();
+                                true
+                            }
+                            "trace" => match raw.parse::<bool>() {
+                                Ok(value) => {
+                                    state.trace = value;
+                                    true
+                                }
+                                Err(_) => false,
+                            },
+                            "mode"
+                                if !state.legacy_modes && (raw == "default" || raw == "plan") =>
+                            {
+                                state.mode = raw.to_string();
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        if let Some(state) = sessions.get(&session_id) {
+                            let config_options = config_options_json(state);
+                            write_frame(
+                                &mut out,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "config_option_update",
+                                            "configOptions": config_options
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        json!({"stopReason": format!("auto-config:{config_id}")})
+                    } else {
+                        json!({"stopReason": "auto-config:error"})
+                    }
                 } else if text.starts_with("SESSION:") {
                     json!({"stopReason": format!("session:{session_id}")})
                 } else if let Some(rest) = text.strip_prefix("PERMISSION:") {

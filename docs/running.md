@@ -161,6 +161,7 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 | `permission` | `allow` 或 `reject`，自动同意或拒绝 ACP 的 `session/request_permission` |
 | `mcp_command` | 可选，`ccb-mcp-stdio` 路径；缺省在适配器二进制同目录、上一层目录或 `PATH` 查找 |
 | `session_db_path` | ACP 会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
+| `control_socket` | 可选，在线控制 Unix socket 路径；配置后适配器启动时监听，权限设为 0600，退出时清理 |
 | `initialize_timeout_secs` | 可选，ACP `initialize` 超时，默认 30s |
 | `session_timeout_secs` | 可选，`session/new` / `load` / 选项设置超时，默认 120s |
 | `prompt_timeout_secs` | 可选，`session/prompt` 超时，默认 300s |
@@ -198,9 +199,24 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
     select 值必须在可选项内且类型匹配，否则报错并断开该会话；模型选择项（`model` 或
     category 为 `model`）会先于其它配置项应用，以兼容切换模型后重设依赖选项的 Agent。
     `session_mode` 与同一 mode 选择项的 `config_options` 冲突时也会报错。
-  - 目前修改记录后，选项会在下一次新建或恢复会话时生效；当前网关还没有在线修改会话配置的
-    控制接口，也尚未跟踪 Agent 运行中通过 `session/update` 推送的
-    `current_mode_update` / `config_option_update` 来重设已配置选项。
+  - 适配器支持在线控制接口（`control_socket` 配置后启用）：Unix socket 每行一个 JSON 请求，
+    也可以直接用适配器二进制发请求：
+    - `./target/debug/ccb-adapter-agent-acp --control /path/to/control.sock '{"command":"get"}'`
+    - `... '{"command":"set_mode","mode":"plan"}'`
+    - `... '{"command":"set_config","id":"model","value":"smart"}'`
+    - `... '{"command":"set_config","id":"trace","value":true}'`
+    请求由适配器同一个 worker 串行处理；若正在执行 `session/prompt`，控制请求会排在当前回合之后，
+    不会中断进行中的回合。成功返回 `{"ok":true,"state":...}`，失败返回 `{"ok":false,"error":"..."}`。
+    `state` 同时列出持久化的期望配置（`session_mode` / `config_options`）与当前会话实时状态
+    （`modes` / `current_config_options`）。`get` 不会为尚无会话的虚拟房间新建 ACP 会话；
+    `set_mode` / `set_config` 会在需要时建立会话，先按服务端声明的 availableModes / configOptions
+    校验并在线应用，成功后才写回适配器 SQLite；未声明、类型/可选项不匹配、与 `session_mode`
+    冲突或 Agent 拒绝都会显式返回错误且不修改已保存的期望配置。在线修改 mode 选项时应使用
+    `set_mode`；直接 `set_config` 修改 mode 选项若与已有 `session_mode` 不一致会被拒绝。
+  - 适配器会跟踪 Agent 通过 `session/update` 推送的 `current_mode_update` /
+    `config_option_update`：更新实时状态，并在与持久化期望配置不一致时自动重设（例如重新
+    `session/set_mode` 或 `session/set_config_option`），不静默接受漂移。重设失败会打印日志并断开
+    当前 ACP 连接，下次投递会重新恢复会话并重试应用期望配置，仍失败则显式报错。
 - ACP 的 mode、`configOptions`、模型选择和 `permission` 只影响 Agent 自己的行为与内部工具；
   它们不改变 CCB 权限判定（Agent 通过 MCP 调 `ccb:*` 仍走 `bootstrap.toml` 配置的权限模式）。
   其中 `permission = "allow"` 会自动同意 Agent 发来的 `session/request_permission`，

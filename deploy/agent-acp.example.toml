@@ -11,6 +11,8 @@ cwd = "/tmp/ccb-workspace"
 permission = "allow"
 mcp_command = "/opt/ccb/ccb-mcp-stdio"
 session_db_path = "state/agent_sessions.sqlite3"
+# 可选：同目录在线控制 Unix socket（权限 0600），例如 /run/user/1000/ccb-agent-doubao.sock
+# control_socket = "/run/user/1000/ccb-agent-doubao.sock"
 initialize_timeout_secs = 30
 session_timeout_secs = 120
 prompt_timeout_secs = 300

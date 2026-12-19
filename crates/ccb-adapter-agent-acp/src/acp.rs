@@ -3,6 +3,7 @@
 //! 只做桥需要的最小集合：initialize / session/new / session/load /
 //! session/prompt / session/cancel / session/close，以及应答 agent 发来的
 //! `session/request_permission` 与拒绝其它未声明支持的请求（fs/terminal）。
+//! 同时解析 `session/update` 里的 mode / config 变更通知供适配器对账。
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,6 +61,19 @@ pub struct SessionInfo {
     pub session_id: String,
     pub modes: Option<SessionModes>,
     pub config_options: Vec<SessionConfigOption>,
+}
+
+/// Agent 主动推送的会话配置变更通知；其它 `session/update` 类型忽略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionUpdate {
+    CurrentMode {
+        session_id: String,
+        mode_id: String,
+    },
+    ConfigOptions {
+        session_id: String,
+        config_options: Vec<SessionConfigOption>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +142,7 @@ pub struct AcpConnection {
     closed: Arc<AtomicBool>,
     next_id: u64,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    updates: Arc<Mutex<VecDeque<SessionUpdate>>>,
 }
 
 impl AcpConnection {
@@ -136,6 +151,16 @@ impl AcpConnection {
         cwd: Option<&Path>,
         envs: &[(String, String)],
         permission: PermissionPolicy,
+    ) -> Result<Self, AcpError> {
+        Self::spawn_with_update_hook(argv, cwd, envs, permission, None)
+    }
+
+    pub fn spawn_with_update_hook(
+        argv: &[String],
+        cwd: Option<&Path>,
+        envs: &[(String, String)],
+        permission: PermissionPolicy,
+        on_update: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, AcpError> {
         let Some((program, args)) = argv.split_first() else {
             return Err(AcpError::Spawn("empty argv".into()));
@@ -172,10 +197,12 @@ impl AcpConnection {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let updates = Arc::new(Mutex::new(VecDeque::new()));
 
         let reader_stdin = stdin.clone();
         let reader_pending = pending.clone();
         let reader_closed = closed.clone();
+        let reader_updates = updates.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
@@ -198,6 +225,8 @@ impl AcpConnection {
                     &reader_stdin,
                     &reader_pending,
                     &reader_closed,
+                    &reader_updates,
+                    on_update.as_ref(),
                 );
             }
             reader_closed.store(true, Ordering::SeqCst);
@@ -226,7 +255,13 @@ impl AcpConnection {
             closed,
             next_id: 0,
             stderr_tail,
+            updates,
         })
+    }
+
+    pub fn drain_updates(&mut self) -> Vec<SessionUpdate> {
+        let mut updates = self.updates.lock().unwrap();
+        updates.drain(..).collect()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -528,6 +563,8 @@ fn handle_incoming(
     stdin: &Arc<Mutex<ChildStdin>>,
     pending: &Pending,
     closed: &Arc<AtomicBool>,
+    updates: &Arc<Mutex<VecDeque<SessionUpdate>>>,
+    on_update: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) {
     let method = value.get("method").and_then(Value::as_str);
     let id = value.get("id").cloned();
@@ -550,6 +587,15 @@ fn handle_incoming(
                 response["error"] = error;
             }
             let _ = write_frame(stdin, &response);
+        }
+        (Some(method), _) if method == "session/update" => {
+            let params = value.get("params").cloned().unwrap_or(Value::Null);
+            if let Some(update) = parse_session_update(&params) {
+                updates.lock().unwrap().push_back(update);
+                if let Some(on_update) = on_update {
+                    on_update();
+                }
+            }
         }
         (Some(_), _) => {}
         (None, Some(id)) => {
@@ -575,6 +621,28 @@ fn handle_incoming(
             let _ = tx.send(outcome);
         }
         _ => {}
+    }
+}
+
+fn parse_session_update(params: &Value) -> Option<SessionUpdate> {
+    let session_id = params.get("sessionId")?.as_str()?.to_string();
+    let update = params.get("update")?;
+    match update.get("sessionUpdate")?.as_str()? {
+        "current_mode_update" => {
+            let mode_id = update.get("currentModeId")?.as_str()?.to_string();
+            Some(SessionUpdate::CurrentMode {
+                session_id,
+                mode_id,
+            })
+        }
+        "config_option_update" => {
+            let items = update.get("configOptions")?.as_array()?;
+            Some(SessionUpdate::ConfigOptions {
+                session_id,
+                config_options: parse_config_options(items),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -631,6 +699,50 @@ mod tests {
         assert_eq!(
             answer_permission(&json!({}), PermissionPolicy::Allow),
             json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+
+    #[test]
+    fn parses_session_config_update_notifications() {
+        assert_eq!(
+            parse_session_update(&json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "current_mode_update", "currentModeId": "plan"}
+            })),
+            Some(SessionUpdate::CurrentMode {
+                session_id: "s1".into(),
+                mode_id: "plan".into()
+            })
+        );
+        assert_eq!(
+            parse_session_update(&json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [{
+                        "id": "trace",
+                        "name": "Trace",
+                        "type": "boolean",
+                        "currentValue": true
+                    }]
+                }
+            })),
+            Some(SessionUpdate::ConfigOptions {
+                session_id: "s1".into(),
+                config_options: vec![SessionConfigOption {
+                    id: "trace".into(),
+                    name: "Trace".into(),
+                    category: None,
+                    kind: SessionConfigOptionKind::Boolean { current: true }
+                }]
+            })
+        );
+        assert_eq!(
+            parse_session_update(&json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}
+            })),
+            None
         );
     }
 

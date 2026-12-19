@@ -1,6 +1,6 @@
 use ccb_adapter_agent_acp::{
     AcpAgentAdapter, AcpConnection, AgentAdapterConfig, AgentSessionRecord, AgentSessionStatus,
-    AgentSessionStore, McpServerSpec, MemoryAgentSessionStore, PermissionPolicy,
+    AgentSessionStore, ControlRequest, McpServerSpec, MemoryAgentSessionStore, PermissionPolicy,
     SessionConfigOptionKind, SessionConfigValue, SharedAgentSessionStore,
 };
 use ccb_proto::ids::{MessageId, RoomId};
@@ -384,6 +384,408 @@ fn collect_adapter_logs(
     }
     adapter.shutdown();
     lines
+}
+
+fn collect_until(
+    rx: &mpsc::Receiver<String>,
+    timeout: Duration,
+    until: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let deadline = Instant::now() + timeout;
+    let mut lines = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            let done = until(&line);
+            lines.push(line);
+            if done {
+                break;
+            }
+        }
+    }
+    lines
+}
+
+#[test]
+fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = memory_session_store();
+    let mut config =
+        AgentAdapterConfig::with_default_timeouts("agent:doubao/room-1", "doubao", vec![fake]);
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    let (tx, rx) = mpsc::channel();
+    let log_tx = tx.clone();
+    let adapter = AcpAgentAdapter::start_with_log(
+        config,
+        store.clone(),
+        Arc::new(move |line: &str| {
+            let _ = log_tx.send(line.to_string());
+        }),
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-init"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("CONFIG:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason config:fast:ask_always:false")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason config:fast:ask_always:false")),
+        "initial config prompt should complete: {lines:?}"
+    );
+
+    let state = adapter.control(ControlRequest::Get).unwrap();
+    assert!(state.connected, "{state:?}");
+    assert_eq!(state.session_id.as_deref(), Some("fake-session-1"));
+    assert_eq!(state.session_mode, None);
+    assert_eq!(
+        state.modes.as_ref().unwrap().current_mode_id.as_deref(),
+        Some("default")
+    );
+
+    let state = adapter
+        .control(ControlRequest::SetConfig {
+            id: "model".into(),
+            value: SessionConfigValue::Select("smart".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        state.config_options.get("model"),
+        Some(&SessionConfigValue::Select("smart".into()))
+    );
+    let model = state
+        .current_config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .unwrap();
+    assert_eq!(
+        model.current_value,
+        SessionConfigValue::Select("smart".into())
+    );
+
+    adapter
+        .control(ControlRequest::SetConfig {
+            id: "trace".into(),
+            value: SessionConfigValue::Boolean(true),
+        })
+        .unwrap();
+    let state = adapter
+        .control(ControlRequest::SetMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert_eq!(state.session_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        state.modes.as_ref().unwrap().current_mode_id.as_deref(),
+        Some("plan")
+    );
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    assert_eq!(record.session_id.as_deref(), Some("fake-session-1"));
+    assert_eq!(record.session_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        record.config_options.get("model"),
+        Some(&SessionConfigValue::Select("smart".into()))
+    );
+    assert_eq!(
+        record.config_options.get("trace"),
+        Some(&SessionConfigValue::Boolean(true))
+    );
+
+    let mode_err = adapter
+        .control(ControlRequest::SetMode {
+            mode: "missing".into(),
+        })
+        .unwrap_err();
+    assert!(mode_err.contains("not advertised"), "{mode_err}");
+    let config_err = adapter
+        .control(ControlRequest::SetConfig {
+            id: "model".into(),
+            value: SessionConfigValue::Select("turbo".into()),
+        })
+        .unwrap_err();
+    assert!(config_err.contains("not offered"), "{config_err}");
+    let record = store.load("agent:doubao/room-1").unwrap().unwrap();
+    assert_eq!(record.session_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        record.config_options.get("model"),
+        Some(&SessionConfigValue::Select("smart".into()))
+    );
+
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-mode"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason mode:plan")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason mode:plan")),
+        "online mode change should reach the live session: {lines:?}"
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-config"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("CONFIG:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason config:smart:ask_always:true")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason config:smart:ask_always:true")),
+        "online config changes should reach the live session: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.contains("acp session created")),
+        "online control must not recreate the session: {lines:?}"
+    );
+    adapter.shutdown();
+}
+
+#[test]
+fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = memory_session_store();
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake, "--config-mode-only".into()],
+    );
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    let (tx, rx) = mpsc::channel();
+    let log_tx = tx.clone();
+    let adapter = AcpAgentAdapter::start_with_log(
+        config,
+        store.clone(),
+        Arc::new(move |line: &str| {
+            let _ = log_tx.send(line.to_string());
+        }),
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-init"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason mode:default")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason mode:default")),
+        "{lines:?}"
+    );
+    let state = adapter
+        .control(ControlRequest::SetMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert!(state.modes.is_none());
+    assert_eq!(state.session_mode.as_deref(), Some("plan"));
+    let mode_option = state
+        .current_config_options
+        .iter()
+        .find(|option| option.id == "mode")
+        .unwrap();
+    assert_eq!(
+        mode_option.current_value,
+        SessionConfigValue::Select("plan".into())
+    );
+    let err = adapter
+        .control(ControlRequest::SetConfig {
+            id: "mode".into(),
+            value: SessionConfigValue::Select("default".into()),
+        })
+        .unwrap_err();
+    assert!(err.contains("conflicts with session_mode"), "{err}");
+    adapter
+        .control(ControlRequest::SetConfig {
+            id: "model".into(),
+            value: SessionConfigValue::Select("smart".into()),
+        })
+        .unwrap();
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-check"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason mode:plan")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason mode:plan")),
+        "{lines:?}"
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-check-config"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("CONFIG:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason config:smart:ask_always:false")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason config:smart:ask_always:false")),
+        "{lines:?}"
+    );
+    adapter.shutdown();
+}
+
+#[test]
+fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = session_store_with(
+        Some("plan"),
+        BTreeMap::from([
+            (
+                "model".to_string(),
+                SessionConfigValue::Select("smart".into()),
+            ),
+            ("trace".to_string(), SessionConfigValue::Boolean(true)),
+        ]),
+    );
+    let mut config =
+        AgentAdapterConfig::with_default_timeouts("agent:doubao/room-1", "doubao", vec![fake]);
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    let (tx, rx) = mpsc::channel();
+    let log_tx = tx.clone();
+    let adapter = AcpAgentAdapter::start_with_log(
+        config,
+        store.clone(),
+        Arc::new(move |line: &str| {
+            let _ = log_tx.send(line.to_string());
+        }),
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-auto-mode"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("AUTO_MODE:default"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason auto-mode:default")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("acp session current_mode_update default")),
+        "agent mode update should be observed: {lines:?}"
+    );
+    let mode_sets = lines
+        .iter()
+        .filter(|line| line.contains("acp session mode set to plan"))
+        .count();
+    assert!(
+        mode_sets >= 2,
+        "desired mode should be applied at startup and after drift: {lines:?}"
+    );
+    let mut all_lines = lines;
+    let state = adapter.control(ControlRequest::Get).unwrap();
+    assert_eq!(
+        state.modes.as_ref().unwrap().current_mode_id.as_deref(),
+        Some("plan")
+    );
+
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-auto-config"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("AUTO_CONFIG:model:fast"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason auto-config:model")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("acp session config_option_update")),
+        "agent config update should be observed: {lines:?}"
+    );
+    all_lines.extend(lines);
+    let config_reapplies = all_lines
+        .iter()
+        .filter(|line| line.contains("acp session config model=smart"))
+        .count();
+    assert!(
+        config_reapplies >= 2,
+        "desired config should be applied at startup and after drift: {all_lines:?}"
+    );
+    let state = adapter.control(ControlRequest::Get).unwrap();
+    let model = state
+        .current_config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .unwrap();
+    assert_eq!(
+        model.current_value,
+        SessionConfigValue::Select("smart".into())
+    );
+
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-check-mode"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("MODE:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason mode:plan")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason mode:plan")),
+        "{lines:?}"
+    );
+    adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-check-config"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("CONFIG:"),
+    });
+    let lines = collect_until(&rx, Duration::from_secs(10), |line| {
+        line.contains("stopReason config:smart:ask_always:true")
+    });
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("stopReason config:smart:ask_always:true")),
+        "{lines:?}"
+    );
+    adapter.shutdown();
 }
 
 #[test]

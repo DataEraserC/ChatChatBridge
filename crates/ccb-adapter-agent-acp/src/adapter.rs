@@ -5,13 +5,18 @@
 //! 虚拟房间 `room_id` 是稳定标识，映射到 ACP 服务端的 `sessionId` 由本适配器
 //! 持久化：没有记录时 `session/new`，有记录时 `session/load` 续接；不可恢复的
 //! 恢复失败会显式报错并标记 broken，不静默新建会话。
+//!
+//! 会话期望配置保存在适配器自己的 SQLite 记录里；运行中的控制请求与 Agent
+//! 推送的 `current_mode_update` / `config_option_update` 都由同一个 worker
+//! 串行处理，已配置的期望值被改动时会重新应用。
 
 use crate::acp::{
     AcpConnection, AcpError, McpServerSpec, PermissionPolicy, SessionConfigOption,
-    SessionConfigOptionKind, SessionConfigValue, SessionInfo,
+    SessionConfigOptionKind, SessionConfigValue, SessionModes, SessionUpdate,
 };
 use crate::session::{AgentSessionRecord, AgentSessionStatus, SharedAgentSessionStore};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -70,30 +75,124 @@ pub fn render_delivery(content: &Value) -> String {
 
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
 
+/// 在线控制请求：Unix socket 上的一行 JSON，也供库调用直接使用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum ControlRequest {
+    Get,
+    SetMode {
+        mode: String,
+    },
+    SetConfig {
+        id: String,
+        value: SessionConfigValue,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionModesView {
+    pub current_mode_id: Option<String>,
+    pub available_modes: Vec<String>,
+}
+
+impl From<&SessionModes> for SessionModesView {
+    fn from(modes: &SessionModes) -> Self {
+        Self {
+            current_mode_id: modes.current_mode_id.clone(),
+            available_modes: modes.available_modes.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigOptionView {
+    pub id: String,
+    pub name: String,
+    pub category: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub current_value: SessionConfigValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+}
+
+impl From<&SessionConfigOption> for SessionConfigOptionView {
+    fn from(option: &SessionConfigOption) -> Self {
+        let (kind, current_value, values) = match &option.kind {
+            SessionConfigOptionKind::Select { current, values } => (
+                "select".to_string(),
+                SessionConfigValue::Select(current.clone()),
+                Some(values.clone()),
+            ),
+            SessionConfigOptionKind::Boolean { current } => (
+                "boolean".to_string(),
+                SessionConfigValue::Boolean(*current),
+                None,
+            ),
+        };
+        Self {
+            id: option.id.clone(),
+            name: option.name.clone(),
+            category: option.category.clone(),
+            kind,
+            current_value,
+            values,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStateView {
+    pub room_id: String,
+    pub session_id: Option<String>,
+    pub status: AgentSessionStatus,
+    pub connected: bool,
+    pub session_mode: Option<String>,
+    pub config_options: BTreeMap<String, SessionConfigValue>,
+    pub modes: Option<SessionModesView>,
+    pub current_config_options: Vec<SessionConfigOptionView>,
+}
+
+enum WorkerCommand {
+    Deliver(DeliverRequest),
+    Control {
+        request: ControlRequest,
+        reply: Sender<Result<SessionStateView, String>>,
+    },
+    Shutdown,
+    Notify,
+}
+
 struct WorkerState {
     config: AgentAdapterConfig,
     store: SharedAgentSessionStore,
     connection: Option<AcpConnection>,
     session_id: Option<String>,
+    modes: Option<SessionModes>,
+    config_options: Vec<SessionConfigOption>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     update: DeliveryUpdateSink,
+    notify: Sender<WorkerCommand>,
 }
 
 impl WorkerState {
-    fn ensure_session(&mut self) -> Result<(), AcpError> {
-        if self.connection.is_some() && self.session_id.is_some() {
-            return Ok(());
-        }
-        let mut record = self
-            .store
+    fn load_record(&self) -> Result<AgentSessionRecord, AcpError> {
+        self.store
             .load(&self.config.room_id)
             .map_err(|error| {
                 AcpError::Protocol(format!(
                     "load agent session record for {}: {error}",
                     self.config.room_id
                 ))
-            })?
-            .unwrap_or_default();
+            })
+            .map(Option::unwrap_or_default)
+    }
+
+    fn ensure_session(&mut self) -> Result<(), AcpError> {
+        if self.connection.is_some() && self.session_id.is_some() {
+            return Ok(());
+        }
+        let mut record = self.load_record()?;
         if let AgentSessionStatus::Broken { error } = &record.status {
             return Err(AcpError::Protocol(format!(
                 "agent session {} is broken: {error}; reset the stored session record to create a new session",
@@ -101,11 +200,15 @@ impl WorkerState {
             )));
         }
 
-        let mut connection = AcpConnection::spawn(
+        let notify = self.notify.clone();
+        let mut connection = AcpConnection::spawn_with_update_hook(
             &self.config.argv,
             self.config.cwd.as_deref(),
             &self.config.envs,
             self.config.permission,
+            Some(Arc::new(move || {
+                let _ = notify.send(WorkerCommand::Notify);
+            })),
         )?;
         let init = match connection.initialize(self.config.initialize_timeout) {
             Ok(init) => init,
@@ -171,9 +274,13 @@ impl WorkerState {
             (self.log)(&format!("acp session created {}", session.session_id));
             session
         };
+        let mut modes = session.modes.clone();
+        let mut config_options = session.config_options.clone();
         if let Err(error) = apply_session_options(
             &mut connection,
-            &session,
+            &session.session_id,
+            &mut modes,
+            &mut config_options,
             record.session_mode.as_deref(),
             &record.config_options,
             self.config.session_timeout,
@@ -184,6 +291,8 @@ impl WorkerState {
         }
         self.connection = Some(connection);
         self.session_id = Some(session.session_id);
+        self.modes = modes;
+        self.config_options = config_options;
         Ok(())
     }
 
@@ -205,20 +314,26 @@ impl WorkerState {
 
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
+        self.reconcile_or_drop()?;
         let text = render_delivery(&request.content);
         if text.is_empty() {
             return Ok("empty".into());
         }
         let session_id = self.session_id.clone().unwrap_or_default();
-        let connection = self
-            .connection
-            .as_mut()
-            .expect("session implies connection");
-        let result = connection.prompt(&session_id, &text, self.config.prompt_timeout);
-        if result.is_err() {
-            self.drop_connection();
+        let result = match self.connection.as_mut() {
+            Some(connection) => connection.prompt(&session_id, &text, self.config.prompt_timeout),
+            None => Err(AcpError::Closed),
+        };
+        match result {
+            Ok(stop_reason) => {
+                self.reconcile_or_drop()?;
+                Ok(stop_reason)
+            }
+            Err(error) => {
+                self.drop_connection();
+                Err(error)
+            }
         }
-        result
     }
 
     fn drop_connection(&mut self) {
@@ -226,6 +341,230 @@ impl WorkerState {
             connection.stop();
         }
         self.session_id = None;
+        self.modes = None;
+        self.config_options.clear();
+    }
+
+    fn drain_and_reconcile(&mut self) -> Result<(), AcpError> {
+        let updates = self
+            .connection
+            .as_mut()
+            .map(AcpConnection::drain_updates)
+            .unwrap_or_default();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let current_session = self.session_id.clone();
+        for update in updates {
+            match update {
+                SessionUpdate::CurrentMode {
+                    session_id,
+                    mode_id,
+                } if current_session.as_deref() == Some(session_id.as_str()) => {
+                    (self.log)(&format!("acp session current_mode_update {mode_id}"));
+                    if let Some(modes) = self.modes.as_mut() {
+                        modes.current_mode_id = Some(mode_id);
+                    }
+                }
+                SessionUpdate::ConfigOptions {
+                    session_id,
+                    config_options,
+                } if current_session.as_deref() == Some(session_id.as_str()) => {
+                    (self.log)(&format!(
+                        "acp session config_option_update [{}]",
+                        describe_config_options(&config_options)
+                    ));
+                    self.config_options = config_options;
+                }
+                _ => {}
+            }
+        }
+        self.reconcile_desired()
+    }
+
+    fn reconcile_or_drop(&mut self) -> Result<(), AcpError> {
+        match self.drain_and_reconcile() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.drop_connection();
+                Err(error)
+            }
+        }
+    }
+
+    fn reconcile_desired(&mut self) -> Result<(), AcpError> {
+        let record = self.load_record()?;
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        let Some(session_id) = self.session_id.clone() else {
+            return Ok(());
+        };
+        let timeout = self.config.session_timeout;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("checked connection presence");
+        let modes = &mut self.modes;
+        let options = &mut self.config_options;
+        let log = &self.log;
+        let mut configured = record.config_options.clone();
+
+        if let Some(mode) = record.session_mode.as_deref() {
+            if let Some(option_id) = options
+                .iter()
+                .find(|option| is_mode_option(option))
+                .map(|option| option.id.clone())
+                && let Some(existing) = configured.get(&option_id)
+            {
+                match existing {
+                    SessionConfigValue::Select(value) if value.as_str() == mode => {
+                        configured.remove(&option_id);
+                    }
+                    _ => {
+                        return Err(AcpError::Protocol(format!(
+                            "session_mode {mode:?} conflicts with config_options[{}]={:?}",
+                            option_id,
+                            existing.describe()
+                        )));
+                    }
+                }
+            }
+            apply_mode_live(connection, &session_id, modes, options, mode, timeout, log)?;
+        }
+
+        let mut entries = sorted_config_entries(options, configured);
+        for (_, id, value) in entries.drain(..) {
+            apply_config_option_live(connection, &session_id, options, &id, &value, timeout, log)?;
+        }
+        Ok(())
+    }
+
+    fn state_view(&self) -> Result<SessionStateView, AcpError> {
+        let record = self.load_record()?;
+        let AgentSessionRecord {
+            session_id,
+            status,
+            session_mode,
+            config_options,
+        } = record;
+        Ok(SessionStateView {
+            room_id: self.config.room_id.clone(),
+            session_id: session_id.or_else(|| self.session_id.clone()),
+            status,
+            connected: self.connection.is_some(),
+            session_mode,
+            config_options,
+            modes: self.modes.as_ref().map(SessionModesView::from),
+            current_config_options: self
+                .config_options
+                .iter()
+                .map(SessionConfigOptionView::from)
+                .collect(),
+        })
+    }
+
+    fn handle_control(&mut self, request: ControlRequest) -> Result<SessionStateView, AcpError> {
+        match request {
+            ControlRequest::Get => {
+                if self.connection.is_some() {
+                    self.reconcile_or_drop()?;
+                }
+                self.state_view()
+            }
+            ControlRequest::SetMode { mode } => self.set_mode_online(&mode),
+            ControlRequest::SetConfig { id, value } => self.set_config_online(&id, &value),
+        }
+    }
+
+    fn set_mode_online(&mut self, mode: &str) -> Result<SessionStateView, AcpError> {
+        self.ensure_session()?;
+        self.reconcile_or_drop()?;
+        let mut record = self.load_record()?;
+        let mode_option_id = self
+            .config_options
+            .iter()
+            .find(|option| is_mode_option(option))
+            .map(|option| option.id.clone());
+        let session_id = self.session_id.clone().unwrap_or_default();
+        let timeout = self.config.session_timeout;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("ensure_session opened connection");
+        apply_mode_live(
+            connection,
+            &session_id,
+            &mut self.modes,
+            &mut self.config_options,
+            mode,
+            timeout,
+            &self.log,
+        )?;
+        record.session_mode = Some(mode.to_string());
+        if let Some(option_id) = mode_option_id {
+            record
+                .config_options
+                .insert(option_id, SessionConfigValue::Select(mode.to_string()));
+        }
+        if let Err(error) = self.store.save(&self.config.room_id, &record) {
+            self.drop_connection();
+            return Err(AcpError::Protocol(format!(
+                "persist agent session mode: {error}"
+            )));
+        }
+        self.state_view()
+    }
+
+    fn set_config_online(
+        &mut self,
+        id: &str,
+        value: &SessionConfigValue,
+    ) -> Result<SessionStateView, AcpError> {
+        self.ensure_session()?;
+        self.reconcile_or_drop()?;
+        let mut record = self.load_record()?;
+        let mode_option_id = self
+            .config_options
+            .iter()
+            .find(|option| is_mode_option(option))
+            .map(|option| option.id.clone());
+        if let (Some(mode), Some(mode_option_id)) =
+            (record.session_mode.as_deref(), mode_option_id.as_deref())
+            && id == mode_option_id
+        {
+            match value {
+                SessionConfigValue::Select(selected) if selected == mode => {}
+                _ => {
+                    return Err(AcpError::Protocol(format!(
+                        "session config option {id:?} conflicts with session_mode {mode:?}; use set_mode instead"
+                    )));
+                }
+            }
+        }
+        let session_id = self.session_id.clone().unwrap_or_default();
+        let timeout = self.config.session_timeout;
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("ensure_session opened connection");
+        apply_config_option_live(
+            connection,
+            &session_id,
+            &mut self.config_options,
+            id,
+            value,
+            timeout,
+            &self.log,
+        )?;
+        record.config_options.insert(id.to_string(), value.clone());
+        if let Err(error) = self.store.save(&self.config.room_id, &record) {
+            self.drop_connection();
+            return Err(AcpError::Protocol(format!(
+                "persist agent session config option {id}: {error}"
+            )));
+        }
+        self.state_view()
     }
 }
 
@@ -296,16 +635,114 @@ fn validate_config_value(
     }
 }
 
+fn apply_config_option_live(
+    connection: &mut AcpConnection,
+    session_id: &str,
+    options: &mut Vec<SessionConfigOption>,
+    id: &str,
+    value: &SessionConfigValue,
+    timeout: Duration,
+    log: &Arc<dyn Fn(&str) + Send + Sync>,
+) -> Result<bool, AcpError> {
+    let Some(option) = options.iter().find(|option| option.id == id) else {
+        let available = options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(AcpError::Protocol(format!(
+            "session config option {id:?} not advertised; available: [{available}]"
+        )));
+    };
+    validate_config_value(option, value)?;
+    if option_holds(option, value) {
+        return Ok(false);
+    }
+    let updated = connection.set_config_option(session_id, id, value, timeout)?;
+    *options = updated;
+    (log)(&format!("acp session config {id}={}", value.describe()));
+    Ok(true)
+}
+
+fn apply_mode_live(
+    connection: &mut AcpConnection,
+    session_id: &str,
+    modes: &mut Option<SessionModes>,
+    options: &mut Vec<SessionConfigOption>,
+    mode: &str,
+    timeout: Duration,
+    log: &Arc<dyn Fn(&str) + Send + Sync>,
+) -> Result<bool, AcpError> {
+    let legacy_modes = modes
+        .as_ref()
+        .filter(|modes| !modes.available_modes.is_empty());
+    if let Some(legacy) = legacy_modes {
+        if !legacy
+            .available_modes
+            .iter()
+            .any(|available| available.as_str() == mode)
+        {
+            return Err(AcpError::Protocol(format!(
+                "session mode {mode:?} not advertised; available: {}",
+                legacy.available_modes.join(", ")
+            )));
+        }
+        if legacy.current_mode_id.as_deref() == Some(mode) {
+            return Ok(false);
+        }
+        connection.set_mode(session_id, mode, timeout)?;
+        if let Some(modes) = modes.as_mut() {
+            modes.current_mode_id = Some(mode.to_string());
+        }
+        (log)(&format!("acp session mode set to {mode}"));
+        return Ok(true);
+    }
+    let Some(option) = options.iter().find(|option| is_mode_option(option)) else {
+        return Err(AcpError::Protocol(format!(
+            "session mode {mode:?} not advertised; agent reports neither modes nor a mode config option"
+        )));
+    };
+    let option_id = option.id.clone();
+    let value = SessionConfigValue::Select(mode.to_string());
+    let changed = apply_config_option_live(
+        connection, session_id, options, &option_id, &value, timeout, log,
+    )?;
+    if changed {
+        (log)(&format!("acp session mode set to {mode}"));
+    }
+    Ok(changed)
+}
+
+fn sorted_config_entries(
+    options: &[SessionConfigOption],
+    configured: BTreeMap<String, SessionConfigValue>,
+) -> Vec<(bool, String, SessionConfigValue)> {
+    let mut entries: Vec<(bool, String, SessionConfigValue)> = configured
+        .into_iter()
+        .map(|(id, value)| {
+            let is_model = options
+                .iter()
+                .find(|option| option.id == id)
+                .is_some_and(is_model_option)
+                || id == "model";
+            (is_model, id, value)
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+}
+
 fn apply_session_options(
     connection: &mut AcpConnection,
-    session: &SessionInfo,
+    session_id: &str,
+    modes: &mut Option<SessionModes>,
+    options: &mut Vec<SessionConfigOption>,
     session_mode: Option<&str>,
     configured_options: &BTreeMap<String, SessionConfigValue>,
     timeout: Duration,
     log: &Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Result<(), AcpError> {
-    let modes_summary = session
-        .modes
+    let modes_summary = modes
         .as_ref()
         .map(|modes| {
             format!(
@@ -315,12 +752,11 @@ fn apply_session_options(
             )
         })
         .unwrap_or_else(|| "none".into());
-    let options_summary = describe_config_options(&session.config_options);
+    let options_summary = describe_config_options(options);
     (log)(&format!(
         "acp session options: modes {modes_summary}; config [{options_summary}]"
     ));
 
-    let mut options = session.config_options.clone();
     let mut configured = configured_options.clone();
 
     if let Some(mode) = session_mode {
@@ -341,73 +777,33 @@ fn apply_session_options(
                 }
             }
         }
-        let legacy_modes = session
-            .modes
-            .as_ref()
-            .filter(|modes| !modes.available_modes.is_empty());
-        if let Some(modes) = legacy_modes {
-            if !modes
-                .available_modes
-                .iter()
-                .any(|available| available.as_str() == mode)
-            {
-                return Err(AcpError::Protocol(format!(
-                    "session mode {mode:?} not advertised; available: {}",
-                    modes.available_modes.join(", ")
-                )));
-            }
-            connection.set_mode(&session.session_id, mode, timeout)?;
-            (log)(&format!("acp session mode set to {mode}"));
-        } else if let Some(option) = mode_option {
-            configured.insert(
-                option.id.clone(),
-                SessionConfigValue::Select(mode.to_string()),
-            );
-        } else {
-            return Err(AcpError::Protocol(format!(
-                "session mode {mode:?} not advertised; agent reports neither modes nor a mode config option"
-            )));
-        }
+        apply_mode_live(connection, session_id, modes, options, mode, timeout, log)?;
     }
 
-    let mut entries: Vec<(bool, String, SessionConfigValue)> = configured
-        .into_iter()
-        .map(|(id, value)| {
-            let is_model = options
-                .iter()
-                .find(|option| option.id == id)
-                .is_some_and(is_model_option)
-                || id == "model";
-            (is_model, id, value)
-        })
-        .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, id, value) in entries {
-        let Some(option) = options.iter().find(|option| option.id == id) else {
-            let available = options
-                .iter()
-                .map(|option| option.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(AcpError::Protocol(format!(
-                "session config option {id:?} not advertised; available: [{available}]"
-            )));
-        };
-        if option_holds(option, &value) {
-            continue;
-        }
-        validate_config_value(option, &value)?;
-        options = connection.set_config_option(&session.session_id, &id, &value, timeout)?;
-        (log)(&format!("acp session config {id}={}", value.describe()));
+    for (_, id, value) in sorted_config_entries(options, configured) {
+        apply_config_option_live(connection, session_id, options, &id, &value, timeout, log)?;
     }
     Ok(())
 }
 
 /// CCB→agent 推送端。`push` 只负责入队；后台 worker 顺序消费。
 pub struct AcpAgentAdapter {
-    tx: Option<Sender<DeliverRequest>>,
+    tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
+    control_timeout: Duration,
+}
+
+/// 可在进程内共享的控制句柄；与 `AcpAgentAdapter` 共用同一个 worker 队列。
+#[derive(Clone)]
+pub struct AcpControlHandle {
+    tx: Option<Sender<WorkerCommand>>,
+    control_timeout: Duration,
+}
+
+impl AcpControlHandle {
+    pub fn control(&self, request: ControlRequest) -> Result<SessionStateView, String> {
+        send_control(self.tx.as_ref(), request, self.control_timeout)
+    }
 }
 
 impl AcpAgentAdapter {
@@ -429,11 +825,17 @@ impl AcpAgentAdapter {
         log: Arc<dyn Fn(&str) + Send + Sync>,
         update: DeliveryUpdateSink,
     ) -> Self {
+        let control_timeout = config.initialize_timeout
+            + config.session_timeout
+            + config.prompt_timeout
+            + Duration::from_secs(1);
         let (tx, rx) = mpsc::channel();
-        let join = std::thread::spawn(move || worker(config, store, rx, log, update));
+        let worker_tx = tx.clone();
+        let join = std::thread::spawn(move || worker(config, store, rx, worker_tx, log, update));
         Self {
             tx: Some(tx),
             join: Some(join),
+            control_timeout,
         }
     }
 
@@ -446,7 +848,7 @@ impl AcpAgentAdapter {
                 retryable: false,
             };
         };
-        match tx.send(request) {
+        match tx.send(WorkerCommand::Deliver(request)) {
             Ok(()) => DeliverOutcome::Sent { native_id },
             Err(_) => DeliverOutcome::Failed {
                 error: "agent adapter worker stopped".into(),
@@ -455,12 +857,25 @@ impl AcpAgentAdapter {
         }
     }
 
+    pub fn control(&self, request: ControlRequest) -> Result<SessionStateView, String> {
+        send_control(self.tx.as_ref(), request, self.control_timeout)
+    }
+
+    pub fn control_handle(&self) -> AcpControlHandle {
+        AcpControlHandle {
+            tx: self.tx.clone(),
+            control_timeout: self.control_timeout,
+        }
+    }
+
     pub fn shutdown(mut self) {
         self.close();
     }
 
     fn close(&mut self) {
-        self.tx.take();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WorkerCommand::Shutdown);
+        }
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -473,10 +888,34 @@ impl Drop for AcpAgentAdapter {
     }
 }
 
+fn send_control(
+    tx: Option<&Sender<WorkerCommand>>,
+    request: ControlRequest,
+    timeout: Duration,
+) -> Result<SessionStateView, String> {
+    let Some(tx) = tx else {
+        return Err("agent adapter is shut down".into());
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(WorkerCommand::Control {
+        request,
+        reply: reply_tx,
+    })
+    .map_err(|_| "agent adapter worker stopped".to_string())?;
+    match reply_rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err("control request timed out waiting for agent turn".into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("agent adapter worker stopped".into()),
+    }
+}
+
 fn worker(
     config: AgentAdapterConfig,
     store: SharedAgentSessionStore,
-    rx: Receiver<DeliverRequest>,
+    rx: Receiver<WorkerCommand>,
+    notify: Sender<WorkerCommand>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     update: DeliveryUpdateSink,
 ) {
@@ -485,30 +924,49 @@ fn worker(
         store,
         connection: None,
         session_id: None,
+        modes: None,
+        config_options: Vec::new(),
         log,
         update,
+        notify,
     };
-    while let Ok(request) = rx.recv() {
-        match state.run_delivery(&request) {
-            Ok(stop_reason) => {
-                if stop_reason != "end_turn" && stop_reason != "empty" {
-                    (state.log)(&format!(
-                        "acp prompt for {} ended with stopReason {stop_reason}",
-                        request.message_id
-                    ));
+    while let Ok(command) = rx.recv() {
+        match command {
+            WorkerCommand::Deliver(request) => match state.run_delivery(&request) {
+                Ok(stop_reason) => {
+                    if stop_reason != "end_turn" && stop_reason != "empty" {
+                        (state.log)(&format!(
+                            "acp prompt for {} ended with stopReason {stop_reason}",
+                            request.message_id
+                        ));
+                    }
+                }
+                Err(error) => {
+                    let message = format!("acp prompt for {} failed: {error}", request.message_id);
+                    (state.log)(&message);
+                    (state.update)(
+                        &request,
+                        DeliverOutcome::Failed {
+                            error: message,
+                            retryable: false,
+                        },
+                    );
+                }
+            },
+            WorkerCommand::Control { request, reply } => {
+                let result = state
+                    .handle_control(request)
+                    .map_err(|error| error.to_string());
+                let _ = reply.send(result);
+            }
+            WorkerCommand::Notify => {
+                if state.connection.is_some()
+                    && let Err(error) = state.reconcile_or_drop()
+                {
+                    (state.log)(&format!("acp session update reconcile failed: {error}"));
                 }
             }
-            Err(error) => {
-                let message = format!("acp prompt for {} failed: {error}", request.message_id);
-                (state.log)(&message);
-                (state.update)(
-                    &request,
-                    DeliverOutcome::Failed {
-                        error: message,
-                        retryable: false,
-                    },
-                );
-            }
+            WorkerCommand::Shutdown => break,
         }
     }
     state.drop_connection();

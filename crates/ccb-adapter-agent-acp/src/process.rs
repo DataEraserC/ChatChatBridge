@@ -2,7 +2,9 @@
 //! 通过 `adapter_wire` 接收投递并转交 ACP worker。
 
 use crate::acp::{McpServerSpec, PermissionPolicy};
-use crate::adapter::{AcpAgentAdapter, AgentAdapterConfig};
+use crate::adapter::{
+    AcpAgentAdapter, AcpControlHandle, AgentAdapterConfig, ControlRequest, SessionStateView,
+};
 use crate::session::SharedAgentSessionStore;
 use crate::sqlite_session::SqliteAgentSessionStore;
 use ccb_proto::adapter_wire::{
@@ -11,10 +13,13 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use ccb_proto::room::Room;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,6 +57,8 @@ pub struct ProcessConfig {
     pub session_timeout_secs: Option<u64>,
     #[serde(default)]
     pub prompt_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub control_socket: Option<String>,
 }
 
 fn default_session_db_path() -> String {
@@ -86,6 +93,13 @@ impl ProcessConfig {
         if self.session_db_path.trim().is_empty() {
             return Err("session_db_path must not be empty".into());
         }
+        if self
+            .control_socket
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err("control_socket must not be empty".into());
+        }
         Ok(())
     }
 }
@@ -114,6 +128,7 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
 
     let store = SqliteAgentSessionStore::open(&config.session_db_path)?;
     let session_store: SharedAgentSessionStore = Arc::new(store);
+    let control_socket = config.control_socket.clone();
 
     let mut adapter_config = AgentAdapterConfig::with_default_timeouts(
         config.room_id.clone(),
@@ -185,6 +200,16 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
         });
     });
     let adapter = AcpAgentAdapter::start_with_events(adapter_config, session_store, log, update);
+    let stop_control = Arc::new(AtomicBool::new(false));
+    let control_thread = match control_socket {
+        Some(path) => {
+            let listener = bind_control_listener(&path)?;
+            let handle = adapter.control_handle();
+            let stop = stop_control.clone();
+            Some(spawn_control_listener(listener, path, handle, stop))
+        }
+        None => None,
+    };
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -220,8 +245,175 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
             HostToAdapter::Shutdown => break,
         }
     }
+    if let Some(join) = control_thread {
+        stop_control.store(true, Ordering::SeqCst);
+        let _ = join.join();
+    }
     adapter.shutdown();
     Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ControlWireResponse {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<SessionStateView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl ControlWireResponse {
+    fn from_result(result: Result<SessionStateView, String>) -> Self {
+        match result {
+            Ok(state) => Self {
+                ok: true,
+                state: Some(state),
+                error: None,
+            },
+            Err(error) => Self {
+                ok: false,
+                state: None,
+                error: Some(error),
+            },
+        }
+    }
+}
+
+fn bind_control_listener(path: &str) -> Result<UnixListener, String> {
+    let path_ref = Path::new(path);
+    if let Some(parent) = path_ref.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "create control socket directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    if path_ref.exists() {
+        if UnixStream::connect(path_ref).is_ok() {
+            return Err(format!("control socket {path} is already in use"));
+        }
+        std::fs::remove_file(path_ref)
+            .map_err(|error| format!("remove stale control socket {path}: {error}"))?;
+    }
+    let listener = UnixListener::bind(path_ref)
+        .map_err(|error| format!("bind control socket {path}: {error}"))?;
+    std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("set control socket permissions {path}: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("set control socket nonblocking {path}: {error}"))?;
+    Ok(listener)
+}
+
+fn spawn_control_listener(
+    listener: UnixListener,
+    path: String,
+    handle: AcpControlHandle,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if let Err(error) = handle_control_connection(stream, &handle) {
+                        eprintln!("ccb-adapter-agent-acp: control connection error: {error}");
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    eprintln!("ccb-adapter-agent-acp: control accept error: {error}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn handle_control_connection(
+    mut stream: UnixStream,
+    handle: &AcpControlHandle,
+) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| format!("set control read timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| format!("set control write timeout: {error}"))?;
+    let read_stream = stream
+        .try_clone()
+        .map_err(|error| format!("clone control stream: {error}"))?;
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|error| format!("read control request: {error}"))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let response = match serde_json::from_str::<ControlRequest>(trimmed) {
+        Ok(request) => ControlWireResponse::from_result(handle.control(request)),
+        Err(error) => ControlWireResponse {
+            ok: false,
+            state: None,
+            error: Some(format!("invalid control request: {error}")),
+        },
+    };
+    let encoded = serde_json::to_string(&response)
+        .map_err(|error| format!("encode control response: {error}"))?;
+    writeln!(stream, "{encoded}")
+        .and_then(|()| stream.flush())
+        .map_err(|error| format!("write control response: {error}"))
+}
+
+pub fn run_control_client(socket_path: &str, request_text: &str) -> Result<(), String> {
+    let request: ControlRequest = serde_json::from_str(request_text)
+        .map_err(|error| format!("invalid control request JSON: {error}"))?;
+    let encoded = serde_json::to_string(&request)
+        .map_err(|error| format!("encode control request: {error}"))?;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|error| format!("connect control socket {socket_path}: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3600)))
+        .map_err(|error| format!("set control read timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| format!("set control write timeout: {error}"))?;
+    writeln!(stream, "{encoded}")
+        .and_then(|()| stream.flush())
+        .map_err(|error| format!("write control request: {error}"))?;
+    let read_stream = stream
+        .try_clone()
+        .map_err(|error| format!("clone control stream: {error}"))?;
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|error| format!("read control response: {error}"))?;
+    if read == 0 {
+        return Err("control socket closed without a response".into());
+    }
+    let response: ControlWireResponse = serde_json::from_str(line.trim())
+        .map_err(|error| format!("decode control response: {error}"))?;
+    let printable =
+        serde_json::to_string(&response).map_err(|error| format!("encode response: {error}"))?;
+    println!("{printable}");
+    if response.ok {
+        Ok(())
+    } else {
+        Err(response
+            .error
+            .unwrap_or_else(|| "control request failed".into()))
+    }
 }
 
 fn required_env(name: &str) -> Result<String, String> {
@@ -299,6 +491,7 @@ unknown_field = 1
             initialize_timeout_secs: None,
             session_timeout_secs: None,
             prompt_timeout_secs: None,
+            control_socket: None,
         };
         config.validate().unwrap();
         config.sender_id.clear();
