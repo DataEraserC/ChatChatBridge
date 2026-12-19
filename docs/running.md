@@ -37,8 +37,9 @@
    精确匹配后把 `InvokeCommand` 转发给插件；插件只返回 `Reply`、`Approve` 或
    `Reject` 动作，公开回复发布与审批状态机（pending、TTL、快照、一次性消费）仍由
    网关/core 执行。`/approve` 不再由网关硬编码，而是由插件 manifest 声明。
-   权限插件崩溃、超时或返回错误时判定回落 `strict` 并使 pending 审批失效；当前不会
-   自动重启插件进程。
+   权限插件崩溃、超时或返回错误时判定回落 `strict` 并使 pending 审批失效。网关同时
+   监督插件进程：检测到退出后按退避策略自动重启，重启前/期间调用插件显式报错并保持
+   fail-closed；重启后校验 manifest 与首次一致，不一致则关闭新进程并继续退避。
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。CCB 只把规范内容与逻辑来源
@@ -112,7 +113,9 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 与 MCP sender 绑定必须与初次注册一致，否则网关关闭新进程并继续退避。重启窗口内
 路由到该适配器的投递保持 `pending`，重启成功后自动 flush；投递请求写入后若进程退出、
 断开或超时，结果记为 `unknown` 而不自动重试，避免重复发送（后续确认或显式
-`ccb:retry_delivery` 与上文相同）。插件进程仍不自动重启。
+`ccb:retry_delivery` 与上文相同）。插件进程采用同样的退避策略重启（初始 500ms，
+上限 10s），并校验重启后的 manifest 能力声明与首次一致；不一致时保持不可用并继续
+退避。当前不做健康检查与热重启。
 
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
@@ -140,7 +143,7 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
   `not_handled` 时指令失败而不是静默吞掉。
 - 工具插件：manifest 声明 `tool` 能力并列出 `tools`；网关把描述符登记进
   Tool Registry，调用时通过 `call_tool` 转发给插件进程。当前不支持
-  `alert`/`config_page` 能力与插件热重启。
+  `alert`/`config_page` 能力、健康检查与插件热重启。
 - 测试用外部插件见 `ccb-plugin-fixture`（声明权限、工具与指令能力，内置
   `/approve`、`/reject`、`/fixture-echo` 示例）；插件 manifest 校验、权限/工具/指令
   调用由 `cargo test --offline -p ccb-plugin-fixture` 覆盖。

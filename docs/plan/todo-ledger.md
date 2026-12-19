@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | T1 | done | 插件指令能力与 `/approve` 迁移 | 已实现 manifest `command` 能力与 `commands`（`pattern`/`handler`）、`InvokeCommand` / `InvokeCommandResult` 协议、`RemoteCommandHandler` 与 `Reply`/`Approve`/`Reject` 宿主动作；网关不再硬编码 `/approve`，改由插件 manifest 声明并注册。真实链路 `/approve` 验证归入 T10。 |
 | T2 | hold | **未实现**：插件 `Alert` / `ConfigPage` 能力 | 已在 `PluginCapability` 留枚举值，尚无协议行为、宿主实现与需求细节。 |
-| T3 | pending | 插件与外部适配器进程监督 | 已完成外部适配器进程监督：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试。未实现：插件进程监督、健康检查与热重启。 |
+| T3 | done | 插件与外部适配器进程监督 | 外部适配器：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试。插件：检测退出、同策略退避重启，重启后校验 manifest 与首次一致，不一致关闭新进程并保持不可用；不可用时调用显式报错并保持 fail-closed。未实现：健康检查与热重启。 |
 | T4 | hold | **未实现**：官方权限插件与 P5 | 当前仓库没有可用的官方权限插件；`permission.mode = "plugin"` 需要外部已配置插件。后续补官方插件、`RoomMember`、控制面、strict allowlist 初始化和安全加固。 |
 | T5 | done | 审批与审计持久化 | 审批状态快照与审计日志已持久化到 core SQLite；重启后恢复 pending 并按原签发时间计算 TTL，已用/已拒/已过期/已失效票据保持终态，待执行队列不复活；`req-N` 与 `audit-N` 编号接续。 |
 | T6 | hold | **未实现**：ACP 会话配置在线管理 | 当前修改会话 mode / config options 需等下一次新建或恢复才生效；需要在线控制接口，并跟踪 Agent 的 `current_mode_update` / `config_option_update`。 |

@@ -150,8 +150,8 @@ pub struct PluginConfig {
     pub request_timeout_secs: Option<u64>,
 }
 
-const ADAPTER_RESTART_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
-const ADAPTER_RESTART_BACKOFF_MAX: Duration = Duration::from_secs(10);
+const RESTART_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 struct AdapterSlot {
     config: AdapterProcessConfig,
@@ -168,7 +168,24 @@ impl AdapterSlot {
     fn schedule_restart(&mut self, now: Instant) -> Duration {
         let delay = self.backoff;
         self.restart_at = Some(now + delay);
-        self.backoff = (self.backoff * 2).min(ADAPTER_RESTART_BACKOFF_MAX);
+        self.backoff = (self.backoff * 2).min(RESTART_BACKOFF_MAX);
+        delay
+    }
+}
+
+struct PluginSlot {
+    config: PluginProcessConfig,
+    expected_manifest: PluginManifest,
+    handle: PluginHandle,
+    restart_at: Option<Instant>,
+    backoff: Duration,
+}
+
+impl PluginSlot {
+    fn schedule_restart(&mut self, now: Instant) -> Duration {
+        let delay = self.backoff;
+        self.restart_at = Some(now + delay);
+        self.backoff = (self.backoff * 2).min(RESTART_BACKOFF_MAX);
         delay
     }
 }
@@ -177,7 +194,7 @@ pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     engine: CommandEngine,
     external_adapters: BTreeMap<String, AdapterSlot>,
-    plugins: BTreeMap<String, PluginHandle>,
+    plugins: BTreeMap<String, PluginSlot>,
     mcp_senders: HashMap<String, String>,
     mcp_listener: TcpListener,
     mcp_endpoint: String,
@@ -284,7 +301,7 @@ impl Gateway {
                     expected_senders: normalized_senders(started.senders),
                     adapter: Some(started.adapter),
                     restart_at: None,
-                    backoff: ADAPTER_RESTART_BACKOFF_INITIAL,
+                    backoff: RESTART_BACKOFF_INITIAL,
                 },
             );
         }
@@ -323,8 +340,17 @@ impl Gateway {
                 ),
             };
             let started = start_plugin(&launch)?;
-            plugin_manifests.insert(plugin_config.plugin_id.clone(), started.manifest);
-            plugins.insert(plugin_config.plugin_id.clone(), started.handle);
+            plugin_manifests.insert(plugin_config.plugin_id.clone(), started.manifest.clone());
+            plugins.insert(
+                plugin_config.plugin_id.clone(),
+                PluginSlot {
+                    config: launch,
+                    expected_manifest: started.manifest,
+                    handle: started.handle,
+                    restart_at: None,
+                    backoff: RESTART_BACKOFF_INITIAL,
+                },
+            );
         }
 
         let mut registry = ToolRegistry::new();
@@ -333,7 +359,7 @@ impl Gateway {
         for (plugin_id, manifest) in &plugin_manifests {
             let handle = plugins
                 .get(plugin_id)
-                .cloned()
+                .map(|slot| slot.handle.clone())
                 .expect("plugin manifest registered with handle");
             for descriptor in &manifest.tools {
                 registry
@@ -367,7 +393,7 @@ impl Gateway {
                 }
                 let handle = plugins
                     .get(plugin_id)
-                    .cloned()
+                    .map(|slot| slot.handle.clone())
                     .expect("plugin manifest registered with handle");
                 let remote = RemotePermissionPlugin::new(handle);
                 (
@@ -423,6 +449,8 @@ impl Gateway {
         let mut dirty = false;
         std::thread::sleep(poll_timeout);
 
+        self.supervise_plugins();
+
         if self.poll_external_adapters() {
             dirty = true;
         }
@@ -451,13 +479,63 @@ impl Gateway {
             ..
         } = self;
         for (_, plugin) in &plugins {
-            plugin.shutdown();
+            plugin.handle.shutdown();
         }
         for (_, adapter) in external_adapters.iter_mut() {
             if let Some(adapter) = adapter.adapter.as_mut() {
                 adapter.shutdown();
             }
         }
+    }
+
+    fn supervise_plugins(&mut self) {
+        let now = Instant::now();
+        for (plugin_id, slot) in &mut self.plugins {
+            if slot.restart_at.is_none() && !slot.handle.is_running() {
+                let delay = slot.schedule_restart(now);
+                eprintln!("ccb-gateway: plugin {plugin_id} exited; restarting in {delay:?}");
+            }
+        }
+        let due: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|(_, slot)| slot.restart_at.is_some_and(|at| at <= now))
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect();
+        for plugin_id in due {
+            match self.restart_plugin(&plugin_id) {
+                Ok(()) => {}
+                Err(error) => {
+                    let delay = match self.plugins.get_mut(&plugin_id) {
+                        Some(slot) => slot.schedule_restart(Instant::now()),
+                        None => RESTART_BACKOFF_INITIAL,
+                    };
+                    eprintln!("ccb-gateway: {error}; retrying in {delay:?}");
+                }
+            }
+        }
+    }
+
+    fn restart_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        let (config, expected_manifest, handle) = {
+            let slot = self
+                .plugins
+                .get(plugin_id)
+                .ok_or_else(|| format!("unknown plugin {plugin_id}"))?;
+            (
+                slot.config.clone(),
+                slot.expected_manifest.clone(),
+                slot.handle.clone(),
+            )
+        };
+        handle
+            .restart(&config, &expected_manifest)
+            .map_err(|error| format!("plugin {plugin_id} restart failed: {error}"))?;
+        let slot = self.plugins.get_mut(plugin_id).expect("plugin slot exists");
+        slot.restart_at = None;
+        slot.backoff = RESTART_BACKOFF_INITIAL;
+        eprintln!("ccb-gateway: plugin {plugin_id} restarted");
+        Ok(())
     }
 
     fn poll_external_adapters(&mut self) -> bool {
@@ -616,7 +694,7 @@ impl Gateway {
                 Err(error) => {
                     let delay = match self.external_adapters.get_mut(&adapter_id) {
                         Some(slot) => slot.schedule_restart(Instant::now()),
-                        None => ADAPTER_RESTART_BACKOFF_INITIAL,
+                        None => RESTART_BACKOFF_INITIAL,
                     };
                     eprintln!(
                         "ccb-gateway: adapter {adapter_id} restart failed: {error}; retrying in {delay:?}"
@@ -662,7 +740,7 @@ impl Gateway {
             .expect("adapter slot exists");
         slot.adapter = Some(started.adapter);
         slot.restart_at = None;
-        slot.backoff = ADAPTER_RESTART_BACKOFF_INITIAL;
+        slot.backoff = RESTART_BACKOFF_INITIAL;
         eprintln!("ccb-gateway: adapter {adapter_id} restarted");
         Ok(())
     }
@@ -875,7 +953,7 @@ impl Gateway {
 
 fn build_command_engine(
     runtime: &mut Runtime<SqliteStore>,
-    plugins: &BTreeMap<String, PluginHandle>,
+    plugins: &BTreeMap<String, PluginSlot>,
     plugin_manifests: &BTreeMap<String, PluginManifest>,
 ) -> Result<CommandEngine, String> {
     let approvals = runtime.approvals();
@@ -883,7 +961,7 @@ fn build_command_engine(
     for (plugin_id, manifest) in plugin_manifests {
         let handle = plugins
             .get(plugin_id)
-            .cloned()
+            .map(|slot| slot.handle.clone())
             .expect("plugin manifest registered with handle");
         for command in &manifest.commands {
             engine

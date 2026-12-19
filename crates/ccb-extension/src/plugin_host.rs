@@ -25,6 +25,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct PluginProcessConfig {
     pub plugin_id: String,
     pub command: String,
@@ -69,6 +70,23 @@ struct PluginRuntime {
 }
 
 impl PluginRuntime {
+    fn is_running(&mut self) -> bool {
+        if !self.alive {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(Some(_)) => {
+                self.alive = false;
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                self.alive = false;
+                false
+            }
+        }
+    }
+
     fn write_message(&mut self, message: &HostToPlugin) -> Result<(), String> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(format!("plugin {} is not running", self.plugin_id));
@@ -363,6 +381,27 @@ impl PluginHandle {
             })
     }
 
+    pub fn is_running(&self) -> bool {
+        self.inner.borrow_mut().is_running()
+    }
+
+    pub fn restart(
+        &self,
+        config: &PluginProcessConfig,
+        expected_manifest: &PluginManifest,
+    ) -> Result<(), String> {
+        let (mut runtime, manifest) = spawn_plugin_runtime(config)?;
+        if &manifest != expected_manifest {
+            runtime.shutdown();
+            return Err(format!(
+                "plugin {} manifest changed on restart",
+                config.plugin_id
+            ));
+        }
+        *self.inner.borrow_mut() = runtime;
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
         self.inner.borrow_mut().shutdown();
     }
@@ -377,6 +416,18 @@ pub enum PluginCommandError {
 }
 
 pub fn start_plugin(config: &PluginProcessConfig) -> Result<StartedPlugin, String> {
+    let (runtime, manifest) = spawn_plugin_runtime(config)?;
+    Ok(StartedPlugin {
+        manifest,
+        handle: PluginHandle {
+            inner: Rc::new(RefCell::new(runtime)),
+        },
+    })
+}
+
+fn spawn_plugin_runtime(
+    config: &PluginProcessConfig,
+) -> Result<(PluginRuntime, PluginManifest), String> {
     let mut command = Command::new(&config.command);
     command
         .args(&config.args)
@@ -498,12 +549,7 @@ pub fn start_plugin(config: &PluginProcessConfig) -> Result<StartedPlugin, Strin
                     return Err(format!("plugin {plugin_id} manifest invalid: {error}"));
                 }
                 runtime.manifest = manifest.clone();
-                return Ok(StartedPlugin {
-                    manifest,
-                    handle: PluginHandle {
-                        inner: Rc::new(RefCell::new(runtime)),
-                    },
-                });
+                return Ok((runtime, manifest));
             }
             Ok(PluginEvent::Message(_)) => {
                 runtime.terminate();

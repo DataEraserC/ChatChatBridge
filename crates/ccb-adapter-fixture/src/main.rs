@@ -18,6 +18,7 @@ struct Args {
     start_capture: Option<String>,
     crash_after_deliver_once: Option<String>,
     ingest_count: u64,
+    ingest_delay_ms: u64,
     register_version: u32,
     background_failure: bool,
 }
@@ -32,6 +33,7 @@ fn parse_args() -> Result<Args, String> {
     let mut start_capture = None;
     let mut crash_after_deliver_once = None;
     let mut ingest_count = 1;
+    let mut ingest_delay_ms = 0;
     let mut register_version = ADAPTER_WIRE_VERSION;
     let mut background_failure = false;
     let mut args = std::env::args().skip(1);
@@ -60,6 +62,11 @@ fn parse_args() -> Result<Args, String> {
                     .parse::<u64>()
                     .map_err(|error| format!("invalid --ingest-count: {error}"))?;
             }
+            "--ingest-delay-ms" => {
+                ingest_delay_ms = next()?
+                    .parse::<u64>()
+                    .map_err(|error| format!("invalid --ingest-delay-ms: {error}"))?;
+            }
             "--background-failure" => background_failure = true,
             "--register-version" => {
                 register_version = next()?
@@ -85,6 +92,7 @@ fn parse_args() -> Result<Args, String> {
         start_capture,
         crash_after_deliver_once,
         ingest_count,
+        ingest_delay_ms,
         register_version,
         background_failure,
     })
@@ -142,6 +150,9 @@ fn run() -> Result<(), String> {
     )
     .map_err(|error| format!("send register: {error}"))?;
     if let Some(room) = &args.inbound_room {
+        if args.ingest_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(args.ingest_delay_ms));
+        }
         for index in 1..=args.ingest_count {
             send(
                 &mut writer,

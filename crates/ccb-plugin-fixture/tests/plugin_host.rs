@@ -17,7 +17,7 @@ use ccb_proto::plugin::{ApprovalPolicy, PluginCapability};
 use ccb_proto::room::SenderRef;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn config(plugin_id: &str, args: Vec<&str>) -> PluginProcessConfig {
     PluginProcessConfig {
@@ -496,4 +496,100 @@ fn remote_command_preserves_plugin_error_code_and_invalidates_on_transport_failu
         ApprovalStatus::Invalidated
     );
     assert!(approvals.borrow_mut().take_ready().is_empty());
+}
+
+#[test]
+fn plugin_exit_is_detected_and_restart_restores_handle() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let marker = std::env::temp_dir().join(format!(
+        "ccb-plugin-exit-{}-{nonce}.marker",
+        std::process::id()
+    ));
+    let marker_arg = marker.to_string_lossy().into_owned();
+    let cfg = config(
+        "official.permission",
+        vec![
+            "--exit-once-after-ms",
+            "50",
+            "--exit-once-marker",
+            &marker_arg,
+        ],
+    );
+    let started = start_plugin(&cfg).unwrap();
+    let manifest = started.manifest.clone();
+    let handle = started.handle.clone();
+    let plugin = RemotePermissionPlugin::new(handle.clone());
+    assert!(handle.is_running());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle.is_running() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for plugin exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = plugin.evaluate(&request("ccb:send")).unwrap_err();
+    assert!(error.contains("is not running"), "{error}");
+
+    handle.restart(&cfg, &manifest).unwrap();
+    assert!(handle.is_running());
+    assert_eq!(
+        plugin.evaluate(&request("ccb:send")).unwrap(),
+        Verdict::Allow
+    );
+    handle.shutdown();
+    let _ = std::fs::remove_file(&marker);
+}
+
+#[test]
+fn plugin_restart_rejects_manifest_change_and_stays_unavailable() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let exit_marker = std::env::temp_dir().join(format!(
+        "ccb-plugin-exit-{}-{nonce}.marker",
+        std::process::id()
+    ));
+    let change_marker = std::env::temp_dir().join(format!(
+        "ccb-plugin-change-{}-{nonce}.marker",
+        std::process::id()
+    ));
+    let exit_marker_arg = exit_marker.to_string_lossy().into_owned();
+    let change_marker_arg = change_marker.to_string_lossy().into_owned();
+    let cfg = config(
+        "official.permission",
+        vec![
+            "--exit-once-after-ms",
+            "50",
+            "--exit-once-marker",
+            &exit_marker_arg,
+            "--change-manifest-on-restart",
+            &change_marker_arg,
+        ],
+    );
+    let started = start_plugin(&cfg).unwrap();
+    let manifest = started.manifest.clone();
+    let handle = started.handle.clone();
+    let plugin = RemotePermissionPlugin::new(handle.clone());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle.is_running() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for plugin exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let error = handle.restart(&cfg, &manifest).unwrap_err();
+    assert!(error.contains("manifest changed"), "{error}");
+    assert!(!handle.is_running());
+    let error = plugin.evaluate(&request("ccb:send")).unwrap_err();
+    assert!(error.contains("is not running"), "{error}");
+    handle.shutdown();
+    let _ = std::fs::remove_file(&exit_marker);
+    let _ = std::fs::remove_file(&change_marker);
 }

@@ -24,6 +24,10 @@ struct Args {
     omit_tools: bool,
     wire_version: u32,
     capture: Option<String>,
+    start_capture: Option<String>,
+    exit_once_after_ms: Option<u64>,
+    exit_once_marker: Option<String>,
+    change_manifest_on_restart: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -36,6 +40,10 @@ fn parse_args() -> Result<Args, String> {
     let mut omit_tools = false;
     let mut wire_version = PLUGIN_WIRE_VERSION;
     let mut capture = None;
+    let mut start_capture = None;
+    let mut exit_once_after_ms = None;
+    let mut exit_once_marker = None;
+    let mut change_manifest_on_restart = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -60,6 +68,16 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|error| format!("invalid --wire-version: {error}"))?;
             }
             "--capture" => capture = Some(next()?),
+            "--start-capture" => start_capture = Some(next()?),
+            "--exit-once-after-ms" => {
+                exit_once_after_ms = Some(
+                    next()?
+                        .parse::<u64>()
+                        .map_err(|error| format!("invalid --exit-once-after-ms: {error}"))?,
+                );
+            }
+            "--exit-once-marker" => exit_once_marker = Some(next()?),
+            "--change-manifest-on-restart" => change_manifest_on_restart = Some(next()?),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -82,6 +100,10 @@ fn parse_args() -> Result<Args, String> {
         omit_tools,
         wire_version,
         capture,
+        start_capture,
+        exit_once_after_ms,
+        exit_once_marker,
+        change_manifest_on_restart,
     })
 }
 
@@ -116,6 +138,15 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let plugin_id = PluginId::new(args.plugin_id.clone());
+    let mut manifest_name = "CCB fixture plugin".to_string();
+    if let Some(marker) = &args.change_manifest_on_restart {
+        if std::path::Path::new(marker).exists() {
+            manifest_name = "CCB fixture plugin changed".into();
+        } else {
+            std::fs::write(marker, b"first")
+                .map_err(|error| format!("write change manifest marker {marker}: {error}"))?;
+        }
+    }
     let mut capabilities: BTreeSet<PluginCapability> =
         [PluginCapability::Permission, PluginCapability::Command]
             .into_iter()
@@ -135,7 +166,7 @@ fn run() -> Result<(), String> {
     }
     let manifest = PluginManifest {
         id: plugin_id.clone(),
-        name: "CCB fixture plugin".into(),
+        name: manifest_name,
         version: "0.1.0".into(),
         capabilities,
         transport: PluginTransport::StdioJson,
@@ -164,6 +195,10 @@ fn run() -> Result<(), String> {
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
+    append_capture(
+        &args.start_capture,
+        json!({"pid": std::process::id(), "plugin_id": args.plugin_id}),
+    )?;
     send(
         &mut writer,
         &PluginToHost::Manifest {
@@ -172,6 +207,16 @@ fn run() -> Result<(), String> {
         },
     )
     .map_err(|error| format!("send manifest: {error}"))?;
+    if let (Some(delay_ms), Some(marker)) = (args.exit_once_after_ms, &args.exit_once_marker)
+        && !std::path::Path::new(marker).exists()
+    {
+        std::fs::write(marker, b"exit")
+            .map_err(|error| format!("write exit marker {marker}: {error}"))?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            std::process::exit(2);
+        });
+    }
 
     let mut line = String::new();
     loop {

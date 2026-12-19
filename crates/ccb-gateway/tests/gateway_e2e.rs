@@ -866,6 +866,137 @@ mode = "wide"
 }
 
 #[test]
+fn external_plugin_exit_is_supervised_and_restarted() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let plugin_bin = debug_binary("ccb-plugin-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-plugin-restart-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let adapter_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-plugin-restart-adapter-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let plugin_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-plugin-restart-plugin-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let plugin_start_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-plugin-restart-starts-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let plugin_exit_marker = std::env::temp_dir().join(format!(
+        "ccb-gateway-plugin-restart-exit-{}-{nonce}.marker",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-plugin-restart"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--text", "/fixture-echo after restart",
+    "--ingest-delay-ms", "1200",
+    "--capture", "{adapter_capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[plugins]]
+plugin_id = "official.permission"
+command = "{plugin_bin}"
+args = [
+    "--plugin-id", "official.permission",
+    "--capture", "{plugin_capture}",
+    "--start-capture", "{plugin_start_capture}",
+    "--exit-once-after-ms", "50",
+    "--exit-once-marker", "{plugin_exit_marker}"
+]
+startup_timeout_secs = 5
+request_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        adapter_capture = adapter_capture.display(),
+        plugin_bin = plugin_bin,
+        plugin_capture = plugin_capture.display(),
+        plugin_start_capture = plugin_start_capture.display(),
+        plugin_exit_marker = plugin_exit_marker.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        let starts = std::fs::read_to_string(&plugin_start_capture).unwrap_or_default();
+        let starts = starts
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        let adapter_text = std::fs::read_to_string(&adapter_capture).unwrap_or_default();
+        let replied = adapter_text
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<Value>(trimmed).ok()
+                }
+            })
+            .any(|record| {
+                record["request"]["speaker"] == "tool:fixture"
+                    && record["request"]["content"] == json!({"text": "echo:after restart"})
+            });
+        if starts >= 2 && replied {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for plugin restart and command reply"
+        );
+    }
+    let plugin_log = std::fs::read_to_string(&plugin_capture).unwrap();
+    assert!(
+        plugin_log
+            .lines()
+            .any(|line| line.contains("\"handler\":\"echo\"")),
+        "{plugin_log}"
+    );
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&adapter_capture);
+    let _ = std::fs::remove_file(&plugin_capture);
+    let _ = std::fs::remove_file(&plugin_start_capture);
+    let _ = std::fs::remove_file(&plugin_exit_marker);
+}
+
+#[test]
 fn external_plugin_duplicate_command_fails_gateway_startup() {
     let plugin_bin = debug_binary("ccb-plugin-fixture");
     let nonce = SystemTime::now()
