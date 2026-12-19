@@ -528,6 +528,75 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
 }
 
 #[test]
+fn delivery_update_reconciles_background_failure_and_stays_terminal() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    let report = bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-1".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(report.sent, 1);
+    let key = ccb_proto::message::DeliveryKey {
+        message_id: msg,
+        target_room_id: RoomId::new("P2"),
+    };
+
+    let updated = bridge
+        .apply_delivery_update(
+            key.clone(),
+            DeliverOutcome::Failed {
+                error: "session/load failed".into(),
+                retryable: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.status, DeliveryStatus::Failed);
+    assert_eq!(updated.native_id, None);
+    assert_eq!(updated.error.as_deref(), Some("session/load failed"));
+    assert_eq!(
+        bridge
+            .repository()
+            .delivery_by_native_id(&RoomId::new("P2"), "native-1"),
+        None
+    );
+
+    let ignored = bridge
+        .apply_delivery_update(
+            key,
+            DeliverOutcome::Sent {
+                native_id: "late-native".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(ignored.status, DeliveryStatus::Failed);
+    assert_eq!(ignored.native_id, None);
+    let report = bridge
+        .flush_outbox(|_, _| panic!("failed delivery must not retry"))
+        .unwrap();
+    assert_eq!(report.attempted, 0);
+
+    let unknown = bridge
+        .apply_delivery_update(
+            ccb_proto::message::DeliveryKey {
+                message_id: MessageId::new("missing"),
+                target_room_id: RoomId::new("P2"),
+            },
+            DeliverOutcome::Unknown { error: None },
+        )
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::TargetNotFound);
+}
+
+#[test]
 fn delivery_dedup_key_holds_at_store_level() {
     let mut repo = MemoryRepository::new();
     let mut delivery = ccb_proto::message::Delivery {

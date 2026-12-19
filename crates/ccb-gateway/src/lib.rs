@@ -7,7 +7,7 @@ mod adapter_process;
 
 use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_core::bridge::Bridge;
-use ccb_core::repository::ApprovalAuditStore;
+use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_extension::approval::new_approval_handle_with_store;
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
@@ -25,6 +25,7 @@ use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{AdapterToHost, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
+use ccb_proto::message::DeliveryKey;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
@@ -490,6 +491,49 @@ impl Gateway {
                         eprintln!(
                             "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
                         );
+                    }
+                    AdapterEvent::Message(AdapterToHost::DeliveryUpdate {
+                        message_id,
+                        target_room_id,
+                        outcome,
+                    }) => {
+                        let owned = self
+                            .runtime
+                            .bridge()
+                            .repository()
+                            .get_room(&target_room_id)
+                            .is_some_and(|room| room.adapter_id.as_str() == adapter_id.as_str());
+                        if !owned {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} sent delivery update for room {target_room_id} it does not own"
+                            );
+                            continue;
+                        }
+                        let key = DeliveryKey {
+                            message_id,
+                            target_room_id,
+                        };
+                        match self
+                            .runtime
+                            .bridge_mut()
+                            .apply_delivery_update(key, outcome)
+                        {
+                            Ok(delivery) => eprintln!(
+                                "ccb-gateway: delivery {} -> {} status {:?}{}",
+                                delivery.message_id,
+                                delivery.target_room_id,
+                                delivery.status,
+                                delivery
+                                    .error
+                                    .as_deref()
+                                    .map(|error| format!(": {error}"))
+                                    .unwrap_or_default()
+                            ),
+                            Err(error) => eprintln!(
+                                "ccb-gateway: delivery update failed: {:?} {}",
+                                error.code, error.message
+                            ),
+                        }
                     }
                     AdapterEvent::Error(error) => {
                         eprintln!("ccb-gateway: adapter {adapter_id}: {error}");

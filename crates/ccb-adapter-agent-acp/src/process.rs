@@ -9,7 +9,7 @@ use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, SenderBinding, WireResult,
 };
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
-use ccb_proto::port::DeliverOutcome;
+use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use ccb_proto::room::Room;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -176,7 +176,15 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
             message: message.to_string(),
         });
     });
-    let adapter = AcpAgentAdapter::start_with_log(adapter_config, session_store, log);
+    let update_writer = writer.clone();
+    let update = Arc::new(move |request: &DeliverRequest, outcome: DeliverOutcome| {
+        let _ = update_writer.send(&AdapterToHost::DeliveryUpdate {
+            message_id: request.message_id.clone(),
+            target_room_id: request.target_room_id.clone(),
+            outcome,
+        });
+    });
+    let adapter = AcpAgentAdapter::start_with_events(adapter_config, session_store, log, update);
 
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());

@@ -3,7 +3,7 @@
 //! 适配器作为独立子进程运行，不链接进 `ccb`。启动后第一条有效消息必须是
 //! `register`；之后双方可双向发送 `ingest` / `deliver` / 结果 / 日志。
 
-use crate::ids::{AdapterId, RoomId, SenderId};
+use crate::ids::{AdapterId, MessageId, RoomId, SenderId};
 use crate::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,11 @@ pub enum AdapterToHost {
     DeliverResult {
         request_id: u64,
         result: WireResult<DeliverOutcome>,
+    },
+    DeliveryUpdate {
+        message_id: MessageId,
+        target_room_id: RoomId,
+        outcome: DeliverOutcome,
     },
     Log {
         message: String,

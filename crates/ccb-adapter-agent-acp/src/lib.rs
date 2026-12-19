@@ -13,7 +13,7 @@ pub use acp::{
     AcpConnection, AcpError, InitializeInfo, McpServerSpec, PROTOCOL_VERSION, PermissionPolicy,
     SessionConfigOption, SessionConfigOptionKind, SessionConfigValue, SessionInfo, SessionModes,
 };
-pub use adapter::{AcpAgentAdapter, AgentAdapterConfig, render_delivery};
+pub use adapter::{AcpAgentAdapter, AgentAdapterConfig, DeliveryUpdateSink, render_delivery};
 pub use mcp::{McpBackend, McpServer};
 pub use remote::RemoteMcpBackend;
 pub use session::{

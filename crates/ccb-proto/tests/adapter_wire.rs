@@ -75,6 +75,16 @@ fn adapter_wire_messages_round_trip() {
     };
     assert_eq!(roundtrip(&deliver_result), deliver_result);
 
+    let delivery_update = AdapterToHost::DeliveryUpdate {
+        message_id: MessageId::new("msg-1"),
+        target_room_id: RoomId::new("fixture:room/2"),
+        outcome: DeliverOutcome::Failed {
+            error: "background session/load failed".into(),
+            retryable: false,
+        },
+    };
+    assert_eq!(roundtrip(&delivery_update), delivery_update);
+
     let error = HostToAdapter::IngestResult {
         request_id: 3,
         result: WireResult::Err {
@@ -96,6 +106,17 @@ fn adapter_wire_is_tagged_and_versioned() {
     })
     .unwrap();
     assert_eq!(value, json!({"type": "log", "message": "ready"}));
+
+    let update = serde_json::to_value(AdapterToHost::DeliveryUpdate {
+        message_id: MessageId::new("msg-1"),
+        target_room_id: RoomId::new("fixture:room/2"),
+        outcome: DeliverOutcome::Unknown {
+            error: Some("ack lost".into()),
+        },
+    })
+    .unwrap();
+    assert_eq!(update["type"], "delivery_update");
+    assert_eq!(update["outcome"]["status"], "unknown");
 
     let value = serde_json::to_value(HostToAdapter::Shutdown).unwrap();
     assert_eq!(value, json!({"type": "shutdown"}));

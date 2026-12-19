@@ -97,6 +97,11 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 请求并返回 `DeliverResult`。适配器进程自行负责平台连接、房间标识与自有状态存储；
 网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
 
+适配器返回 `DeliverResult::Sent` 后若后台执行失败（例如 ACP 会话加载或 prompt 失败），
+可再发送 `delivery_update`（带 `message_id`、`target_room_id` 与 `DeliverOutcome`）。
+网关校验目标房间归属后把投递状态更新为 `failed` 或 `unknown` 并保留错误信息，
+不会自动重试已进入终态的失败投递；不发送 `delivery_update` 的适配器保持原有同步结果行为。
+
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
   `--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入

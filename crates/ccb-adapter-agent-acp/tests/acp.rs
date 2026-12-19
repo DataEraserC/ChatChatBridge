@@ -689,6 +689,59 @@ fn agent_adapter_applies_persisted_config_after_resume() {
 }
 
 #[test]
+fn background_session_load_failure_reports_delivery_update() {
+    let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
+    let store = session_store_with_id("missing-session");
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![fake, "--load-fails".into()],
+    );
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    let (tx, rx) = mpsc::channel();
+    let adapter = AcpAgentAdapter::start_with_events(
+        config,
+        store,
+        Arc::new(|_| {}),
+        Arc::new(move |request, outcome| {
+            let _ = tx.send((
+                request.message_id.clone(),
+                request.target_room_id.clone(),
+                outcome,
+            ));
+        }),
+    );
+    let outcome = adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-update"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!("SESSION:"),
+    });
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "m-update".into()
+        }
+    );
+    let (message_id, target_room_id, update) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("background failure should emit a delivery update");
+    assert_eq!(message_id, MessageId::new("m-update"));
+    assert_eq!(target_room_id, RoomId::new("agent:doubao/room-1"));
+    match update {
+        DeliverOutcome::Failed { error, retryable } => {
+            assert!(!retryable);
+            assert!(error.contains("session/load"), "{error}");
+        }
+        other => panic!("expected Failed update, got {other:?}"),
+    }
+    adapter.shutdown();
+}
+
+#[test]
 fn unrecoverable_session_load_failure_marks_broken_without_new_session() {
     let fake = env!("CARGO_BIN_EXE_ccb-fake-acp").to_string();
     let store = session_store_with_id("missing-session");

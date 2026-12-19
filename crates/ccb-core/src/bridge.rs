@@ -3,7 +3,7 @@ use crate::error::CoreError;
 use crate::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
-use ccb_proto::message::{Delivery, DeliveryStatus, Message};
+use ccb_proto::message::{Delivery, DeliveryKey, DeliveryStatus, Message};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use serde_json::Value;
@@ -16,6 +16,65 @@ pub struct FlushReport {
     pub unknown: usize,
     /// 仍为 Pending、下次可重试（可重试失败或端口可重试错误）。
     pub pending_retry: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryEffect {
+    Sent,
+    Failed,
+    Pending,
+    Unknown,
+}
+
+fn apply_delivery_outcome<R: Repository>(
+    repo: &R,
+    delivery: &mut Delivery,
+    outcome: DeliverOutcome,
+) -> DeliveryEffect {
+    match outcome {
+        DeliverOutcome::Sent { native_id } => {
+            let error = if native_id.trim().is_empty() {
+                Some("adapter returned Sent with empty native_id".to_string())
+            } else {
+                repo.delivery_by_native_id(&delivery.target_room_id, &native_id)
+                    .filter(|existing| existing != &delivery.key())
+                    .map(|existing| {
+                        format!(
+                            "adapter returned duplicate native_id {native_id} in {} (already used by {})",
+                            delivery.target_room_id, existing.message_id
+                        )
+                    })
+            };
+            if let Some(error) = error {
+                delivery.status = DeliveryStatus::Failed;
+                delivery.native_id = None;
+                delivery.error = Some(error);
+                DeliveryEffect::Failed
+            } else {
+                delivery.status = DeliveryStatus::Sent;
+                delivery.native_id = Some(native_id);
+                delivery.error = None;
+                DeliveryEffect::Sent
+            }
+        }
+        DeliverOutcome::Failed { error, retryable } => {
+            delivery.native_id = None;
+            delivery.error = Some(error);
+            if retryable {
+                delivery.status = DeliveryStatus::Pending;
+                DeliveryEffect::Pending
+            } else {
+                delivery.status = DeliveryStatus::Failed;
+                DeliveryEffect::Failed
+            }
+        }
+        DeliverOutcome::Unknown { error } => {
+            delivery.status = DeliveryStatus::Unknown;
+            delivery.native_id = None;
+            delivery.error = error;
+            DeliveryEffect::Unknown
+        }
+    }
 }
 
 pub struct Bridge<R: Repository> {
@@ -353,47 +412,12 @@ impl<R: Repository> Bridge<R> {
             report.attempted += 1;
 
             match deliver(&room.adapter_id, request) {
-                Ok(DeliverOutcome::Sent { native_id }) => {
-                    let error = if native_id.trim().is_empty() {
-                        Some("adapter returned Sent with empty native_id".to_string())
-                    } else {
-                        self.repo
-                            .delivery_by_native_id(&delivery.target_room_id, &native_id)
-                            .filter(|existing| existing != &delivery.key())
-                            .map(|existing| {
-                                format!(
-                                    "adapter returned duplicate native_id {native_id} in {} (already used by {})",
-                                    delivery.target_room_id, existing.message_id
-                                )
-                            })
-                    };
-                    if let Some(error) = error {
-                        delivery.status = DeliveryStatus::Failed;
-                        delivery.native_id = None;
-                        delivery.error = Some(error);
-                        report.failed += 1;
-                    } else {
-                        delivery.status = DeliveryStatus::Sent;
-                        delivery.native_id = Some(native_id);
-                        delivery.error = None;
-                        report.sent += 1;
-                    }
-                }
-                Ok(DeliverOutcome::Failed { error, retryable }) => {
-                    delivery.error = Some(error);
-                    if retryable {
-                        delivery.status = DeliveryStatus::Pending;
-                        report.pending_retry += 1;
-                    } else {
-                        delivery.status = DeliveryStatus::Failed;
-                        report.failed += 1;
-                    }
-                }
-                Ok(DeliverOutcome::Unknown { error }) => {
-                    delivery.status = DeliveryStatus::Unknown;
-                    delivery.error = error;
-                    report.unknown += 1;
-                }
+                Ok(outcome) => match apply_delivery_outcome(&self.repo, &mut delivery, outcome) {
+                    DeliveryEffect::Sent => report.sent += 1,
+                    DeliveryEffect::Failed => report.failed += 1,
+                    DeliveryEffect::Pending => report.pending_retry += 1,
+                    DeliveryEffect::Unknown => report.unknown += 1,
+                },
                 Err(port_error) => {
                     delivery.error = Some(port_error.message);
                     if port_error.retryable {
@@ -409,5 +433,29 @@ impl<R: Repository> Bridge<R> {
         }
 
         Ok(report)
+    }
+
+    /// 适配器在 `DeliverResult::Sent` 后异步报告后台执行结果（如 ACP 会话恢复失败）。
+    /// 已为 `Failed` 终态的投递不接受迟到更新。
+    pub fn apply_delivery_update(
+        &mut self,
+        key: DeliveryKey,
+        outcome: DeliverOutcome,
+    ) -> Result<Delivery, CoreError> {
+        let Some(mut delivery) = self.repo.get_delivery(&key) else {
+            return Err(CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!(
+                    "unknown delivery {} -> {}",
+                    key.message_id, key.target_room_id
+                ),
+            ));
+        };
+        if delivery.status == DeliveryStatus::Failed {
+            return Ok(delivery);
+        }
+        apply_delivery_outcome(&self.repo, &mut delivery, outcome);
+        self.repo.put_delivery(delivery.clone());
+        Ok(delivery)
     }
 }

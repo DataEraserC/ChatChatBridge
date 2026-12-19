@@ -1,6 +1,7 @@
-use ccb_core::repository::ApprovalAuditStore;
+use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_extension::bootstrap::BootstrapConfig;
 use ccb_gateway::{Gateway, GatewayConfig};
+use ccb_proto::message::DeliveryStatus;
 use ccb_store::SqliteStore;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -474,6 +475,96 @@ mode = "wide"
     gateway.shutdown();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&capture_path);
+}
+
+#[test]
+fn external_adapter_background_failure_updates_delivery_status() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-fixture-update-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-fixture-update"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--text", "hello update",
+    "--background-failure"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let delivery = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Some(delivery) = gateway
+            .runtime()
+            .bridge()
+            .repository()
+            .all_deliveries()
+            .into_iter()
+            .find(|delivery| delivery.status == DeliveryStatus::Failed)
+        {
+            break delivery;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background delivery failure update"
+        );
+    };
+    assert_eq!(delivery.target_room_id.as_str(), "fixture:room/2");
+    assert_eq!(delivery.native_id, None);
+    assert!(
+        delivery
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("fixture background failure")),
+        "{delivery:?}"
+    );
+    assert!(
+        gateway
+            .runtime()
+            .bridge()
+            .repository()
+            .all_deliveries()
+            .iter()
+            .all(|delivery| delivery.status != DeliveryStatus::Pending),
+        "failed background delivery must not be retried"
+    );
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
 }
 
 #[test]

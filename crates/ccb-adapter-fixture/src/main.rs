@@ -16,6 +16,7 @@ struct Args {
     text: String,
     capture: Option<String>,
     register_version: u32,
+    background_failure: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -26,6 +27,7 @@ fn parse_args() -> Result<Args, String> {
     let mut text = "hello".to_string();
     let mut capture = None;
     let mut register_version = ADAPTER_WIRE_VERSION;
+    let mut background_failure = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -45,6 +47,7 @@ fn parse_args() -> Result<Args, String> {
             "--sender-id" => sender_id = next()?,
             "--text" => text = next()?,
             "--capture" => capture = Some(next()?),
+            "--background-failure" => background_failure = true,
             "--register-version" => {
                 register_version = next()?
                     .parse::<u32>()
@@ -67,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
         text,
         capture,
         register_version,
+        background_failure,
     })
 }
 
@@ -171,6 +175,20 @@ fn run() -> Result<(), String> {
                     },
                 )
                 .map_err(|error| format!("send deliver result: {error}"))?;
+                if args.background_failure {
+                    send(
+                        &mut writer,
+                        &AdapterToHost::DeliveryUpdate {
+                            message_id: request.message_id,
+                            target_room_id: request.target_room_id,
+                            outcome: DeliverOutcome::Failed {
+                                error: "fixture background failure".into(),
+                                retryable: false,
+                            },
+                        },
+                    )
+                    .map_err(|error| format!("send delivery update: {error}"))?;
+                }
             }
             HostToAdapter::IngestResult { .. } => {}
             HostToAdapter::Shutdown => break,

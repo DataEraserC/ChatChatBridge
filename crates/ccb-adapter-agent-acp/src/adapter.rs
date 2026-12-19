@@ -68,12 +68,15 @@ pub fn render_delivery(content: &Value) -> String {
     content.to_string()
 }
 
+pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
+
 struct WorkerState {
     config: AgentAdapterConfig,
     store: SharedAgentSessionStore,
     connection: Option<AcpConnection>,
     session_id: Option<String>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
+    update: DeliveryUpdateSink,
 }
 
 impl WorkerState {
@@ -409,7 +412,7 @@ pub struct AcpAgentAdapter {
 
 impl AcpAgentAdapter {
     pub fn start(config: AgentAdapterConfig, store: SharedAgentSessionStore) -> Self {
-        Self::start_with_log(config, store, Arc::new(|_| {}))
+        Self::start_with_events(config, store, Arc::new(|_| {}), Arc::new(|_, _| {}))
     }
 
     pub fn start_with_log(
@@ -417,8 +420,17 @@ impl AcpAgentAdapter {
         store: SharedAgentSessionStore,
         log: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Self {
+        Self::start_with_events(config, store, log, Arc::new(|_, _| {}))
+    }
+
+    pub fn start_with_events(
+        config: AgentAdapterConfig,
+        store: SharedAgentSessionStore,
+        log: Arc<dyn Fn(&str) + Send + Sync>,
+        update: DeliveryUpdateSink,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let join = std::thread::spawn(move || worker(config, store, rx, log));
+        let join = std::thread::spawn(move || worker(config, store, rx, log, update));
         Self {
             tx: Some(tx),
             join: Some(join),
@@ -466,6 +478,7 @@ fn worker(
     store: SharedAgentSessionStore,
     rx: Receiver<DeliverRequest>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
+    update: DeliveryUpdateSink,
 ) {
     let mut state = WorkerState {
         config,
@@ -473,6 +486,7 @@ fn worker(
         connection: None,
         session_id: None,
         log,
+        update,
     };
     while let Ok(request) = rx.recv() {
         match state.run_delivery(&request) {
@@ -485,10 +499,15 @@ fn worker(
                 }
             }
             Err(error) => {
-                (state.log)(&format!(
-                    "acp prompt for {} failed: {error}",
-                    request.message_id
-                ));
+                let message = format!("acp prompt for {} failed: {error}", request.message_id);
+                (state.log)(&message);
+                (state.update)(
+                    &request,
+                    DeliverOutcome::Failed {
+                        error: message,
+                        retryable: false,
+                    },
+                );
             }
         }
     }
