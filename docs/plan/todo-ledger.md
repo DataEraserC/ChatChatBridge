@@ -1,0 +1,30 @@
+# CCB 待办台账
+
+更新：2026-12-20
+
+状态说明：`pending` 可排期 / `hold` 需求或设计未明确，先不做 / `drop` 不再做 / `done` 已完成。
+所有标为 `未实现` 的条目都只是提案或待办，不是当前已有行为。
+
+## 当前待办
+
+| ID | 状态 | 条目 | 说明与下一步 |
+| --- | --- | --- | --- |
+| T1 | done | 插件指令能力与 `/approve` 迁移 | 已实现 manifest `command` 能力与 `commands`（`pattern`/`handler`）、`InvokeCommand` / `InvokeCommandResult` 协议、`RemoteCommandHandler` 与 `Reply`/`Approve`/`Reject` 宿主动作；网关不再硬编码 `/approve`，改由插件 manifest 声明并注册。真实链路 `/approve` 验证归入 T10。 |
+| T2 | hold | **未实现**：插件 `Alert` / `ConfigPage` 能力 | 已在 `PluginCapability` 留枚举值，尚无协议行为、宿主实现与需求细节。 |
+| T3 | pending | **未实现**：插件与外部适配器进程监督 | 当前不自动重启插件或适配器；需要健康检查、崩溃重启、退避与热重启策略。 |
+| T4 | hold | **未实现**：官方权限插件与 P5 | 当前仓库没有可用的官方权限插件；`permission.mode = "plugin"` 需要外部已配置插件。后续补官方插件、`RoomMember`、控制面、strict allowlist 初始化和安全加固。 |
+| T5 | done | 审批与审计持久化 | 审批状态快照与审计日志已持久化到 core SQLite；重启后恢复 pending 并按原签发时间计算 TTL，已用/已拒/已过期/已失效票据保持终态，待执行队列不复活；`req-N` 与 `audit-N` 编号接续。 |
+| T6 | hold | **未实现**：ACP 会话配置在线管理 | 当前修改会话 mode / config options 需等下一次新建或恢复才生效；需要在线控制接口，并跟踪 Agent 的 `current_mode_update` / `config_option_update`。 |
+| T7 | pending | **未实现**：投递可靠性加固 | 强化 `Sent` 时非空且唯一的 `native_id` 约束；设计 `Unknown` 投递的对账/恢复；评估适配器重启后的连接与投递恢复。 |
+| T8 | hold | **未实现**：发送者资料快照、头像去重与 `/get_avatar` | 入站消息携带可选发送者资料快照，持久化版本并按内容去重头像，提供 `/get_avatar` 查询历史投递来源资料；不采用 hook 插件方案。 |
+| T9 | hold | **未实现**：Discord 适配器呈现示例 | 用于验证每条消息可独立设置昵称/头像的适配器呈现能力，确保 core 不需要平台分支。 |
+| T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
+
+## 最近已验证
+
+- 真实链路 `测试账号 OneBot 入站 → ccb-gateway → 真实 ACP Agent → MCP ccb:send → 桥接账号 OneBot 出站` 已通过（2026-12-18）。
+- 真实 ACP 会话重启 `session/load` 续接已通过，同一 `session_id` 被加载；同时修复了重启后消息 ID 复用冲突（提交 `1b02f2a`）。
+- 真实链路插件声明 `/approve`、Agent 知票号并回传、插件权限判定与批准后动作执行已通过（2026-12-19）。
+- 审批与审计持久化已由 store 往返、extension 恢复/过期/重放/存储失败回滚、网关审计落盘与重启加载测试覆盖（2026-12-19）。
+- 真实链路 ACP `session/load` 失败（`-32002 Resource not found`）会把会话标为 `broken`、保留原 `session_id` 并显式报错；后续投递持续报错且不静默新建，删除该 `room_id` 记录后重新投递会 `session/new` 并恢复 Agent 回合（2026-12-20）。
+- 真实链路 `/reject <ticket_id>` 已单独验证：插件拒绝 `ccb:dispatch`、Agent 知票号并回传、测试账号发 `/reject` 后桥接账号回复 `rejected approval-ticket-N`，票据持久化为 `rejected`，原动作未执行，后续 `/approve` 同一票据返回 `ApprovalRejected`（2026-12-20）。
