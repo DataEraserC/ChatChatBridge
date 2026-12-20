@@ -101,6 +101,10 @@ impl SqliteStore {
                  seq INTEGER PRIMARY KEY AUTOINCREMENT,
                  id TEXT NOT NULL UNIQUE,
                  data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS runtime_config (
+                 key TEXT PRIMARY KEY,
+                 data TEXT NOT NULL
              );",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
@@ -111,6 +115,47 @@ impl SqliteStore {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().expect("sqlite store poisoned")
+    }
+
+    pub fn get_runtime_config(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.lock()
+            .query_row(
+                "SELECT data FROM runtime_config WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("get runtime config", error))
+    }
+
+    pub fn set_runtime_config(&self, key: &str, data: &str) -> Result<(), StoreError> {
+        self.lock()
+            .execute(
+                "INSERT INTO runtime_config(key, data) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET data = excluded.data",
+                params![key, data],
+            )
+            .map_err(|error| db_error("set runtime config", error))?;
+        Ok(())
+    }
+
+    /// 清空房间与合并房间拓扑（保留历史消息、投影与投递记录），供 managed 模式启动全量重同步。
+    pub fn clear_topology(&mut self) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError("sqlite store poisoned".into()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| db_error("begin clear topology transaction", error))?;
+        tx.execute("DELETE FROM room_memberships", [])
+            .map_err(|error| db_error("clear room_memberships", error))?;
+        tx.execute("DELETE FROM merged_rooms", [])
+            .map_err(|error| db_error("clear merged_rooms", error))?;
+        tx.execute("DELETE FROM rooms", [])
+            .map_err(|error| db_error("clear rooms", error))?;
+        tx.commit()
+            .map_err(|error| db_error("commit clear topology transaction", error))
     }
 }
 

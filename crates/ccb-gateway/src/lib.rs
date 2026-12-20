@@ -9,7 +9,7 @@ use adapter_process::{AdapterEvent, ExternalAdapter};
 use ccb_core::bridge::Bridge;
 use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_extension::approval::new_approval_handle_with_store;
-use ccb_extension::bootstrap::{BootstrapConfig, PermissionMode};
+use ccb_extension::bootstrap::{BootstrapConfig, PermissionConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
 use ccb_extension::commands::{CommandEngine, CommandOutcome};
 use ccb_extension::journal::AuditJournal;
@@ -31,7 +31,7 @@ use ccb_proto::port::PortError;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,11 +39,21 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigMode {
+    #[default]
+    Managed,
+    Mutable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     #[serde(default = "default_bridge_id")]
     pub bridge_id: String,
+    #[serde(default)]
+    pub config_mode: ConfigMode,
     #[serde(default)]
     pub rooms: Vec<RoomConfig>,
     #[serde(default)]
@@ -82,6 +92,7 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             bridge_id: default_bridge_id(),
+            config_mode: ConfigMode::default(),
             rooms: Vec::new(),
             merged_rooms: Vec::new(),
             adapters: Vec::new(),
@@ -94,7 +105,7 @@ impl Default for GatewayConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomConfig {
     pub id: String,
@@ -103,7 +114,7 @@ pub struct RoomConfig {
     pub capabilities: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergedRoomConfig {
     pub id: String,
@@ -116,7 +127,7 @@ impl GatewayConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterProcessConfig {
     pub adapter_id: String,
@@ -133,7 +144,7 @@ pub struct AdapterProcessConfig {
     pub deliver_timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     pub plugin_id: String,
@@ -205,21 +216,103 @@ pub struct Gateway {
     last_flush: Instant,
 }
 
+fn resolve_runtime_configs(
+    store: &mut SqliteStore,
+    config: &GatewayConfig,
+    bootstrap: &BootstrapConfig,
+) -> Result<(GatewayConfig, BootstrapConfig, bool), String> {
+    match config.config_mode {
+        ConfigMode::Managed => {
+            store
+                .clear_topology()
+                .map_err(|error| format!("clear topology in managed mode: {error}"))?;
+            let gateway_json = serde_json::to_string(config)
+                .map_err(|error| format!("serialize gateway config: {error}"))?;
+            let permission_json = serde_json::to_string(&bootstrap.permission)
+                .map_err(|error| format!("serialize permission config: {error}"))?;
+            store
+                .set_runtime_config("gateway", &gateway_json)
+                .map_err(|error| format!("persist gateway config: {error}"))?;
+            store
+                .set_runtime_config("permission", &permission_json)
+                .map_err(|error| format!("persist permission config: {error}"))?;
+            Ok((config.clone(), bootstrap.clone(), true))
+        }
+        ConfigMode::Mutable => {
+            let (effective_config, apply_topology) = match store
+                .get_runtime_config("gateway")
+                .map_err(|error| format!("load gateway config: {error}"))?
+            {
+                Some(raw) => {
+                    let mut stored: GatewayConfig = serde_json::from_str(&raw)
+                        .map_err(|error| format!("decode stored gateway config: {error}"))?;
+                    stored.database_path = config.database_path.clone();
+                    stored.config_mode = config.config_mode;
+                    (stored, false)
+                }
+                None => {
+                    let gateway_json = serde_json::to_string(config)
+                        .map_err(|error| format!("serialize gateway config: {error}"))?;
+                    store
+                        .set_runtime_config("gateway", &gateway_json)
+                        .map_err(|error| format!("persist gateway config: {error}"))?;
+                    (config.clone(), true)
+                }
+            };
+            let effective_bootstrap = match store
+                .get_runtime_config("permission")
+                .map_err(|error| format!("load permission config: {error}"))?
+            {
+                Some(raw) => {
+                    let permission: PermissionConfig = serde_json::from_str(&raw)
+                        .map_err(|error| format!("decode stored permission config: {error}"))?;
+                    let loaded = BootstrapConfig { permission };
+                    loaded
+                        .validate()
+                        .map_err(|error| format!("invalid stored permission config: {error}"))?;
+                    loaded
+                }
+                None => {
+                    let permission_json = serde_json::to_string(&bootstrap.permission)
+                        .map_err(|error| format!("serialize permission config: {error}"))?;
+                    store
+                        .set_runtime_config("permission", &permission_json)
+                        .map_err(|error| format!("persist permission config: {error}"))?;
+                    bootstrap.clone()
+                }
+            };
+            Ok((effective_config, effective_bootstrap, apply_topology))
+        }
+    }
+}
+
 impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
-        let store = SqliteStore::open(&config.database_path)
+        let mut store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
+        let (config, bootstrap, apply_topology) =
+            resolve_runtime_configs(&mut store, &config, bootstrap)?;
+        let bootstrap = &bootstrap;
         let state_store: Arc<dyn ApprovalAuditStore> = Arc::new(store.clone());
         let mut bridge = Bridge::new(config.bridge_id.clone(), store);
         let mut registered_rooms: BTreeMap<String, String> = BTreeMap::new();
         for room in &config.rooms {
-            let mut built = Room::new(
-                RoomId::new(room.id.clone()),
-                AdapterId::new(room.adapter_id.clone()),
-            );
-            built.capabilities = room.capabilities.clone();
-            bridge.register_room(built);
-            registered_rooms.insert(room.id.clone(), room.adapter_id.clone());
+            if apply_topology {
+                let mut built = Room::new(
+                    RoomId::new(room.id.clone()),
+                    AdapterId::new(room.adapter_id.clone()),
+                );
+                built.capabilities = room.capabilities.clone();
+                bridge.register_room(built);
+                registered_rooms.insert(room.id.clone(), room.adapter_id.clone());
+            } else if let Some(existing) =
+                bridge.repository().get_room(&RoomId::new(room.id.clone()))
+            {
+                registered_rooms.insert(
+                    existing.id.as_str().to_string(),
+                    existing.adapter_id.as_str().to_string(),
+                );
+            }
         }
 
         let listen = config
@@ -305,15 +398,17 @@ impl Gateway {
                 },
             );
         }
-        for merged in &config.merged_rooms {
-            let merged_id = MergedRoomId::new(merged.id.clone());
-            bridge.register_merged_room(MergedRoom {
-                id: merged_id.clone(),
-            });
-            for room_id in &merged.rooms {
-                bridge
-                    .link_room(merged_id.clone(), RoomId::new(room_id.clone()))
-                    .map_err(|e| format!("merged room {}: {}", merged.id, e.message))?;
+        if apply_topology {
+            for merged in &config.merged_rooms {
+                let merged_id = MergedRoomId::new(merged.id.clone());
+                bridge.register_merged_room(MergedRoom {
+                    id: merged_id.clone(),
+                });
+                for room_id in &merged.rooms {
+                    bridge
+                        .link_room(merged_id.clone(), RoomId::new(room_id.clone()))
+                        .map_err(|e| format!("merged room {}: {}", merged.id, e.message))?;
+                }
             }
         }
 
@@ -1327,6 +1422,176 @@ rooms = ["P1", "P2"]
         assert_eq!(forbidden["ok"], false);
         assert_eq!(forbidden["code"], "forbidden");
 
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn managed_mode_replaces_db_config_and_topology_on_restart() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ccb-gateway-managed-{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        let initial_config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-initial"
+config_mode = "managed"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "R1"
+adapter_id = "a1"
+
+[[rooms]]
+id = "R2"
+adapter_id = "a2"
+
+[[merged_rooms]]
+id = "M1"
+rooms = ["R1", "R2"]
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let initial_bootstrap = BootstrapConfig::from_toml_str(
+            "[permission]\nmode = \"strict\"\nstrict = { allowlist = [\"s\"] }\n",
+        )
+        .unwrap();
+        let gateway = Gateway::new(initial_config, &initial_bootstrap).unwrap();
+        gateway.shutdown();
+
+        let updated_config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-updated"
+config_mode = "managed"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "R1"
+adapter_id = "a1"
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let updated_bootstrap = BootstrapConfig::from_toml_str(
+            "[permission]\nmode = \"strict\"\nstrict = { allowlist = [\"r\"] }\n",
+        )
+        .unwrap();
+        let gateway = Gateway::new(updated_config, &updated_bootstrap).unwrap();
+        assert_eq!(gateway.runtime().bridge().bridge_id(), "bridge-updated");
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .get_room(&RoomId::new("R2"))
+                .is_none()
+        );
+        assert!(
+            !gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .merged_room_exists(&MergedRoomId::new("M1"))
+        );
+        assert!(
+            gateway
+                .runtime()
+                .bus()
+                .permissions()
+                .config()
+                .strict
+                .allowlist
+                .contains("r")
+        );
+        assert!(
+            !gateway
+                .runtime()
+                .bus()
+                .permissions()
+                .config()
+                .strict
+                .allowlist
+                .contains("s")
+        );
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn mutable_mode_preserves_db_config_and_topology_across_restarts() {
+        let db_path = std::env::temp_dir().join(format!(
+            "ccb-gateway-mutable-{}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+
+        let initial_config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-seed"
+config_mode = "mutable"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "R1"
+adapter_id = "a1"
+
+[[merged_rooms]]
+id = "M1"
+rooms = ["R1"]
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let initial_bootstrap = BootstrapConfig::from_toml_str(
+            "[permission]\nmode = \"strict\"\nstrict = { allowlist = [\"s\"] }\n",
+        )
+        .unwrap();
+        let gateway = Gateway::new(initial_config, &initial_bootstrap).unwrap();
+        gateway.shutdown();
+
+        let different_config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-ignored"
+config_mode = "mutable"
+database_path = "{db_path}"
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let different_bootstrap = BootstrapConfig::from_toml_str(
+            "[permission]\nmode = \"strict\"\nstrict = { allowlist = [\"r\"] }\n",
+        )
+        .unwrap();
+        let gateway = Gateway::new(different_config, &different_bootstrap).unwrap();
+        assert_eq!(gateway.runtime().bridge().bridge_id(), "bridge-seed");
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .get_room(&RoomId::new("R1"))
+                .is_some()
+        );
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .merged_room_exists(&MergedRoomId::new("M1"))
+        );
+        assert!(
+            gateway
+                .runtime()
+                .bus()
+                .permissions()
+                .config()
+                .strict
+                .allowlist
+                .contains("s")
+        );
         gateway.shutdown();
         let _ = std::fs::remove_file(&db_path);
     }
