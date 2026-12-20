@@ -22,7 +22,8 @@ args = [
   "--adapter-id", "qq",
   "--account", "qq",
   "--url", "ws://127.0.0.1:<onebot-ws-port>/",
-  "--rooms", "qq:group/<group-id>"
+  "--rooms", "qq:group/<group-id>",
+  "--state-db", "/opt/ccb/state/onebot.sqlite3"
 ]
 env = { CCB_ONEBOT_TOKEN = "<onebot-token>" }
 startup_timeout_secs = 5

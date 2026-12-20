@@ -85,6 +85,15 @@ fn adapter_wire_messages_round_trip() {
     };
     assert_eq!(roundtrip(&delivery_update), delivery_update);
 
+    let skipped_update = AdapterToHost::DeliveryUpdate {
+        message_id: MessageId::new("msg-1"),
+        target_room_id: RoomId::new("fixture:room/2"),
+        outcome: DeliverOutcome::Skipped {
+            reason: "room policy mention_all_only".into(),
+        },
+    };
+    assert_eq!(roundtrip(&skipped_update), skipped_update);
+
     let error = HostToAdapter::IngestResult {
         request_id: 3,
         result: WireResult::Err {

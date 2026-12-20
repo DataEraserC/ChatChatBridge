@@ -49,12 +49,14 @@ pub struct DeliverRequest {
 }
 
 /// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。
+/// `Skipped` 表示目标适配器按自身策略明确未呈现/触发，必须带上原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeliverOutcome {
     Sent { native_id: String },
     Failed { error: String, retryable: bool },
     Unknown { error: Option<String> },
+    Skipped { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

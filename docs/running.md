@@ -49,8 +49,9 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 
 核心状态（房间、消息、投影、投递）以及审批快照、审计日志持久化在 `database_path`
 指向的 SQLite 数据库里，默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 ACP Agent
-适配器持久化在它自己配置的 `session_db_path`（默认 `state/agent_sessions.sqlite3`）。
-两个库物理分离、各自维护 schema，目录不存在时启动会自动创建。
+适配器持久化在它自己配置的 `session_db_path`（默认 `state/agent_sessions.sqlite3`）；
+OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（建议如
+`state/onebot.sqlite3`）。这些数据库物理分离、各自维护 schema，目录不存在时启动会自动创建。
 
 审批与审计的恢复语义：
 
@@ -100,13 +101,18 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 
 适配器返回 `DeliverResult::Sent` 后若后台执行失败（例如 ACP 会话加载或 prompt 失败），
 可再发送 `delivery_update`（带 `message_id`、`target_room_id` 与 `DeliverOutcome`）。
-网关校验目标房间归属后把投递状态更新为 `failed` 或 `unknown` 并保留错误信息，
-不会自动重试已进入终态的失败投递；不发送 `delivery_update` 的适配器保持原有同步结果行为。
+网关校验目标房间归属后把投递状态更新为 `failed`、`unknown` 或 `skipped` 并保留错误/跳过原因，
+不会自动重试已进入终态的投递；不发送 `delivery_update` 的适配器保持原有同步结果行为。
 `unknown` 表示适配器无法确认消息是否已经送出（可能已送达也可能没有）；迟到确认仍可通过
 `delivery_update` 纠正为 `sent` 或 `failed`，但网关默认不自动重试。确认需要重发某条
 `unknown` 投递时，可调用内置工具 `ccb:retry_delivery`，参数为 `message_id` 与
 `target_room_id`；该工具只允许把 `unknown` 重新入队为 `pending`，其他状态返回冲突，
 调用照常经过权限判定与审计。
+
+`DeliverOutcome::Skipped`（`DeliveryStatus::Skipped`，带 `skip_reason`）表示目标适配器按
+自身策略明确未呈现/触发，不是发送失败。core 仍保存所有规范消息、MergedRoom 投影和投递记录；
+`skipped` 是终态：迟到 `sent`/`failed` 更新会被忽略，不自动重试，`ccb:retry_delivery` 返回冲突。
+适配器也可以在后台通过 `delivery_update` 把已回 `Sent` 的投递纠正为 `Skipped`。
 
 网关会监督外部适配器进程：检测到进程退出后按退避策略自动重启（初始 500ms，
 每次失败翻倍，上限 10s；重启成功后重置）。重启后的适配器必须重新注册，且房间集合
@@ -119,9 +125,22 @@ OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示
 
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
-  `--send-timeout-ms <ms>`，令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入
-  （不要把真实 token 写进仓库）。它注册的房间必须使用 `<account>:` 前缀，
-  例如 `qq:group/<group-id>`。
+  `--state-db <path>`（可选，适配器自有 SQLite 投递策略库）、`--send-timeout-ms <ms>`，
+  令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
+  它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
+  配置 `--state-db` 后可用同一二进制管理按目标房间生效的投递策略（默认 `all`）：
+
+  ```bash
+  ./target/debug/ccb-adapter-onebot --state-db state/onebot.sqlite3 \
+    --set-policy qq:group/<group-id>=mention_all_only
+  ./target/debug/ccb-adapter-onebot --state-db state/onebot.sqlite3 \
+    --get-policy qq:group/<group-id>
+  ```
+
+  策略保存在适配器 SQLite 的 `onebot_delivery_policies` 表，投递时实时读取，修改后无需重启
+  适配器进程。`mention_all_only` 只允许规范内容含 `@全体` 段
+  （`{"type":"at","all":true}`，或 `target` 为 `all`）的消息；其余消息在建立连接/发送前
+  直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
 - ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
   一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
 
@@ -265,8 +284,8 @@ ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
    ccb-gateway: mcp call ccb:send from <agent-room-id>/<sender-id> ok=true
    ```
 
-   若投递失败或结果未知，才会另外打印
-   `ccb-gateway: flush sent=<n> failed=<n> unknown=<n> pending_retry=<n>`。
+   若有失败、结果未知或被跳过的投递，才会另外打印
+   `ccb-gateway: flush sent=<n> failed=<n> unknown=<n> skipped=<n> pending_retry=<n>`。
 
 3. 用 OneBot HTTP API（如 `get_group_msg_history`）或群客户端确认桥接账号已发出目标消息。
 4. 测试命令与审批时，可发送 `/approve <ticket-id>` 等指令；该拦截器需由已配置插件
@@ -274,7 +293,9 @@ ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
    审批票据只在 `permission.mode = "plugin"` 下产生。
 
 仓库自带的无外部依赖端到端测试用假 OneBot WebSocket 与假 ACP Agent 覆盖同一条链路：
-`ccb-adapter-onebot` 与 `ccb-adapter-agent-acp` 都以独立子进程运行：
+`ccb-adapter-onebot` 与 `ccb-adapter-agent-acp` 都以独立子进程运行；其中
+`onebot_mention_all_policy_skips_ordinary_and_delivers_at_all` 覆盖目标房间
+`mention_all_only` 策略下普通消息记 `Skipped`、`@全体` 消息正常 `Sent` 的完整链路：
 
 ```bash
 cargo test --offline -p ccb-gateway

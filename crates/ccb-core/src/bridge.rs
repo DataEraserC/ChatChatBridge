@@ -14,6 +14,7 @@ pub struct FlushReport {
     pub sent: usize,
     pub failed: usize,
     pub unknown: usize,
+    pub skipped: usize,
     /// 仍为 Pending、下次可重试（可重试失败或端口可重试错误）。
     pub pending_retry: usize,
 }
@@ -24,6 +25,7 @@ enum DeliveryEffect {
     Failed,
     Pending,
     Unknown,
+    Skipped,
 }
 
 fn apply_delivery_outcome<R: Repository>(
@@ -49,17 +51,20 @@ fn apply_delivery_outcome<R: Repository>(
                 delivery.status = DeliveryStatus::Failed;
                 delivery.native_id = None;
                 delivery.error = Some(error);
+                delivery.skip_reason = None;
                 DeliveryEffect::Failed
             } else {
                 delivery.status = DeliveryStatus::Sent;
                 delivery.native_id = Some(native_id);
                 delivery.error = None;
+                delivery.skip_reason = None;
                 DeliveryEffect::Sent
             }
         }
         DeliverOutcome::Failed { error, retryable } => {
             delivery.native_id = None;
             delivery.error = Some(error);
+            delivery.skip_reason = None;
             if retryable {
                 delivery.status = DeliveryStatus::Pending;
                 DeliveryEffect::Pending
@@ -72,7 +77,15 @@ fn apply_delivery_outcome<R: Repository>(
             delivery.status = DeliveryStatus::Unknown;
             delivery.native_id = None;
             delivery.error = error;
+            delivery.skip_reason = None;
             DeliveryEffect::Unknown
+        }
+        DeliverOutcome::Skipped { reason } => {
+            delivery.status = DeliveryStatus::Skipped;
+            delivery.native_id = None;
+            delivery.error = None;
+            delivery.skip_reason = Some(reason);
+            DeliveryEffect::Skipped
         }
     }
 }
@@ -202,6 +215,7 @@ impl<R: Repository> Bridge<R> {
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
+                skip_reason: None,
             };
             self.repo.insert_delivery(delivery);
         }
@@ -265,6 +279,7 @@ impl<R: Repository> Bridge<R> {
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
+                skip_reason: None,
             };
             self.repo.insert_delivery(delivery);
         }
@@ -318,6 +333,7 @@ impl<R: Repository> Bridge<R> {
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
+                skip_reason: None,
             };
             self.repo.insert_delivery(delivery);
         }
@@ -417,9 +433,12 @@ impl<R: Repository> Bridge<R> {
                     DeliveryEffect::Failed => report.failed += 1,
                     DeliveryEffect::Pending => report.pending_retry += 1,
                     DeliveryEffect::Unknown => report.unknown += 1,
+                    DeliveryEffect::Skipped => report.skipped += 1,
                 },
                 Err(port_error) => {
+                    delivery.native_id = None;
                     delivery.error = Some(port_error.message);
+                    delivery.skip_reason = None;
                     if port_error.retryable {
                         delivery.status = DeliveryStatus::Pending;
                         report.pending_retry += 1;
@@ -436,7 +455,7 @@ impl<R: Repository> Bridge<R> {
     }
 
     /// 适配器在 `DeliverResult::Sent` 后异步报告后台执行结果（如 ACP 会话恢复失败）。
-    /// 已为 `Failed` 终态的投递不接受迟到更新。
+    /// 已为 `Failed` / `Skipped` 终态的投递不接受迟到更新。
     pub fn apply_delivery_update(
         &mut self,
         key: DeliveryKey,
@@ -451,7 +470,10 @@ impl<R: Repository> Bridge<R> {
                 ),
             ));
         };
-        if delivery.status == DeliveryStatus::Failed {
+        if matches!(
+            delivery.status,
+            DeliveryStatus::Failed | DeliveryStatus::Skipped
+        ) {
             return Ok(delivery);
         }
         apply_delivery_outcome(&self.repo, &mut delivery, outcome);
@@ -483,6 +505,7 @@ impl<R: Repository> Bridge<R> {
         delivery.status = DeliveryStatus::Pending;
         delivery.native_id = None;
         delivery.error = None;
+        delivery.skip_reason = None;
         self.repo.put_delivery(delivery.clone());
         Ok(delivery)
     }

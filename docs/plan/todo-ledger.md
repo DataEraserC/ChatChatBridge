@@ -19,6 +19,7 @@
 | T8 | hold | **未实现**：发送者资料快照、头像去重与 `/get_avatar` | 入站消息携带可选发送者资料快照，持久化版本并按内容去重头像，提供 `/get_avatar` 查询历史投递来源资料；不采用 hook 插件方案。 |
 | T9 | hold | **未实现**：Discord 适配器呈现示例 | 用于验证每条消息可独立设置昵称/头像的适配器呈现能力，确保 core 不需要平台分支。 |
 | T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
+| T11 | done | 跳过投递状态与适配器投递策略 | 新增终态 `DeliverOutcome::Skipped` / `DeliveryStatus::Skipped`（`skip_reason`）并跨 proto/core/store/gateway 与 `delivery_update` 持久化；core 保留规范消息、投影与投递记录且不自动重试。OneBot 适配器新增自有 SQLite 策略库与 `--state-db` / `--set-policy` / `--get-policy` 管理入口；`mention_all_only` 仅放行含规范 `@全体` 段的消息，其余在发送前回报 `Skipped`。 |
 
 ## 最近已验证
 
@@ -28,4 +29,7 @@
 - 审批与审计持久化已由 store 往返、extension 恢复/过期/重放/存储失败回滚、网关审计落盘与重启加载测试覆盖（2026-12-19）。
 - 真实链路 ACP `session/load` 失败（`-32002 Resource not found`）会把会话标为 `broken`、保留原 `session_id` 并显式报错；后续投递持续报错且不静默新建，删除该 `room_id` 记录后重新投递会 `session/new` 并恢复 Agent 回合（2026-12-20）。
 - 真实链路 `/reject <ticket_id>` 已单独验证：插件拒绝 `ccb:dispatch`、Agent 知票号并回传、测试账号发 `/reject` 后桥接账号回复 `rejected approval-ticket-N`，票据持久化为 `rejected`，原动作未执行，后续 `/approve` 同一票据返回 `ApprovalRejected`（2026-12-20）。
+- 跳过投递与 `@全体` 策略已通过单元、适配器进程与完整网关链路测试：
+  `Skipped` 落盘并在重开数据库后保留，普通消息在 `mention_all_only` 目标房间记录
+  `Skipped` 且适配器不发出任何 OneBot 动作，随后 `@全体` 消息正常 `Sent` 并保留规范消息与投影（2026-12-20）。
 - 真实链路 ACP 会话配置在线管理已验证：`multi-instance doubao-cli 1 doubao acp serve` 声明 `modes` 与 `_permissions`/`model`/`effort` 配置项，在线 `set_config`/`set_mode` 生效并收到服务端 `current_mode_update` / `config_option_update`，期望配置持久化到适配器 SQLite，重启 `session/load` 后续接同一 `session_id` 并重放偏离的期望配置，非法值与未知选项显式报错且不修改持久化期望值（2026-12-20）。

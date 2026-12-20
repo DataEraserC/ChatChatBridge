@@ -42,6 +42,7 @@ name = "ccb-adapter-onebot"
 version = "0.1.0"
 dependencies = [
  "ccb-proto",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

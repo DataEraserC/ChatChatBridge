@@ -69,6 +69,7 @@ fn repository_roundtrip_survives_reopen() {
             status: DeliveryStatus::Pending,
             native_id: None,
             error: None,
+            skip_reason: None,
         };
         assert!(store.insert_delivery(delivery.clone()));
         let mut sent = delivery;
@@ -169,6 +170,7 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
+        skip_reason: None,
     };
     let key = delivery.key();
     assert!(store.insert_delivery(delivery.clone()));
@@ -204,6 +206,35 @@ fn legacy_delivery_rows_with_rendered_content_still_load() {
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
     assert_eq!(deliveries[0].native_id.as_deref(), Some("out-1"));
+    assert_eq!(deliveries[0].skip_reason, None);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn skipped_delivery_status_and_reason_survive_reopen() {
+    let path = temp_db_path("skipped-delivery");
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        let delivery = Delivery {
+            message_id: MessageId::new("m1"),
+            target_room_id: RoomId::new("qq:group/2"),
+            status: DeliveryStatus::Skipped,
+            native_id: None,
+            error: None,
+            skip_reason: Some("room policy mention_all_only".into()),
+        };
+        assert!(store.insert_delivery(delivery));
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    let deliveries = store.all_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, DeliveryStatus::Skipped);
+    assert_eq!(
+        deliveries[0].skip_reason.as_deref(),
+        Some("room policy mention_all_only")
+    );
+    assert_eq!(deliveries[0].native_id, None);
+    assert_eq!(deliveries[0].error, None);
     let _ = std::fs::remove_file(&path);
 }
 

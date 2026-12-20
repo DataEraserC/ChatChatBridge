@@ -4,6 +4,7 @@ use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -161,17 +162,26 @@ struct ChildIo {
 
 impl ChildIo {
     fn spawn(url: &str) -> Self {
+        Self::spawn_with_state_db(url, None)
+    }
+
+    fn spawn_with_state_db(url: &str, state_db: Option<&Path>) -> Self {
+        let mut args = vec![
+            "--adapter-id".to_string(),
+            "qq-test".to_string(),
+            "--account".to_string(),
+            "qq".to_string(),
+            "--url".to_string(),
+            url.to_string(),
+            "--rooms".to_string(),
+            "qq:group/123,qq:private/42".to_string(),
+        ];
+        if let Some(path) = state_db {
+            args.push("--state-db".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
         let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-onebot"))
-            .args([
-                "--adapter-id",
-                "qq-test",
-                "--account",
-                "qq",
-                "--url",
-                url,
-                "--rooms",
-                "qq:group/123,qq:private/42",
-            ])
+            .args(args)
             .env("CCB_ONEBOT_TOKEN", "secret-token")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -348,4 +358,233 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
     let status = io.child.wait().unwrap();
     assert!(status.success());
     server.join().unwrap();
+}
+
+fn temp_state_db(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "ccb-onebot-policy-{label}-{}-{}.sqlite3",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+fn run_policy_cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ccb-adapter-onebot"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn policy_cli_persists_room_policy() {
+    let state_db = temp_state_db("cli");
+    let db_arg = state_db.to_string_lossy().into_owned();
+
+    let set = run_policy_cli(&[
+        "--state-db",
+        &db_arg,
+        "--set-policy",
+        "qq:group/123=mention_all_only",
+    ]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&set.stdout).trim(),
+        "qq:group/123=mention_all_only"
+    );
+
+    let get = run_policy_cli(&["--state-db", &db_arg, "--get-policy", "qq:group/123"]);
+    assert!(
+        get.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&get.stdout).trim(),
+        "mention_all_only"
+    );
+
+    let default = run_policy_cli(&["--state-db", &db_arg, "--get-policy", "qq:private/42"]);
+    assert!(default.status.success());
+    assert_eq!(String::from_utf8_lossy(&default.stdout).trim(), "all");
+
+    let bad = run_policy_cli(&[
+        "--state-db",
+        &db_arg,
+        "--set-policy",
+        "qq:group/123=everyone",
+    ]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unsupported delivery policy \"everyone\""),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let _ = std::fs::remove_file(&state_db);
+}
+
+#[test]
+fn mention_all_policy_skips_without_send_and_allows_at_all() {
+    let state_db = temp_state_db("process");
+    let db_arg = state_db.to_string_lossy().into_owned();
+    let set = run_policy_cli(&[
+        "--state-db",
+        &db_arg,
+        "--set-policy",
+        "qq:group/123=mention_all_only",
+    ]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (action_tx, action_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        let key = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap();
+        let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        server_send_text(
+            &mut stream,
+            &json!({
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 123,
+                "user_id": 456,
+                "self_id": 999,
+                "message_id": 77,
+                "message": [
+                    {"type": "at", "data": {"qq": "all"}},
+                    {"type": "text", "data": {"text": " notice"}}
+                ]
+            })
+            .to_string(),
+        );
+        let action: Value = serde_json::from_str(&server_read_text(&mut stream)).unwrap();
+        let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9002}});
+        if let Some(echo) = action.get("echo") {
+            reply["echo"] = echo.clone();
+        }
+        server_send_text(&mut stream, &reply.to_string());
+        let _ = action_tx.send(action);
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let mut io = ChildIo::spawn_with_state_db(&format!("ws://127.0.0.1:{port}/"), Some(&state_db));
+    match io.recv() {
+        AdapterToHost::Register { .. } => {}
+        other => panic!("expected register, got {other:?}"),
+    }
+    match io.recv() {
+        AdapterToHost::Ingest { envelope, .. } => {
+            assert_eq!(envelope.content["text"], " notice");
+            assert_eq!(
+                envelope.content["segments"],
+                json!([
+                    {"type": "at", "target": "", "all": true},
+                    {"type": "text", "text": " notice"}
+                ])
+            );
+        }
+        other => panic!("expected ingest, got {other:?}"),
+    }
+
+    io.send(&HostToAdapter::Deliver {
+        request_id: 10,
+        request: DeliverRequest {
+            message_id: MessageId::new("m1"),
+            target_room_id: RoomId::new("qq:group/123"),
+            origin_room_id: RoomId::new("qq:group/1"),
+            speaker: "u1".into(),
+            content: json!({
+                "text": "ordinary",
+                "segments": [{"type": "text", "text": "ordinary"}]
+            }),
+        },
+    });
+    match io.recv() {
+        AdapterToHost::DeliverResult { request_id, result } => {
+            assert_eq!(request_id, 10);
+            assert_eq!(
+                result,
+                WireResult::Ok {
+                    value: DeliverOutcome::Skipped {
+                        reason: "room policy mention_all_only: message does not mention @all"
+                            .into()
+                    }
+                }
+            );
+        }
+        other => panic!("expected deliver result, got {other:?}"),
+    }
+
+    io.send(&HostToAdapter::Deliver {
+        request_id: 11,
+        request: DeliverRequest {
+            message_id: MessageId::new("m2"),
+            target_room_id: RoomId::new("qq:group/123"),
+            origin_room_id: RoomId::new("qq:group/1"),
+            speaker: "u1".into(),
+            content: json!({
+                "text": " notice",
+                "segments": [
+                    {"type": "at", "target": "", "all": true},
+                    {"type": "text", "text": " notice"}
+                ]
+            }),
+        },
+    });
+    match io.recv() {
+        AdapterToHost::DeliverResult { request_id, result } => {
+            assert_eq!(request_id, 11);
+            assert_eq!(
+                result,
+                WireResult::Ok {
+                    value: DeliverOutcome::Sent {
+                        native_id: "9002".into()
+                    }
+                }
+            );
+        }
+        other => panic!("expected deliver result, got {other:?}"),
+    }
+
+    let action = action_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action["action"], "send_group_msg");
+    assert_eq!(action["params"]["group_id"], "123");
+    assert_eq!(
+        action["params"]["message"],
+        json!([
+            {"type": "at", "data": {"qq": "all"}},
+            {"type": "text", "data": {"text": "[qq:group/1/u1]  notice"}}
+        ])
+    );
+
+    io.send(&HostToAdapter::Shutdown);
+    let status = io.child.wait().unwrap();
+    assert!(status.success());
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&state_db);
 }

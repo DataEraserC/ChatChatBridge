@@ -309,6 +309,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
             sent: 1,
             failed: 0,
             unknown: 1,
+            skipped: 0,
             pending_retry: 1,
         }
     );
@@ -400,6 +401,7 @@ fn port_error_retryable_stays_pending_non_retryable_fails() {
             sent: 0,
             failed: 1,
             unknown: 0,
+            skipped: 0,
             pending_retry: 1,
         }
     );
@@ -442,6 +444,7 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
             sent: 0,
             failed: 2,
             unknown: 0,
+            skipped: 0,
             pending_retry: 0,
         }
     );
@@ -487,6 +490,7 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
             sent: 1,
             failed: 1,
             unknown: 0,
+            skipped: 0,
             pending_retry: 0,
         }
     );
@@ -697,6 +701,141 @@ fn retry_delivery_requeues_only_unknown_delivery() {
 }
 
 #[test]
+fn skipped_outcome_preserves_history_and_never_retries() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P0", "n1", "announce")).unwrap());
+
+    let report = bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Skipped {
+                reason: "room policy mention_all_only".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        report,
+        ccb_core::bridge::FlushReport {
+            attempted: 1,
+            sent: 0,
+            failed: 0,
+            unknown: 0,
+            skipped: 1,
+            pending_retry: 0,
+        }
+    );
+
+    assert_eq!(
+        bridge.repository().get_message(&msg).unwrap().content,
+        json!({"text": "announce"})
+    );
+    assert_eq!(
+        bridge
+            .repository()
+            .projections_for_message(&msg)
+            .iter()
+            .map(|projection| projection.seq)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    let deliveries = bridge.repository().all_deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, DeliveryStatus::Skipped);
+    assert_eq!(
+        deliveries[0].skip_reason.as_deref(),
+        Some("room policy mention_all_only")
+    );
+    assert_eq!(deliveries[0].native_id, None);
+    assert_eq!(deliveries[0].error, None);
+
+    assert_eq!(
+        bridge
+            .flush_outbox(|_, _| panic!("skipped delivery must not retry"))
+            .unwrap()
+            .attempted,
+        0
+    );
+    let conflict = bridge.retry_delivery(deliveries[0].key()).unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+}
+
+#[test]
+fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::Sent {
+                native_id: "queued-native".into(),
+            })
+        })
+        .unwrap();
+    let key = ccb_proto::message::DeliveryKey {
+        message_id: msg,
+        target_room_id: RoomId::new("P2"),
+    };
+
+    let updated = bridge
+        .apply_delivery_update(
+            key.clone(),
+            DeliverOutcome::Skipped {
+                reason: "only @all is broadcast".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.status, DeliveryStatus::Skipped);
+    assert_eq!(updated.native_id, None);
+    assert_eq!(updated.error, None);
+    assert_eq!(
+        updated.skip_reason.as_deref(),
+        Some("only @all is broadcast")
+    );
+    assert_eq!(
+        bridge
+            .repository()
+            .delivery_by_native_id(&RoomId::new("P2"), "queued-native"),
+        None
+    );
+
+    let ignored = bridge
+        .apply_delivery_update(
+            key.clone(),
+            DeliverOutcome::Sent {
+                native_id: "late-native".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(ignored.status, DeliveryStatus::Skipped);
+    assert_eq!(
+        ignored.skip_reason.as_deref(),
+        Some("only @all is broadcast")
+    );
+    assert_eq!(ignored.native_id, None);
+    assert_eq!(
+        bridge.retry_delivery(key).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        bridge
+            .flush_outbox(|_, _| panic!("skipped delivery must not retry"))
+            .unwrap()
+            .attempted,
+        0
+    );
+}
+
+#[test]
 fn delivery_dedup_key_holds_at_store_level() {
     let mut repo = MemoryRepository::new();
     let mut delivery = ccb_proto::message::Delivery {
@@ -705,6 +844,7 @@ fn delivery_dedup_key_holds_at_store_level() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
+        skip_reason: None,
     };
     assert!(repo.insert_delivery(delivery.clone()));
     delivery.native_id = Some("native-2".into());

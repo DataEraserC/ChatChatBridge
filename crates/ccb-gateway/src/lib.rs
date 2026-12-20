@@ -640,17 +640,23 @@ impl Gateway {
                             .bridge_mut()
                             .apply_delivery_update(key, outcome)
                         {
-                            Ok(delivery) => eprintln!(
-                                "ccb-gateway: delivery {} -> {} status {:?}{}",
-                                delivery.message_id,
-                                delivery.target_room_id,
-                                delivery.status,
-                                delivery
+                            Ok(delivery) => {
+                                let detail = delivery
                                     .error
                                     .as_deref()
                                     .map(|error| format!(": {error}"))
-                                    .unwrap_or_default()
-                            ),
+                                    .or_else(|| {
+                                        delivery
+                                            .skip_reason
+                                            .as_deref()
+                                            .map(|reason| format!(" (skipped: {reason})"))
+                                    })
+                                    .unwrap_or_default();
+                                eprintln!(
+                                    "ccb-gateway: delivery {} -> {} status {:?}{detail}",
+                                    delivery.message_id, delivery.target_room_id, delivery.status
+                                );
+                            }
                             Err(error) => eprintln!(
                                 "ccb-gateway: delivery update failed: {:?} {}",
                                 error.code, error.message
@@ -934,10 +940,16 @@ impl Gateway {
         });
         match result {
             Ok(report) => {
-                if report.attempted > 0 && (report.failed > 0 || report.unknown > 0) {
+                if report.attempted > 0
+                    && (report.failed > 0 || report.unknown > 0 || report.skipped > 0)
+                {
                     eprintln!(
-                        "ccb-gateway: flush sent={} failed={} unknown={} pending_retry={}",
-                        report.sent, report.failed, report.unknown, report.pending_retry
+                        "ccb-gateway: flush sent={} failed={} unknown={} skipped={} pending_retry={}",
+                        report.sent,
+                        report.failed,
+                        report.unknown,
+                        report.skipped,
+                        report.pending_retry
                     );
                 }
             }

@@ -1,6 +1,7 @@
 use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_extension::bootstrap::BootstrapConfig;
 use ccb_gateway::{Gateway, GatewayConfig};
+use ccb_proto::ids::RoomId;
 use ccb_proto::message::DeliveryStatus;
 use ccb_store::SqliteStore;
 use serde_json::{Value, json};
@@ -177,6 +178,10 @@ struct FakeOneBot {
 }
 
 fn fake_onebot(event: Value) -> FakeOneBot {
+    fake_onebot_events(vec![event])
+}
+
+fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
@@ -198,7 +203,9 @@ fn fake_onebot(event: Value) -> FakeOneBot {
         );
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
-        server_send_text(&mut stream, &event.to_string());
+        for event in &events {
+            server_send_text(&mut stream, &event.to_string());
+        }
         let text = server_read_text(&mut stream);
         let action: Value = serde_json::from_str(&text).unwrap();
         let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": "outbound-1"}});
@@ -1081,4 +1088,186 @@ mode = "wide"
     };
     assert!(error.contains("protocol version 999"), "{error}");
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn onebot_mention_all_policy_skips_ordinary_and_delivers_at_all() {
+    let onebot_bin = debug_binary("ccb-adapter-onebot");
+    let server = fake_onebot_events(vec![
+        json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 100,
+            "user_id": 456,
+            "self_id": 999,
+            "message_id": 101,
+            "message": [{"type": "text", "data": {"text": "ordinary"}}]
+        }),
+        json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 100,
+            "user_id": 456,
+            "self_id": 999,
+            "message_id": 102,
+            "message": [
+                {"type": "at", "data": {"qq": "all"}},
+                {"type": "text", "data": {"text": " notice"}}
+            ]
+        }),
+    ]);
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-policy-core-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let state_db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-policy-state-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let policy = std::process::Command::new(&onebot_bin)
+        .args([
+            "--state-db",
+            &state_db_path.to_string_lossy(),
+            "--set-policy",
+            "qq:group/200=mention_all_only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        policy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&policy.stderr)
+    );
+
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-policy"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[rooms]]
+id = "qq:group/100"
+adapter_id = "qq"
+
+[[rooms]]
+id = "qq:group/200"
+adapter_id = "qq"
+
+[[merged_rooms]]
+id = "M"
+rooms = ["qq:group/100", "qq:group/200"]
+
+[[adapters]]
+adapter_id = "qq"
+command = "{onebot_bin}"
+args = [
+    "--adapter-id", "qq",
+    "--account", "qq",
+    "--url", "{url}",
+    "--rooms", "qq:group/100,qq:group/200",
+    "--state-db", "{state_db}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+"#,
+        db_path = db_path.display(),
+        onebot_bin = onebot_bin,
+        url = server.url,
+        state_db = state_db_path.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str("[permission]\nmode = \"wide\"").unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let action = loop {
+        gateway.tick(Duration::from_millis(20)).unwrap();
+        match server.actions.try_recv() {
+            Ok(action) => break action,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("fake onebot closed without action"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for @all delivery action; deliveries={:?}",
+            gateway.runtime().bridge().repository().all_deliveries()
+        );
+    };
+    assert_eq!(action["action"], "send_group_msg");
+    assert_eq!(action["params"]["group_id"], "200");
+    assert_eq!(
+        action["params"]["message"],
+        json!([
+            {"type": "at", "data": {"qq": "all"}},
+            {"type": "text", "data": {"text": "[qq:group/100/456]  notice"}}
+        ])
+    );
+
+    let deliveries = loop {
+        gateway.tick(Duration::from_millis(20)).unwrap();
+        let deliveries = gateway.runtime().bridge().repository().all_deliveries();
+        if deliveries.len() == 2
+            && deliveries
+                .iter()
+                .all(|delivery| delivery.status != DeliveryStatus::Pending)
+        {
+            break deliveries;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for settled deliveries: {deliveries:?}"
+        );
+    };
+    let ordinary = deliveries
+        .iter()
+        .find(|delivery| delivery.skip_reason.is_some())
+        .unwrap_or_else(|| panic!("missing skipped delivery: {deliveries:?}"));
+    assert_eq!(ordinary.target_room_id.as_str(), "qq:group/200");
+    assert_eq!(ordinary.status, DeliveryStatus::Skipped);
+    assert_eq!(
+        ordinary.skip_reason.as_deref(),
+        Some("room policy mention_all_only: message does not mention @all")
+    );
+    assert_eq!(ordinary.native_id, None);
+    let mentioned = deliveries
+        .iter()
+        .find(|delivery| delivery.status == DeliveryStatus::Sent)
+        .unwrap_or_else(|| panic!("missing sent delivery: {deliveries:?}"));
+    assert_eq!(mentioned.target_room_id.as_str(), "qq:group/200");
+    assert_eq!(mentioned.native_id.as_deref(), Some("outbound-1"));
+    assert_eq!(mentioned.skip_reason, None);
+
+    let repo = gateway.runtime().bridge().repository();
+    let origin = RoomId::new("qq:group/100");
+    let ordinary_id = repo
+        .message_by_native(&origin, "101")
+        .expect("ordinary inbound message persisted");
+    let ordinary_message = repo.get_message(&ordinary_id).unwrap();
+    assert_eq!(ordinary_message.content["text"], "ordinary");
+    assert_eq!(repo.projections_for_message(&ordinary_id).len(), 1);
+    let mentioned_id = repo
+        .message_by_native(&origin, "102")
+        .expect("at-all inbound message persisted");
+    let mentioned_message = repo.get_message(&mentioned_id).unwrap();
+    assert_eq!(mentioned_message.content["text"], " notice");
+    assert_eq!(
+        mentioned_message.content["segments"],
+        json!([
+            {"type": "at", "target": "", "all": true},
+            {"type": "text", "text": " notice"}
+        ])
+    );
+    assert_eq!(repo.projections_for_message(&mentioned_id).len(), 1);
+
+    gateway.shutdown();
+    server.join.join().unwrap();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&state_db_path);
 }

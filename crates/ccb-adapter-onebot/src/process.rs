@@ -2,7 +2,8 @@
 //! 上报入站消息并执行投递。
 
 use crate::client::{OneBotClient, SEND_TIMEOUT};
-use crate::event::parse_event;
+use crate::event::{parse_event, send_action_for_room};
+use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
@@ -20,6 +21,7 @@ pub struct Config {
     pub url: String,
     pub token: Option<String>,
     pub rooms: Vec<String>,
+    pub state_db: Option<String>,
     pub send_timeout: Duration,
 }
 
@@ -33,6 +35,7 @@ impl Config {
         let mut account = "qq".to_string();
         let mut url: Option<String> = None;
         let mut rooms = Vec::new();
+        let mut state_db = None;
         let mut send_timeout_ms = SEND_TIMEOUT.as_millis() as u64;
         let mut args = args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
@@ -49,6 +52,7 @@ impl Config {
                         .map(str::to_string)
                         .collect();
                 }
+                "--state-db" => state_db = Some(next()?),
                 "--send-timeout-ms" => {
                     send_timeout_ms = next()?
                         .parse::<u64>()
@@ -63,6 +67,12 @@ impl Config {
         if account.is_empty() {
             return Err("--account must not be empty".into());
         }
+        if state_db
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err("--state-db must not be empty".into());
+        }
         let url = url.ok_or_else(|| "missing --url".to_string())?;
         let token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
@@ -73,9 +83,125 @@ impl Config {
             url,
             token,
             rooms,
+            state_db,
             send_timeout: Duration::from_millis(send_timeout_ms.max(1)),
         })
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum CliCommand {
+    Run(Config),
+    SetPolicy {
+        state_db: String,
+        room_id: String,
+        policy: DeliveryPolicy,
+    },
+    GetPolicy {
+        state_db: String,
+        room_id: String,
+    },
+}
+
+impl CliCommand {
+    pub fn parse<I, S>(args: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let args: Vec<String> = args.into_iter().map(Into::into).collect();
+        if args
+            .iter()
+            .any(|arg| arg == "--set-policy" || arg == "--get-policy")
+        {
+            return Self::parse_policy_command(args);
+        }
+        Config::parse(args).map(Self::Run)
+    }
+
+    fn parse_policy_command(args: Vec<String>) -> Result<Self, String> {
+        let mut state_db: Option<String> = None;
+        let mut set_policy: Option<String> = None;
+        let mut get_policy: Option<String> = None;
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
+            match arg.as_str() {
+                "--state-db" => state_db = Some(next()?),
+                "--set-policy" => {
+                    if set_policy.is_some() || get_policy.is_some() {
+                        return Err("use exactly one of --set-policy or --get-policy".into());
+                    }
+                    set_policy = Some(next()?);
+                }
+                "--get-policy" => {
+                    if set_policy.is_some() || get_policy.is_some() {
+                        return Err("use exactly one of --set-policy or --get-policy".into());
+                    }
+                    get_policy = Some(next()?);
+                }
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        let state_db = state_db
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| "missing --state-db".to_string())?;
+        if let Some(value) = set_policy {
+            let (room_id, policy) = value.split_once('=').ok_or_else(|| {
+                format!("invalid --set-policy {value:?}; expected <room_id>=<policy>")
+            })?;
+            let room_id = room_id.trim();
+            validate_room_id(room_id)?;
+            let policy = policy.trim().parse::<DeliveryPolicy>()?;
+            return Ok(Self::SetPolicy {
+                state_db,
+                room_id: room_id.to_string(),
+                policy,
+            });
+        }
+        if let Some(room_id) = get_policy {
+            let room_id = room_id.trim();
+            validate_room_id(room_id)?;
+            return Ok(Self::GetPolicy {
+                state_db,
+                room_id: room_id.to_string(),
+            });
+        }
+        Err("missing --set-policy or --get-policy".into())
+    }
+
+    pub fn execute(self) -> Result<(), String> {
+        match self {
+            Self::Run(config) => run(config),
+            Self::SetPolicy {
+                state_db,
+                room_id,
+                policy,
+            } => {
+                validate_room_id(&room_id)?;
+                let store = DeliveryPolicyStore::open(&state_db)?;
+                store.set_policy(&RoomId::new(room_id.clone()), policy)?;
+                println!("{room_id}={}", policy.as_str());
+                Ok(())
+            }
+            Self::GetPolicy { state_db, room_id } => {
+                validate_room_id(&room_id)?;
+                let store = DeliveryPolicyStore::open(&state_db)?;
+                let policy = store.policy_for(&RoomId::new(room_id))?;
+                println!("{}", policy.as_str());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn validate_room_id(room_id: &str) -> Result<(), String> {
+    if room_id.is_empty() {
+        return Err("room_id must not be empty".into());
+    }
+    send_action_for_room(&RoomId::new(room_id))
+        .map(|_| ())
+        .map_err(|error| format!("invalid room_id {room_id:?}: {error}"))
 }
 
 pub fn run(config: Config) -> Result<(), String> {
@@ -94,6 +220,11 @@ pub fn run(config: Config) -> Result<(), String> {
             Ok(Room::new(RoomId::new(room_id), adapter_id.clone()))
         })
         .collect::<Result<_, String>>()?;
+
+    let policy_store = match &config.state_db {
+        Some(path) => Some(DeliveryPolicyStore::open(path)?),
+        None => None,
+    };
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -143,6 +274,7 @@ pub fn run(config: Config) -> Result<(), String> {
         url: config.url,
         token: config.token,
         timeout: config.send_timeout,
+        policy: policy_store,
         client: None,
         next_connect: Instant::now(),
         last_connect_log: Instant::now() - Duration::from_secs(10),
@@ -245,6 +377,7 @@ struct Link {
     url: String,
     token: Option<String>,
     timeout: Duration,
+    policy: Option<DeliveryPolicyStore>,
     client: Option<OneBotClient>,
     next_connect: Instant,
     last_connect_log: Instant,
@@ -307,6 +440,20 @@ impl Link {
     }
 
     fn deliver(&mut self, request: DeliverRequest) -> Result<DeliverOutcome, PortError> {
+        if let Some(store) = &self.policy {
+            let policy = store
+                .policy_for(&request.target_room_id)
+                .map_err(|message| PortError {
+                    code: ErrorCode::Internal,
+                    message: format!("load delivery policy: {message}"),
+                    retryable: false,
+                })?;
+            if let Some(reason) = policy.skip_reason(&request.content) {
+                return Ok(DeliverOutcome::Skipped {
+                    reason: reason.to_string(),
+                });
+            }
+        }
         let timeout = self.timeout;
         let outcome = self.ensure_client()?.deliver(request, timeout);
         if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
@@ -339,6 +486,8 @@ mod tests {
             "ws://127.0.0.1:53021/",
             "--rooms",
             "qq2:group/1, qq2:private/2",
+            "--state-db",
+            "state/onebot.sqlite3",
             "--send-timeout-ms",
             "2500",
         ])
@@ -347,7 +496,41 @@ mod tests {
         assert_eq!(config.account, "qq2");
         assert_eq!(config.url, "ws://127.0.0.1:53021/");
         assert_eq!(config.rooms, ["qq2:group/1", "qq2:private/2"]);
+        assert_eq!(config.state_db.as_deref(), Some("state/onebot.sqlite3"));
         assert_eq!(config.send_timeout, Duration::from_millis(2500));
         assert!(Config::parse(["--adapter-id", "qq"]).is_err());
+    }
+
+    #[test]
+    fn parse_policy_management_command() {
+        match CliCommand::parse([
+            "--state-db",
+            "state/onebot.sqlite3",
+            "--set-policy",
+            "qq:group/123=mention_all_only",
+        ])
+        .unwrap()
+        {
+            CliCommand::SetPolicy {
+                state_db,
+                room_id,
+                policy,
+            } => {
+                assert_eq!(state_db, "state/onebot.sqlite3");
+                assert_eq!(room_id, "qq:group/123");
+                assert_eq!(policy, DeliveryPolicy::MentionAllOnly);
+            }
+            other => panic!("expected set policy, got {other:?}"),
+        }
+        assert!(
+            CliCommand::parse([
+                "--state-db",
+                "state/onebot.sqlite3",
+                "--set-policy",
+                "bad-room=mention_all_only",
+            ])
+            .is_err()
+        );
+        assert!(CliCommand::parse(["--set-policy", "qq:group/1=all"]).is_err());
     }
 }

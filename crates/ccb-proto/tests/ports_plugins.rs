@@ -122,6 +122,25 @@ fn deliver_outcome_distinguishes_sent_failed_unknown() {
         .unwrap(),
         DeliverOutcome::Unknown { error: None }
     );
+    assert_eq!(
+        serde_json::from_value::<DeliverOutcome>(
+            serde_json::to_value(DeliverOutcome::Skipped {
+                reason: "slow mode".into()
+            })
+            .unwrap()
+        )
+        .unwrap(),
+        DeliverOutcome::Skipped {
+            reason: "slow mode".into()
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(DeliverOutcome::Skipped {
+            reason: "slow mode".into()
+        })
+        .unwrap(),
+        json!({"status": "skipped", "reason": "slow mode"})
+    );
 }
 
 #[test]

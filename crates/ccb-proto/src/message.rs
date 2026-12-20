@@ -46,6 +46,8 @@ pub enum DeliveryStatus {
     Failed,
     /// 丢失确认（at-most-once 下的不确定态）。
     Unknown,
+    /// 目标适配器按自身策略明确未呈现/触发，不是发送失败。
+    Skipped,
 }
 
 /// 去重键 `(message_id, target_room_id)`。
@@ -64,6 +66,8 @@ pub struct Delivery {
     pub status: DeliveryStatus,
     pub native_id: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
 }
 
 impl Delivery {

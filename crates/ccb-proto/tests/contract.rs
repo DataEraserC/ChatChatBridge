@@ -95,6 +95,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
+        skip_reason: None,
     };
     let delivery_json = serde_json::to_value(&delivery).unwrap();
     assert!(delivery_json.get("rendered_content").is_none());
@@ -121,6 +122,7 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
         status: DeliveryStatus::Pending,
         native_id: None,
         error: None,
+        skip_reason: None,
     };
     let mut retried = base.clone();
     retried.status = DeliveryStatus::Sent;
@@ -142,6 +144,32 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
     let mut other_msg = base.clone();
     other_msg.message_id = MessageId::new("m2");
     assert_ne!(base.key(), other_msg.key());
+}
+
+#[test]
+fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
+    let delivery = Delivery {
+        message_id: MessageId::new("m1"),
+        target_room_id: RoomId::new("qq:2"),
+        status: DeliveryStatus::Skipped,
+        native_id: None,
+        error: None,
+        skip_reason: Some("only @all is broadcast".into()),
+    };
+    let value = serde_json::to_value(&delivery).unwrap();
+    assert_eq!(value["status"], "skipped");
+    assert_eq!(value["skip_reason"], "only @all is broadcast");
+    assert_eq!(serde_json::from_value::<Delivery>(value).unwrap(), delivery);
+
+    let legacy = serde_json::from_value::<Delivery>(json!({
+        "message_id": "m1",
+        "target_room_id": "qq:2",
+        "status": "pending",
+        "native_id": null,
+        "error": null
+    }))
+    .unwrap();
+    assert_eq!(legacy.skip_reason, None);
 }
 
 #[test]
@@ -347,6 +375,7 @@ fn all_contract_types_round_trip() {
         status: DeliveryStatus::Unknown,
         native_id: None,
         error: Some("ack lost".into()),
+        skip_reason: None,
     };
     let action = Action {
         id: ActionId::new("act-1"),
