@@ -146,6 +146,7 @@ fn parse_group_and_private_events() {
         "user_id": 42,
         "self_id": 999,
         "message_id": 1001,
+        "sender": {"nickname": "Alice", "card": "Alice Card"},
         "message": [
             {"type": "reply", "data": {"id": "999"}},
             {"type": "at", "data": {"qq": "999"}},
@@ -159,6 +160,14 @@ fn parse_group_and_private_events() {
     assert_eq!(parsed.envelope.reply_to_native_id.as_deref(), Some("999"));
     assert_eq!(parsed.envelope.content["text"], " /status hi");
     assert_eq!(parsed.envelope.content["segments"][1]["type"], "at");
+    assert_eq!(
+        parsed
+            .envelope
+            .sender_profile
+            .as_ref()
+            .and_then(|p| p.display_name()),
+        Some("Alice Card")
+    );
 
     let private = json!({
         "post_type": "message",
@@ -166,11 +175,31 @@ fn parse_group_and_private_events() {
         "user_id": 42,
         "self_id": 999,
         "message_id": 1002,
+        "sender": {"nickname": "Bob", "card": "Ignored Card"},
         "message": "hello [CQ:at,qq=999]world"
     });
     let parsed = parse_event(&private, "qq2").unwrap().unwrap();
     assert_eq!(parsed.envelope.room_id.as_str(), "qq2:private/42");
     assert_eq!(parsed.envelope.content["text"], "hello world");
+    let profile = parsed.envelope.sender_profile.expect("private profile");
+    assert_eq!(profile.nickname.as_deref(), Some("Bob"));
+    assert_eq!(profile.card, None);
+
+    let blank_card = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 12345,
+        "user_id": 42,
+        "self_id": 999,
+        "message_id": 1003,
+        "sender": {"nickname": "Alice", "card": "  "},
+        "message": "hello"
+    });
+    let parsed = parse_event(&blank_card, "qq2").unwrap().unwrap();
+    let profile = parsed.envelope.sender_profile.expect("group profile");
+    assert_eq!(profile.nickname.as_deref(), Some("Alice"));
+    assert_eq!(profile.card, None);
+    assert_eq!(profile.display_name(), Some("Alice"));
 
     // 心跳、自己发的消息都不算房间消息
     assert!(
@@ -246,6 +275,10 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
                 content: json!({"text": "hello group"}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
             },
             Duration::from_secs(2),
         )
@@ -276,6 +309,10 @@ fn pushed_event_is_queued_and_readable() {
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
                 content: json!({"text": "x"}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
             },
             Duration::from_secs(2),
         )
@@ -305,12 +342,52 @@ fn render_delivery_attributes_source_without_losing_segments() {
                 {"type": "text", "text": "hi"}
             ]
         }),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     };
     assert_eq!(
         render_delivery(&request).unwrap(),
         vec![
             json!({"type": "reply", "data": {"id": "9"}}),
             json!({"type": "text", "data": {"text": "[qq:group/1/u1] hi"}}),
+        ]
+    );
+
+    let named = DeliverRequest {
+        origin_room_name: Some("来源群".into()),
+        sender_name: Some("小明".into()),
+        ..request.clone()
+    };
+    assert_eq!(
+        render_delivery(&named).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hi"}}),
+        ]
+    );
+
+    let room_only = DeliverRequest {
+        origin_room_name: Some("来源群".into()),
+        ..request.clone()
+    };
+    assert_eq!(
+        render_delivery(&room_only).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/u1] hi"}}),
+        ]
+    );
+    let sender_only = DeliverRequest {
+        sender_name: Some("小明".into()),
+        ..request.clone()
+    };
+    assert_eq!(
+        render_delivery(&sender_only).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[qq:group/1/小明(u1)] hi"}}),
         ]
     );
 

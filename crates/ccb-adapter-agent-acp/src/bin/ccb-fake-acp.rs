@@ -214,13 +214,18 @@ fn main() {
                     .unwrap_or_default()
                     .to_string();
                 let text = prompt_text(&params);
-                let result = if text.starts_with("MODE:") {
+                let command_text = text
+                    .strip_prefix('[')
+                    .and_then(|rest| rest.split_once("] "))
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&text);
+                let result = if command_text.starts_with("MODE:") {
                     let mode = sessions
                         .get(&session_id)
                         .map(|state| state.mode.clone())
                         .unwrap_or_else(|| "none".into());
                     json!({"stopReason": format!("mode:{mode}")})
-                } else if text.starts_with("CONFIG:") {
+                } else if command_text.starts_with("CONFIG:") {
                     let summary = sessions
                         .get(&session_id)
                         .map(|state| {
@@ -231,7 +236,7 @@ fn main() {
                         })
                         .unwrap_or_else(|| "config:none".into());
                     json!({"stopReason": summary})
-                } else if let Some(mode) = text.strip_prefix("AUTO_MODE:") {
+                } else if let Some(mode) = command_text.strip_prefix("AUTO_MODE:") {
                     let mode = mode.trim().to_string();
                     let accepted = if let Some(state) = sessions.get_mut(&session_id) {
                         if mode == "default" || mode == "plan" {
@@ -262,7 +267,7 @@ fn main() {
                     } else {
                         json!({"stopReason": "auto-mode:error"})
                     }
-                } else if let Some(rest) = text.strip_prefix("AUTO_CONFIG:") {
+                } else if let Some(rest) = command_text.strip_prefix("AUTO_CONFIG:") {
                     let mut parts = rest.trim().splitn(2, ':');
                     let config_id = parts.next().unwrap_or_default();
                     let raw = parts.next().unwrap_or_default();
@@ -320,9 +325,9 @@ fn main() {
                     } else {
                         json!({"stopReason": "auto-config:error"})
                     }
-                } else if text.starts_with("SESSION:") {
+                } else if command_text.starts_with("SESSION:") {
                     json!({"stopReason": format!("session:{session_id}")})
-                } else if let Some(rest) = text.strip_prefix("PERMISSION:") {
+                } else if let Some(rest) = command_text.strip_prefix("PERMISSION:") {
                     let _ = rest;
                     next_request_id += 1;
                     let request_id = next_request_id;
@@ -348,7 +353,7 @@ fn main() {
                     .get(&session_id)
                     .and_then(|state| state.servers.first())
                 {
-                    let meta = call_mcp_tool(server, &text);
+                    let meta = call_mcp_tool(server, &command_text);
                     json!({"stopReason": "end_turn", "_meta": meta})
                 } else {
                     json!({"stopReason": "end_turn"})

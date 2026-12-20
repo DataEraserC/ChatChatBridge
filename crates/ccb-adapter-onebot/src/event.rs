@@ -2,6 +2,7 @@
 
 use ccb_proto::ids::{RoomId, SenderId};
 use ccb_proto::port::{DeliverRequest, InboundEnvelope};
+use ccb_proto::profile::SenderProfile;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +44,7 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
         .or_else(|| event.get("raw_message"))
         .unwrap_or(&Value::Null);
     let (content, reply_to_native_id) = content_from_onebot(message);
+    let sender_profile = sender_profile_from_event(event, message_type);
     Ok(Some(ParsedMessage {
         envelope: InboundEnvelope {
             room_id: RoomId::new(format!("{account}:{message_type}/{target}")),
@@ -51,8 +53,35 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
             content,
             reply_to_native_id,
             origin_bridge_id: None,
+            sender_profile,
         },
     }))
+}
+
+fn sender_profile_from_event(event: &Value, message_type: &str) -> Option<SenderProfile> {
+    let sender = event.get("sender")?;
+    let nickname = non_empty_string(sender.get("nickname"));
+    let card = if message_type == "group" {
+        non_empty_string(sender.get("card"))
+    } else {
+        None
+    };
+    if nickname.is_none() && card.is_none() {
+        return None;
+    }
+    Some(SenderProfile {
+        nickname,
+        card,
+        avatar: None,
+    })
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn id_string(value: Option<&Value>) -> String {
@@ -183,7 +212,12 @@ pub fn content_to_onebot(content: &Value) -> Result<Vec<Value>, String> {
 /// CCB 投递 → OneBot 消息段：在内容前加上逻辑来源归属。
 pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
     let mut segments = content_to_onebot(&request.content)?;
-    let attribution = format!("[{}/{}] ", request.origin_room_id, request.speaker);
+    let room = display_side(
+        request.origin_room_name.as_deref(),
+        request.origin_room_id.as_str(),
+    );
+    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
+    let attribution = format!("[{room}/{sender}] ");
     if let Some(segment) = segments
         .iter_mut()
         .find(|segment| segment.get("type").and_then(Value::as_str) == Some("text"))
@@ -199,6 +233,13 @@ pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
     }
     segments.insert(0, json!({"type": "text", "data": {"text": attribution}}));
     Ok(segments)
+}
+
+fn display_side(name: Option<&str>, id: &str) -> String {
+    match name.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(name) => format!("{name}({id})"),
+        None => id.to_string(),
+    }
 }
 
 fn neutral_segment_to_onebot(segment: &Value) -> Result<Value, String> {

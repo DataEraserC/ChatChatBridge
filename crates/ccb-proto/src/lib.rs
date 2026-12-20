@@ -19,5 +19,6 @@ pub mod permission;
 pub mod plugin;
 pub mod plugin_wire;
 pub mod port;
+pub mod profile;
 pub mod room;
 pub mod tool;

@@ -87,6 +87,7 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
         content: json!({"text": text}),
         reply_to_native_id: None,
         origin_bridge_id: None,
+        sender_profile: None,
     }
 }
 

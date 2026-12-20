@@ -59,6 +59,7 @@ fn process_registers_room_and_sender_then_shuts_down() {
             adapter_id,
             rooms,
             senders,
+            room_profiles: _,
         } => {
             assert_eq!(version, ADAPTER_WIRE_VERSION);
             assert_eq!(adapter_id.as_str(), "agent");

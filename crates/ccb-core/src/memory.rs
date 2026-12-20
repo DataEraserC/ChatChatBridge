@@ -3,8 +3,9 @@ use crate::query::{
     QueryScalar,
 };
 use crate::repository::{Repository, StoreError};
-use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
+use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
+use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +19,11 @@ pub struct MemoryRepository {
     projections: BTreeMap<MessageId, Vec<MessageProjection>>,
     projection_seq: BTreeMap<MergedRoomId, i64>,
     deliveries: BTreeMap<DeliveryKey, Delivery>,
+    avatar_blobs: BTreeMap<String, AvatarBlob>,
+    room_snapshots: BTreeMap<RoomSnapshotId, RoomSnapshot>,
+    latest_room_snapshots: BTreeMap<RoomId, RoomSnapshotId>,
+    sender_snapshots: BTreeMap<SenderSnapshotId, SenderSnapshot>,
+    latest_sender_snapshots: BTreeMap<(RoomId, SenderId), SenderSnapshotId>,
 }
 
 impl MemoryRepository {
@@ -151,6 +157,56 @@ impl Repository for MemoryRepository {
             .values()
             .find(|d| &d.target_room_id == room_id && d.native_id.as_deref() == Some(native_id))
             .map(Delivery::key)
+    }
+
+    fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool {
+        if self.avatar_blobs.contains_key(&blob.hash) {
+            return false;
+        }
+        self.avatar_blobs.insert(blob.hash.clone(), blob);
+        true
+    }
+
+    fn get_avatar_blob(&self, hash: &str) -> Option<AvatarBlob> {
+        self.avatar_blobs.get(hash).cloned()
+    }
+
+    fn put_room_snapshot(&mut self, snapshot: RoomSnapshot) {
+        let room_id = snapshot.room_id.clone();
+        let id = snapshot.id.clone();
+        self.room_snapshots.entry(id.clone()).or_insert(snapshot);
+        self.latest_room_snapshots.insert(room_id, id);
+    }
+
+    fn get_room_snapshot(&self, id: &RoomSnapshotId) -> Option<RoomSnapshot> {
+        self.room_snapshots.get(id).cloned()
+    }
+
+    fn latest_room_snapshot(&self, room_id: &RoomId) -> Option<RoomSnapshot> {
+        let id = self.latest_room_snapshots.get(room_id)?;
+        self.room_snapshots.get(id).cloned()
+    }
+
+    fn put_sender_snapshot(&mut self, snapshot: SenderSnapshot) {
+        let key = (snapshot.room_id.clone(), snapshot.sender_id.clone());
+        let id = snapshot.id.clone();
+        self.sender_snapshots.entry(id.clone()).or_insert(snapshot);
+        self.latest_sender_snapshots.insert(key, id);
+    }
+
+    fn get_sender_snapshot(&self, id: &SenderSnapshotId) -> Option<SenderSnapshot> {
+        self.sender_snapshots.get(id).cloned()
+    }
+
+    fn latest_sender_snapshot(
+        &self,
+        room_id: &RoomId,
+        sender_id: &SenderId,
+    ) -> Option<SenderSnapshot> {
+        let id = self
+            .latest_sender_snapshots
+            .get(&(room_id.clone(), sender_id.clone()))?;
+        self.sender_snapshots.get(id).cloned()
     }
 
     fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError> {

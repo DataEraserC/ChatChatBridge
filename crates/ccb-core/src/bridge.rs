@@ -1,11 +1,15 @@
 use crate::broadcast::{plan_broadcast, plan_reply_broadcast};
 use crate::error::CoreError;
+use crate::profile::{decode_avatar, normalize_name};
 use crate::query::{MessageQuery, MessageQueryResult};
 use crate::repository::Repository;
 use ccb_proto::error::ErrorCode;
-use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
+use ccb_proto::ids::{
+    AdapterId, MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId,
+};
 use ccb_proto::message::{Delivery, DeliveryKey, DeliveryStatus, Message};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::profile::{AvatarData, AvatarRef, RoomSnapshot, SenderProfile, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use serde_json::Value;
 
@@ -95,6 +99,7 @@ pub struct Bridge<R: Repository> {
     bridge_id: String,
     repo: R,
     next_id: u64,
+    next_snapshot_id: u64,
 }
 
 impl<R: Repository> Bridge<R> {
@@ -103,6 +108,7 @@ impl<R: Repository> Bridge<R> {
             bridge_id: bridge_id.into(),
             repo,
             next_id: 0,
+            next_snapshot_id: 0,
         }
     }
 
@@ -130,6 +136,145 @@ impl<R: Repository> Bridge<R> {
 
     pub fn register_room(&mut self, room: Room) {
         self.repo.upsert_room(room);
+    }
+    fn allocate_room_snapshot_id(&mut self) -> RoomSnapshotId {
+        loop {
+            self.next_snapshot_id += 1;
+            let candidate =
+                RoomSnapshotId::new(format!("{}-rs-{}", self.bridge_id, self.next_snapshot_id));
+            if self.repo.get_room_snapshot(&candidate).is_none() {
+                return candidate;
+            }
+        }
+    }
+
+    fn allocate_sender_snapshot_id(&mut self) -> SenderSnapshotId {
+        loop {
+            self.next_snapshot_id += 1;
+            let candidate =
+                SenderSnapshotId::new(format!("{}-ss-{}", self.bridge_id, self.next_snapshot_id));
+            if self.repo.get_sender_snapshot(&candidate).is_none() {
+                return candidate;
+            }
+        }
+    }
+
+    fn store_avatar(&mut self, avatar: Option<AvatarData>) -> Result<Option<AvatarRef>, CoreError> {
+        let Some(data) = avatar else {
+            return Ok(None);
+        };
+        let blob = decode_avatar(&data)
+            .map_err(|message| CoreError::new(ErrorCode::InvalidArgument, message))?;
+        let reference = AvatarRef {
+            hash: blob.hash.clone(),
+            media_type: blob.media_type.clone(),
+        };
+        self.repo.put_avatar_blob(blob);
+        Ok(Some(reference))
+    }
+
+    /// 应用适配器上报的完整房间展示资料；资料未变化时复用最新快照。
+    pub fn apply_room_profile(
+        &mut self,
+        room_id: &RoomId,
+        name: Option<String>,
+        avatar: Option<AvatarData>,
+    ) -> Result<RoomSnapshot, CoreError> {
+        let mut room = self.repo.get_room(room_id).ok_or_else(|| {
+            CoreError::new(ErrorCode::TargetNotFound, format!("unknown room {room_id}"))
+        })?;
+        let name = normalize_name(name);
+        let avatar = self.store_avatar(avatar)?;
+        let snapshot = match self.repo.latest_room_snapshot(room_id) {
+            Some(latest) if latest.name == name && latest.avatar == avatar => latest,
+            _ => {
+                let snapshot = RoomSnapshot {
+                    id: self.allocate_room_snapshot_id(),
+                    room_id: room_id.clone(),
+                    name: name.clone(),
+                    avatar: avatar.clone(),
+                };
+                self.repo.put_room_snapshot(snapshot.clone());
+                snapshot
+            }
+        };
+        room.name = name;
+        room.avatar = avatar;
+        self.repo.upsert_room(room);
+        Ok(snapshot)
+    }
+
+    /// 确保房间已有快照，使后续消息即使遇到资料缺失也固定引用一个历史值。
+    pub fn ensure_room_snapshot(&mut self, room_id: &RoomId) -> Result<RoomSnapshot, CoreError> {
+        if let Some(latest) = self.repo.latest_room_snapshot(room_id) {
+            return Ok(latest);
+        }
+        let room = self.repo.get_room(room_id).ok_or_else(|| {
+            CoreError::new(ErrorCode::TargetNotFound, format!("unknown room {room_id}"))
+        })?;
+        let snapshot = RoomSnapshot {
+            id: self.allocate_room_snapshot_id(),
+            room_id: room_id.clone(),
+            name: normalize_name(room.name),
+            avatar: room.avatar,
+        };
+        self.repo.put_room_snapshot(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// 应用发送者展示资料；资料未变化时复用最新快照。
+    pub fn apply_sender_profile(
+        &mut self,
+        room_id: &RoomId,
+        sender_id: &SenderId,
+        profile: SenderProfile,
+    ) -> Result<SenderSnapshot, CoreError> {
+        let nickname = normalize_name(profile.nickname);
+        let card = normalize_name(profile.card);
+        let avatar = self.store_avatar(profile.avatar)?;
+        let snapshot = match self.repo.latest_sender_snapshot(room_id, sender_id) {
+            Some(latest)
+                if latest.nickname == nickname
+                    && latest.card == card
+                    && latest.avatar == avatar =>
+            {
+                latest
+            }
+            _ => {
+                let snapshot = SenderSnapshot {
+                    id: self.allocate_sender_snapshot_id(),
+                    room_id: room_id.clone(),
+                    sender_id: sender_id.clone(),
+                    nickname,
+                    card,
+                    avatar,
+                };
+                self.repo.put_sender_snapshot(snapshot.clone());
+                snapshot
+            }
+        };
+        Ok(snapshot)
+    }
+
+    /// 确保发送者有快照；不覆盖已有资料。
+    pub fn ensure_sender_snapshot(
+        &mut self,
+        room_id: &RoomId,
+        sender_id: &SenderId,
+    ) -> Result<SenderSnapshot, CoreError> {
+        if let Some(latest) = self.repo.latest_sender_snapshot(room_id, sender_id) {
+            return Ok(latest);
+        }
+        let snapshot = SenderSnapshot {
+            id: self.allocate_sender_snapshot_id(),
+            room_id: room_id.clone(),
+            sender_id: sender_id.clone(),
+            nickname: None,
+            card: None,
+            avatar: None,
+        };
+        self.repo.put_sender_snapshot(snapshot.clone());
+        Ok(snapshot)
     }
 
     pub fn register_merged_room(&mut self, merged: MergedRoom) {
@@ -180,6 +325,11 @@ impl<R: Repository> Bridge<R> {
             .reply_to_native_id
             .as_deref()
             .and_then(|native| self.repo.message_by_native(&room.id, native));
+        let room_snapshot = self.ensure_room_snapshot(&room.id)?;
+        let sender_snapshot = match envelope.sender_profile.clone() {
+            Some(profile) => self.apply_sender_profile(&room.id, &envelope.sender_id, profile)?,
+            None => self.ensure_sender_snapshot(&room.id, &envelope.sender_id)?,
+        };
         let message = Message {
             id: message_id,
             origin_room_id: room.id.clone(),
@@ -188,6 +338,8 @@ impl<R: Repository> Bridge<R> {
             reply_to,
             origin_bridge_id: envelope.origin_bridge_id.clone(),
             native_message_id: Some(envelope.native_message_id),
+            origin_room_snapshot_id: Some(room_snapshot.id),
+            sender_snapshot_id: Some(sender_snapshot.id),
         };
         self.repo
             .insert_message(message.clone())
@@ -244,14 +396,20 @@ impl<R: Repository> Bridge<R> {
         })?;
 
         let message_id = self.allocate_message_id();
+        let speaker = speaker.into();
+        let room_snapshot = self.ensure_room_snapshot(&room.id)?;
+        let sender_snapshot =
+            self.ensure_sender_snapshot(&room.id, &SenderId::new(speaker.clone()))?;
         let message = Message {
             id: message_id,
             origin_room_id: room.id.clone(),
-            speaker: speaker.into(),
+            speaker,
             content,
             reply_to,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
+            origin_room_snapshot_id: Some(room_snapshot.id),
+            sender_snapshot_id: Some(sender_snapshot.id),
         };
         self.repo
             .insert_message(message.clone())
@@ -301,6 +459,9 @@ impl<R: Repository> Bridge<R> {
             )
         })?;
         let message_id = self.allocate_message_id();
+        let room_snapshot = self.ensure_room_snapshot(origin_room_id)?;
+        let sender_snapshot =
+            self.ensure_sender_snapshot(origin_room_id, &SenderId::new(speaker.clone()))?;
         let message = Message {
             id: message_id,
             origin_room_id: origin_room_id.clone(),
@@ -309,6 +470,8 @@ impl<R: Repository> Bridge<R> {
             reply_to: None,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
+            origin_room_snapshot_id: Some(room_snapshot.id),
+            sender_snapshot_id: Some(sender_snapshot.id),
         };
         self.repo
             .insert_message(message.clone())
@@ -412,12 +575,26 @@ impl<R: Repository> Bridge<R> {
                     format!("delivery message {} missing", delivery.message_id),
                 )
             })?;
+            let room_snapshot = message
+                .origin_room_snapshot_id
+                .as_ref()
+                .and_then(|id| self.repo.get_room_snapshot(id));
+            let sender_snapshot = message
+                .sender_snapshot_id
+                .as_ref()
+                .and_then(|id| self.repo.get_sender_snapshot(id));
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
                 target_room_id: delivery.target_room_id.clone(),
                 origin_room_id: message.origin_room_id,
                 speaker: message.speaker,
                 content: message.content,
+                origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
+                origin_room_avatar: room_snapshot.as_ref().and_then(|s| s.avatar.clone()),
+                sender_name: sender_snapshot
+                    .as_ref()
+                    .and_then(|s| s.display_name().map(str::to_string)),
+                sender_avatar: sender_snapshot.as_ref().and_then(|s| s.avatar.clone()),
             };
             report.attempted += 1;
 

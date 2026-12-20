@@ -6,6 +6,9 @@
 adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
 sender_id = "doubao"
+# 可选：投递来源展示名；缺失时分别回退显示 room_id / sender_id
+# room_name = "豆包房间"
+# sender_name = "豆包"
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
 cwd = "/tmp/ccb-workspace"
 permission = "allow"

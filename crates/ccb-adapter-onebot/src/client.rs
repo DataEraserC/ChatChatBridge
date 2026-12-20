@@ -75,6 +75,16 @@ impl OneBotClient {
         }
     }
 
+    /// 调用 OneBot 动作并等待同 `echo` 的响应。
+    pub fn call_action(
+        &mut self,
+        action: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ClientError> {
+        self.call_raw(action, params, timeout)
+    }
+
     /// 取走已排队事件并再等待最多 `timeout` 读一条新事件。返回原始事件 JSON。
     pub fn poll_events(&mut self, timeout: Duration) -> Vec<Value> {
         let mut out: Vec<Value> = self.events.drain(..).collect();

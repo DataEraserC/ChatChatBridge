@@ -23,8 +23,12 @@ args = [
   "--account", "qq",
   "--url", "ws://127.0.0.1:<onebot-ws-port>/",
   "--rooms", "qq:group/<group-id>",
-  "--state-db", "/opt/ccb/state/onebot.sqlite3"
+  "--state-db", "/opt/ccb/state/onebot.sqlite3",
+  "--avatar-size", "640",
+  "--avatar-ttl-secs", "3600"
 ]
+# 头像默认开启；不需要时在 args 末尾追加 "--no-avatars"。
+# 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）。
 env = { CCB_ONEBOT_TOKEN = "<onebot-token>" }
 startup_timeout_secs = 5
 deliver_timeout_secs = 15

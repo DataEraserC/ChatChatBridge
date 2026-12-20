@@ -26,6 +26,7 @@ fn envelope(
         content,
         reply_to_native_id: reply_to_native_id.map(str::to_string),
         origin_bridge_id: None,
+        sender_profile: None,
     }
 }
 

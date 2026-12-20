@@ -42,10 +42,13 @@
    fail-closed；重启后校验 manifest 与首次一致，不一致则关闭新进程并继续退避。
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
-路由；Agent 调用工具的结果也走同一套 Action / outbox。CCB 只把规范内容与逻辑来源
-（`origin_room_id`、`speaker`）交给目标适配器，消息如何呈现由适配器自行决定：
-OneBot 适配器在内容前加来源归属，ACP 适配器转为纯文本提示。新增平台适配器或 Agent 适配器
-只需提供新的独立进程与配置，不需要修改或重新编译 `ccb-gateway`。
+路由；Agent 调用工具的结果也走同一套 Action / outbox。适配器在注册、入站消息和
+`update_room` 中上报房间展示名/头像与发送者昵称/群名片/头像；core 将名称与头像按内容去重
+保存为快照，消息引用对应快照 ID，投递时携带该消息对应的历史快照（`origin_room_name`、
+`sender_name`、`origin_room_avatar`、`sender_avatar`），不按时间反查最新资料。适配器按
+`[房间名(room_id)/发送者名(sender_id)] 内容` 呈现来源归属；名称缺失时该侧只显示完整 ID，
+不出现空括号。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
+重新编译 `ccb-gateway`。
 
 核心状态（房间、消息、投影、投递）以及审批快照、审计日志持久化在 `database_path`
 指向的 SQLite 数据库里，默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 ACP Agent
@@ -93,11 +96,16 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 
 ### 外部适配器进程
 
-`[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`）：
+`[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`，
+当前 `ADAPTER_WIRE_VERSION = 2`）：
 进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id`、房间清单
-`rooms` 与 MCP 身份绑定 `senders`），之后通过 `ingest` 上报入站消息、接收 `deliver`
-请求并返回 `DeliverResult`。适配器进程自行负责平台连接、房间标识与自有状态存储；
-网关只按 `adapter_id` 路由投递，不依赖具体适配器实现。
+`rooms`、MCP 身份绑定 `senders`，以及可选的房间展示资料 `room_profiles` 和绑定上的
+`profile`），之后通过 `ingest`（可携带发送者资料 `sender_profile`）上报入站消息、
+通过 `update_room` 更新所属房间的名称/头像，并接收 `deliver` 请求与返回 `DeliverResult`。
+网关校验 `update_room` 只能更新该适配器登记的房间，且不能修改房间所属 `adapter_id`；
+运行期资料更新校验失败时记录错误并忽略该次更新，不中断网关；注册阶段资料不合法则启动失败。
+适配器进程自行负责平台连接、房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，
+不依赖具体适配器实现。
 
 适配器返回 `DeliverResult::Sent` 后若后台执行失败（例如 ACP 会话加载或 prompt 失败），
 可再发送 `delivery_update`（带 `message_id`、`target_room_id` 与 `DeliverOutcome`）。
@@ -193,8 +201,19 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 - OneBot 适配器：`ccb-adapter-onebot` 接受
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
   `--state-db <path>`（可选，适配器自有 SQLite 投递策略库）、`--send-timeout-ms <ms>`，
+  以及头像选项 `--avatar-size <40|100|140|640>`（默认 `640`）、`--avatar-ttl-secs <秒>`
+  （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、`--no-avatars`（禁用头像），
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
   它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
+  群房间名称通过 SnowLuma 的 `get_group_info`（失败时尝试 `get_group_info_ex`）读取
+  `group_name`，私聊房间名保持缺失并回退显示房间 ID，私聊房间头像使用对方 QQ 的个人头像；
+  入站消息优先使用 `sender.card`/
+  `sender.nickname`（群聊群名片优先，空则昵称），缺失时分别用 `get_group_member_info` /
+  `get_stranger_info` 补齐。头像没有平台版本字段，按 QQ 号从 qlogo CDN 获取
+  （群头像 `https://p.qlogo.cn/gh/<群号>/<群号>/<size>`，个人头像
+  `https://q1.qlogo.cn/g?b=qq&nk=<QQ>&s=<size>`），按 TTL 刷新并用
+  `If-None-Match` / `If-Modified-Since` 做条件请求；下载失败保留旧头像或降级为无头像，
+  相同头像内容在 core 按 SHA-256 去重。群名/头像变化通过 `update_room` 上报。
   配置 `--state-db` 后可用同一二进制管理按目标房间生效的投递策略（默认 `all`）：
 
   ```bash
@@ -241,6 +260,8 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 | `adapter_id` | 必须与网关 `[[adapters]]` 中该项的 `adapter_id` 一致 |
 | `room_id` | 提供给 CCB/MergedRoom 的稳定虚拟房间号，如 `agent:doubao/room-1` |
 | `sender_id` | 该 Agent 通过 MCP 调工具时使用的 sender 身份 |
+| `room_name` | 可选，虚拟房间展示名；缺失时投递来源显示房间 ID |
+| `sender_name` | 可选，Agent 发送者展示名；缺失时投递来源显示 sender ID |
 | `argv` | 启动 ACP Agent 的命令与参数，例如 `multi-instance doubao-cli 1 ... acp serve` |
 | `cwd` | 可选，ACP Agent 工作目录 |
 | `env` | 可选，传给 ACP Agent 子进程的环境变量表 |

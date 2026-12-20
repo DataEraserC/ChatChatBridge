@@ -1,6 +1,7 @@
 use crate::action::Action;
 use crate::error::ErrorCode;
 use crate::ids::{ActionId, MessageId, RoomId, SenderId};
+use crate::profile::{AvatarRef, SenderProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,6 +17,8 @@ pub struct InboundEnvelope {
     pub reply_to_native_id: Option<String>,
     #[serde(default)]
     pub origin_bridge_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_profile: Option<SenderProfile>,
 }
 
 /// 入站结果。适配器回显桥自己的投递时应得到 `IgnoredEcho`，不产生新消息。
@@ -46,6 +49,14 @@ pub struct DeliverRequest {
     pub origin_room_id: RoomId,
     pub speaker: String,
     pub content: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_room_avatar: Option<AvatarRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_avatar: Option<AvatarRef>,
 }
 
 /// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。

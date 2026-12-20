@@ -2,7 +2,7 @@ use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::ids::{
     ActionId, AdapterId, ApprovalId, AuditEntryId, MergedRoomId, MessageId, RequestId, RoomId,
-    SenderId, TicketId,
+    RoomSnapshotId, SenderId, SenderSnapshotId, TicketId,
 };
 use ccb_proto::message::{Delivery, DeliveryStatus, Message};
 use ccb_proto::permission::{
@@ -10,6 +10,7 @@ use ccb_proto::permission::{
     PersistedApprovalRecord, PersistedApprovalState, PersistedJournalRecord,
     PersistedPendingRequest, ToolClass, Verdict,
 };
+use ccb_proto::profile::{AvatarBlob, AvatarRef, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, SenderRef};
 use ccb_store::SqliteStore;
 use serde_json::json;
@@ -211,6 +212,43 @@ fn legacy_delivery_rows_with_rendered_content_still_load() {
 }
 
 #[test]
+fn legacy_room_and_message_rows_without_profile_fields_still_load() {
+    let path = temp_db_path("legacy-profile-fields");
+    drop(SqliteStore::open(&path).unwrap());
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO rooms(id, data) VALUES (?1, ?2)",
+        rusqlite::params![
+            "qq:group/1",
+            r#"{"id":"qq:group/1","adapter_id":"qq","capabilities":{}}"#
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages(id, origin_room_id, native_message_id, data) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            "m1",
+            "qq:group/1",
+            "native-1",
+            r#"{"id":"m1","origin_room_id":"qq:group/1","speaker":"u1","content":{"text":"old"},"reply_to":null,"origin_bridge_id":null,"native_message_id":"native-1"}"#
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let room = store.get_room(&RoomId::new("qq:group/1")).unwrap();
+    assert_eq!(room.name, None);
+    assert_eq!(room.avatar, None);
+    let message = store.get_message(&MessageId::new("m1")).unwrap();
+    assert_eq!(message.origin_room_snapshot_id, None);
+    assert_eq!(message.sender_snapshot_id, None);
+    assert_eq!(store.latest_room_snapshot(&RoomId::new("qq:group/1")), None);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn skipped_delivery_status_and_reason_survive_reopen() {
     let path = temp_db_path("skipped-delivery");
     {
@@ -310,5 +348,72 @@ fn approval_and_journal_state_roundtrip_survives_reopen() {
     assert_eq!(store.load_approval_state().unwrap(), state);
     assert_eq!(store.load_journal_records().unwrap(), vec![journal.clone()]);
     assert!(store.append_journal_record(&journal).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn profile_snapshots_and_avatar_blobs_survive_reopen() {
+    let path = temp_db_path("profile-snapshots");
+    let room_id = RoomId::new("qq:group/1");
+    let sender_id = SenderId::new("u1");
+    let avatar_ref = AvatarRef {
+        hash: "h1".into(),
+        media_type: "image/png".into(),
+    };
+    let room_snapshot = RoomSnapshot {
+        id: RoomSnapshotId::new("rs-1"),
+        room_id: room_id.clone(),
+        name: Some("Group One".into()),
+        avatar: Some(avatar_ref.clone()),
+    };
+    let room_snapshot_latest = RoomSnapshot {
+        id: RoomSnapshotId::new("rs-2"),
+        room_id: room_id.clone(),
+        name: Some("Group Two".into()),
+        avatar: Some(avatar_ref.clone()),
+    };
+    let sender_snapshot = SenderSnapshot {
+        id: SenderSnapshotId::new("ss-1"),
+        room_id: room_id.clone(),
+        sender_id: sender_id.clone(),
+        nickname: Some("Alice".into()),
+        card: Some("Card".into()),
+        avatar: Some(avatar_ref.clone()),
+    };
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        assert!(store.put_avatar_blob(AvatarBlob {
+            hash: "h1".into(),
+            media_type: "image/png".into(),
+            data: b"avatar".to_vec(),
+        }));
+        assert!(!store.put_avatar_blob(AvatarBlob {
+            hash: "h1".into(),
+            media_type: "image/png".into(),
+            data: b"changed".to_vec(),
+        }));
+        store.put_room_snapshot(room_snapshot.clone());
+        store.put_room_snapshot(room_snapshot_latest.clone());
+        store.put_sender_snapshot(sender_snapshot.clone());
+    }
+
+    let store = SqliteStore::open(&path).unwrap();
+    assert_eq!(store.get_avatar_blob("h1").unwrap().data, b"avatar");
+    assert_eq!(
+        store.get_room_snapshot(&RoomSnapshotId::new("rs-1")),
+        Some(room_snapshot)
+    );
+    assert_eq!(
+        store.latest_room_snapshot(&room_id),
+        Some(room_snapshot_latest)
+    );
+    assert_eq!(
+        store.get_sender_snapshot(&SenderSnapshotId::new("ss-1")),
+        Some(sender_snapshot.clone())
+    );
+    assert_eq!(
+        store.latest_sender_snapshot(&room_id, &sender_id),
+        Some(sender_snapshot)
+    );
     let _ = std::fs::remove_file(&path);
 }

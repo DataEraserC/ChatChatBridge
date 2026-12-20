@@ -160,6 +160,10 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!({"text": "hello agent"}),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     assert_eq!(
         outcome,
@@ -370,6 +374,10 @@ fn collect_adapter_logs(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!(prompt),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut lines = Vec::new();
@@ -429,6 +437,10 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("CONFIG:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:fast:ask_always:false")
@@ -523,6 +535,10 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -539,6 +555,10 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("CONFIG:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:true")
@@ -585,6 +605,10 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:default")
@@ -630,6 +654,10 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -646,6 +674,10 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("CONFIG:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:false")
@@ -692,6 +724,10 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("AUTO_MODE:default"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason auto-mode:default")
@@ -723,6 +759,10 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("AUTO_CONFIG:model:fast"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason auto-config:model")
@@ -759,6 +799,10 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -775,6 +819,10 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("CONFIG:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:true")
@@ -941,6 +989,10 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_plan = false;
@@ -978,6 +1030,10 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("MODE:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_reject = false;
@@ -1121,6 +1177,10 @@ fn background_session_load_failure_reports_delivery_update() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: json!("SESSION:"),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     });
     assert_eq!(
         outcome,

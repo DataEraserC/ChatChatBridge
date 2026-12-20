@@ -59,6 +59,7 @@ fn inbound_envelope_and_outcomes_round_trip() {
         content: json!({"text": "hi"}),
         reply_to_native_id: Some("n-0".into()),
         origin_bridge_id: None,
+        sender_profile: None,
     };
     assert_eq!(
         serde_json::from_value::<InboundEnvelope>(serde_json::to_value(&envelope).unwrap())
@@ -158,6 +159,7 @@ fn ports_are_usable_by_fake_implementations() {
             content: json!({"text": "hi"}),
             reply_to_native_id: None,
             origin_bridge_id: None,
+            sender_profile: None,
         })
         .unwrap();
     assert!(matches!(accepted, IngestOutcome::Accepted { .. }));
@@ -170,6 +172,7 @@ fn ports_are_usable_by_fake_implementations() {
             content: json!({"text": "relayed"}),
             reply_to_native_id: None,
             origin_bridge_id: Some("self".into()),
+            sender_profile: None,
         })
         .unwrap();
     assert_eq!(echo, IngestOutcome::IgnoredEcho);
@@ -180,6 +183,10 @@ fn ports_are_usable_by_fake_implementations() {
         origin_room_id: RoomId::new("qq:1"),
         speaker: "u1".into(),
         content: json!({"text": "hello"}),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     };
     assert_eq!(
         adapter.push(req.clone()).unwrap(),

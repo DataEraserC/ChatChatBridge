@@ -1,7 +1,8 @@
 use crate::query::{MessageQuery, MessageQueryResult};
-use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
+use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
+use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -45,6 +46,24 @@ pub trait Repository {
 
     /// 按 MergedRoom 投影历史查询消息；不返回未投影到该集合的消息。
     fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError>;
+
+    /// 按内容哈希去重保存头像二进制；已存在返回 `false` 且不覆盖。
+    fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool;
+    fn get_avatar_blob(&self, hash: &str) -> Option<AvatarBlob>;
+
+    /// 保存房间展示快照并更新该房间的最新快照指针。
+    fn put_room_snapshot(&mut self, snapshot: RoomSnapshot);
+    fn get_room_snapshot(&self, id: &RoomSnapshotId) -> Option<RoomSnapshot>;
+    fn latest_room_snapshot(&self, room_id: &RoomId) -> Option<RoomSnapshot>;
+
+    /// 保存发送者展示快照并更新该 `(room_id, sender_id)` 的最新快照指针。
+    fn put_sender_snapshot(&mut self, snapshot: SenderSnapshot);
+    fn get_sender_snapshot(&self, id: &SenderSnapshotId) -> Option<SenderSnapshot>;
+    fn latest_sender_snapshot(
+        &self,
+        room_id: &RoomId,
+        sender_id: &SenderId,
+    ) -> Option<SenderSnapshot>;
 }
 
 /// 审批与审计持久化接口。core 只定义契约；具体存储由下层实现（SQLite）。

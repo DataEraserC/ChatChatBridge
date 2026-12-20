@@ -55,6 +55,14 @@ define_id!(
     MessageId
 );
 define_id!(
+    /// Room 展示资料快照标识。
+    RoomSnapshotId
+);
+define_id!(
+    /// Sender 展示资料快照标识。
+    SenderSnapshotId
+);
+define_id!(
     /// Action 标识。
     ActionId
 );

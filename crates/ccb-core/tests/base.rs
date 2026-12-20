@@ -5,9 +5,10 @@ use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
 use ccb_proto::message::DeliveryStatus;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::profile::{AvatarData, SenderProfile};
 use ccb_proto::room::{MergedRoom, Room};
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 fn room(id: &str, adapter: &str) -> Room {
     Room::new(RoomId::new(id), AdapterId::new(adapter))
@@ -27,6 +28,7 @@ fn envelope(room_id: &str, native_id: &str, text: &str) -> InboundEnvelope {
         content: json!({"text": text}),
         reply_to_native_id: None,
         origin_bridge_id: None,
+        sender_profile: None,
     }
 }
 
@@ -912,4 +914,139 @@ fn delivery_dedup_key_holds_at_store_level() {
     delivery.target_room_id = RoomId::new("P3");
     assert!(repo.insert_delivery(delivery));
     assert_eq!(repo.all_deliveries().len(), 2);
+}
+
+#[test]
+fn deliveries_use_per_message_profile_snapshots_and_deduplicate_avatars() {
+    let mut bridge = bridge_with(&["P1", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    bridge
+        .link_room(MergedRoomId::new("M"), RoomId::new("P1"))
+        .unwrap();
+    bridge
+        .link_room(MergedRoomId::new("M"), RoomId::new("P2"))
+        .unwrap();
+
+    let avatar_a = AvatarData {
+        media_type: "image/png".into(),
+        data_base64: "aGVsbG8=".into(),
+    };
+    let room_snapshot = bridge
+        .apply_room_profile(
+            &RoomId::new("P1"),
+            Some("Room A".into()),
+            Some(avatar_a.clone()),
+        )
+        .unwrap();
+    let avatar_ref = room_snapshot.avatar.clone().unwrap();
+    assert_eq!(avatar_ref.media_type, "image/png");
+    assert_eq!(
+        bridge
+            .repository()
+            .get_avatar_blob(&avatar_ref.hash)
+            .unwrap()
+            .data,
+        b"hello"
+    );
+
+    let mut first = envelope("P1", "n1", "first");
+    first.sender_profile = Some(SenderProfile {
+        nickname: Some("Alice".into()),
+        card: Some("Card A".into()),
+        avatar: Some(avatar_a.clone()),
+    });
+    let msg1 = accepted_id(bridge.ingest(first.clone()).unwrap());
+    let sender_snapshot = bridge
+        .repository()
+        .latest_sender_snapshot(&RoomId::new("P1"), &SenderId::new("u1"))
+        .unwrap();
+    assert_eq!(sender_snapshot.display_name(), Some("Card A"));
+    assert_eq!(sender_snapshot.avatar.as_ref(), Some(&avatar_ref));
+
+    let mut repeated = first;
+    repeated.native_message_id = "n1b".into();
+    let msg1b = accepted_id(bridge.ingest(repeated).unwrap());
+    assert_eq!(
+        bridge
+            .repository()
+            .get_message(&msg1)
+            .unwrap()
+            .sender_snapshot_id,
+        bridge
+            .repository()
+            .get_message(&msg1b)
+            .unwrap()
+            .sender_snapshot_id
+    );
+
+    let avatar_b = AvatarData {
+        media_type: "image/png".into(),
+        data_base64: "d29ybGQ=".into(),
+    };
+    let room_snapshot_repeated = bridge
+        .apply_room_profile(
+            &RoomId::new("P1"),
+            Some(" Room A ".into()),
+            Some(avatar_a.clone()),
+        )
+        .unwrap();
+    assert_eq!(room_snapshot_repeated.id, room_snapshot.id);
+    let room_snapshot_b = bridge
+        .apply_room_profile(
+            &RoomId::new("P1"),
+            Some("Room B".into()),
+            Some(avatar_b.clone()),
+        )
+        .unwrap();
+    assert_ne!(room_snapshot.id, room_snapshot_b.id);
+    let avatar_ref_b = room_snapshot_b.avatar.clone().unwrap();
+    assert_ne!(avatar_ref.hash, avatar_ref_b.hash);
+
+    let mut second = envelope("P1", "n2", "second");
+    second.sender_profile = Some(SenderProfile {
+        nickname: Some("Alice".into()),
+        card: Some("Card B".into()),
+        avatar: Some(avatar_b),
+    });
+    let msg2 = accepted_id(bridge.ingest(second).unwrap());
+    let msg3 = accepted_id(bridge.ingest(envelope("P1", "n3", "third")).unwrap());
+
+    let seen = RefCell::new(Vec::new());
+    let counter = Cell::new(0);
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            counter.set(counter.get() + 1);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("native-{}", counter.get()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let request_for = |id: &MessageId| {
+        seen.iter()
+            .find(|request| &request.message_id == id)
+            .expect("delivery request for message")
+    };
+
+    let first_request = request_for(&msg1);
+    assert_eq!(first_request.origin_room_name.as_deref(), Some("Room A"));
+    assert_eq!(first_request.sender_name.as_deref(), Some("Card A"));
+    assert_eq!(first_request.origin_room_avatar.as_ref(), Some(&avatar_ref));
+    assert_eq!(first_request.sender_avatar.as_ref(), Some(&avatar_ref));
+    assert_eq!(request_for(&msg1b).sender_name.as_deref(), Some("Card A"));
+
+    let second_request = request_for(&msg2);
+    assert_eq!(second_request.origin_room_name.as_deref(), Some("Room B"));
+    assert_eq!(second_request.sender_name.as_deref(), Some("Card B"));
+    assert_eq!(
+        second_request.origin_room_avatar.as_ref(),
+        Some(&avatar_ref_b)
+    );
+    assert_eq!(second_request.sender_avatar.as_ref(), Some(&avatar_ref_b));
+
+    let third_request = request_for(&msg3);
+    assert_eq!(third_request.origin_room_name.as_deref(), Some("Room B"));
+    assert_eq!(third_request.sender_name.as_deref(), Some("Card B"));
+    assert_eq!(third_request.sender_avatar.as_ref(), Some(&avatar_ref_b));
 }

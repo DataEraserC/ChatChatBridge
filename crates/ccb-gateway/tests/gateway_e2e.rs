@@ -137,38 +137,38 @@ fn server_send_text(stream: &mut TcpStream, text: &str) {
     stream.flush().unwrap();
 }
 
-fn server_read_text(stream: &mut TcpStream) -> String {
+fn try_server_read_text(stream: &mut TcpStream) -> Option<String> {
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).unwrap();
+    stream.read_exact(&mut header).ok()?;
     let masked = header[1] & 0x80 != 0;
     let len = match header[1] & 0x7f {
         126 => {
             let mut b = [0u8; 2];
-            stream.read_exact(&mut b).unwrap();
+            stream.read_exact(&mut b).ok()?;
             u16::from_be_bytes(b) as usize
         }
         127 => {
             let mut b = [0u8; 8];
-            stream.read_exact(&mut b).unwrap();
+            stream.read_exact(&mut b).ok()?;
             u64::from_be_bytes(b) as usize
         }
         n => n as usize,
     };
     let mask = if masked {
         let mut m = [0u8; 4];
-        stream.read_exact(&mut m).unwrap();
+        stream.read_exact(&mut m).ok()?;
         Some(m)
     } else {
         None
     };
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).unwrap();
+    stream.read_exact(&mut payload).ok()?;
     if let Some(mask) = mask {
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[i % 4];
         }
     }
-    String::from_utf8(payload).unwrap()
+    String::from_utf8(payload).ok()
 }
 
 struct FakeOneBot {
@@ -206,14 +206,39 @@ fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
         for event in &events {
             server_send_text(&mut stream, &event.to_string());
         }
-        let text = server_read_text(&mut stream);
-        let action: Value = serde_json::from_str(&text).unwrap();
-        let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": "outbound-1"}});
-        if let Some(echo) = action.get("echo") {
-            reply["echo"] = echo.clone();
+        while let Some(text) = try_server_read_text(&mut stream) {
+            let action: Value = serde_json::from_str(&text).unwrap();
+            let data = match action["action"].as_str() {
+                Some("get_group_info") => {
+                    let group_id = action["params"]["group_id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            action["params"]["group_id"]
+                                .as_u64()
+                                .map(|id| id.to_string())
+                        })
+                        .unwrap_or_default();
+                    json!({"group_name": format!("Group {group_id}")})
+                }
+                Some("get_group_member_info") => {
+                    json!({"nickname": "Alice", "card": "Alice Card"})
+                }
+                Some("get_stranger_info") => json!({"nickname": "Alice"}),
+                _ => json!({"message_id": "outbound-1"}),
+            };
+            let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
+            if let Some(echo) = action.get("echo") {
+                reply["echo"] = echo.clone();
+            }
+            server_send_text(&mut stream, &reply.to_string());
+            if action["action"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("send_"))
+            {
+                let _ = tx.send(action);
+            }
         }
-        server_send_text(&mut stream, &reply.to_string());
-        let _ = tx.send(action);
     });
     FakeOneBot {
         url: format!("ws://127.0.0.1:{port}/"),
@@ -264,6 +289,8 @@ fn onebot_to_agent_mcp_tool_and_back_to_onebot() {
 adapter_id = "doubao"
 room_id = "agent:doubao/room-1"
 sender_id = "doubao"
+room_name = "Agent Room"
+sender_name = "Doubao"
 argv = ["{fake_acp}"]
 permission = "allow"
 mcp_command = "{mcp_binary}"
@@ -293,7 +320,7 @@ rooms = ["qq:group/9001", "agent:doubao/room-1"]
 [[adapters]]
 adapter_id = "qq"
 command = "{onebot_bin}"
-args = ["--adapter-id", "qq", "--account", "qq", "--url", "{url}", "--rooms", "qq:group/9001"]
+args = ["--adapter-id", "qq", "--account", "qq", "--url", "{url}", "--rooms", "qq:group/9001", "--no-avatars"]
 startup_timeout_secs = 5
 deliver_timeout_secs = 5
 
@@ -358,7 +385,7 @@ authority = "official.permission"
         action["params"]["message"],
         json!([{
             "type": "text",
-            "data": {"text": "[agent:doubao/room-1/doubao] hello agent"}
+            "data": {"text": "[Agent Room(agent:doubao/room-1)/Doubao(doubao)] hello agent"}
         }])
     );
     let capture = std::fs::read_to_string(&plugin_capture).unwrap();
@@ -1050,6 +1077,97 @@ mode = "wide"
 }
 
 #[test]
+fn external_adapter_room_update_is_limited_to_owned_rooms() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-room-update-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-room-update"
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "owner"
+command = "{fixture}"
+args = [
+    "--adapter-id", "owner",
+    "--rooms", "owner:room/1",
+    "--update-room", "owner:room/1=Owned Room"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[adapters]]
+adapter_id = "intruder"
+command = "{fixture}"
+args = [
+    "--adapter-id", "intruder",
+    "--rooms", "intruder:room/1",
+    "--update-room", "owner:room/1=Hijacked",
+    "--update-room", "intruder:room/1=Intruder Room"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        let repo = gateway.runtime().bridge().repository();
+        let owner_name = repo
+            .get_room(&RoomId::new("owner:room/1"))
+            .and_then(|room| room.name);
+        let intruder_name = repo
+            .get_room(&RoomId::new("intruder:room/1"))
+            .and_then(|room| room.name);
+        if owner_name.as_deref() == Some("Owned Room")
+            && intruder_name.as_deref() == Some("Intruder Room")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for room profile updates"
+        );
+    }
+    let repo = gateway.runtime().bridge().repository();
+    assert_eq!(
+        repo.get_room(&RoomId::new("owner:room/1"))
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Owned Room")
+    );
+    assert_eq!(
+        repo.get_room(&RoomId::new("intruder:room/1"))
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("Intruder Room")
+    );
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
 fn external_adapter_rejects_protocol_version_mismatch() {
     let fixture = debug_binary("ccb-adapter-fixture");
     let nonce = SystemTime::now()
@@ -1172,7 +1290,8 @@ args = [
     "--account", "qq",
     "--url", "{url}",
     "--rooms", "qq:group/100,qq:group/200",
-    "--state-db", "{state_db}"
+    "--state-db", "{state_db}",
+    "--no-avatars"
 ]
 startup_timeout_secs = 5
 deliver_timeout_secs = 5
@@ -1206,7 +1325,7 @@ deliver_timeout_secs = 5
         action["params"]["message"],
         json!([
             {"type": "at", "data": {"qq": "all"}},
-            {"type": "text", "data": {"text": "[qq:group/100/456]  notice"}}
+            {"type": "text", "data": {"text": "[Group 100(qq:group/100)/Alice Card(456)]  notice"}}
         ])
     );
 

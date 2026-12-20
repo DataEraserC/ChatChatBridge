@@ -1,6 +1,7 @@
 //! 独立 OneBot 11 适配器进程：通过 `adapter_wire` 向 CCB 注册房间、
 //! 上报入站消息并执行投递。
 
+use crate::avatar::{AvatarCache, AvatarConfig, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
 use crate::event::{parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
@@ -8,11 +9,15 @@ use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
+use ccb_proto::profile::{AvatarData, SenderProfile};
 use ccb_proto::room::Room;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
+
+const PROFILE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -23,6 +28,7 @@ pub struct Config {
     pub rooms: Vec<String>,
     pub state_db: Option<String>,
     pub send_timeout: Duration,
+    pub avatar: AvatarConfig,
 }
 
 impl Config {
@@ -37,6 +43,7 @@ impl Config {
         let mut rooms = Vec::new();
         let mut state_db = None;
         let mut send_timeout_ms = SEND_TIMEOUT.as_millis() as u64;
+        let mut avatar = AvatarConfig::default();
         let mut args = args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
             let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -58,6 +65,24 @@ impl Config {
                         .parse::<u64>()
                         .map_err(|error| format!("invalid --send-timeout-ms: {error}"))?;
                 }
+                "--avatar-size" => {
+                    avatar.size = next()?
+                        .parse::<u32>()
+                        .map_err(|error| format!("invalid --avatar-size: {error}"))?;
+                }
+                "--avatar-ttl-secs" => {
+                    let secs = next()?
+                        .parse::<u64>()
+                        .map_err(|error| format!("invalid --avatar-ttl-secs: {error}"))?;
+                    avatar.ttl = Duration::from_secs(secs);
+                }
+                "--avatar-timeout-ms" => {
+                    let ms = next()?
+                        .parse::<u64>()
+                        .map_err(|error| format!("invalid --avatar-timeout-ms: {error}"))?;
+                    avatar.timeout = Duration::from_millis(ms.max(1));
+                }
+                "--no-avatars" => avatar.enabled = false,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -73,6 +98,7 @@ impl Config {
         {
             return Err("--state-db must not be empty".into());
         }
+        avatar.validate()?;
         let url = url.ok_or_else(|| "missing --url".to_string())?;
         let token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
@@ -85,6 +111,7 @@ impl Config {
             rooms,
             state_db,
             send_timeout: Duration::from_millis(send_timeout_ms.max(1)),
+            avatar,
         })
     }
 }
@@ -233,8 +260,9 @@ pub fn run(config: Config) -> Result<(), String> {
         &AdapterToHost::Register {
             version: ADAPTER_WIRE_VERSION,
             adapter_id: adapter_id.clone(),
-            rooms,
+            rooms: rooms.clone(),
             senders: Vec::new(),
+            room_profiles: Vec::new(),
         },
     )
     .map_err(|error| format!("send register: {error}"))?;
@@ -280,6 +308,8 @@ pub fn run(config: Config) -> Result<(), String> {
         last_connect_log: Instant::now() - Duration::from_secs(10),
     };
     let mut ingest_seq = 0u64;
+    let mut avatar_cache = AvatarCache::new(config.avatar.clone());
+    let mut room_trackers: BTreeMap<String, RoomTracker> = BTreeMap::new();
     loop {
         match host_rx.try_recv() {
             Ok(Ok(message)) => {
@@ -299,10 +329,52 @@ pub fn run(config: Config) -> Result<(), String> {
         }
 
         let events = link.poll(Duration::from_millis(10));
+        if link.is_connected() {
+            for room in &rooms {
+                refresh_room_profile(
+                    &mut link,
+                    &room.id,
+                    &config.avatar,
+                    &mut avatar_cache,
+                    &mut room_trackers,
+                    &mut writer,
+                )?;
+            }
+        }
         if !events.is_empty() {
             for event in events {
                 match parse_event(&event, &config.account) {
-                    Ok(Some(parsed)) => {
+                    Ok(Some(mut parsed)) => {
+                        refresh_room_profile(
+                            &mut link,
+                            &parsed.envelope.room_id,
+                            &config.avatar,
+                            &mut avatar_cache,
+                            &mut room_trackers,
+                            &mut writer,
+                        )?;
+                        let sender_id = parsed.envelope.sender_id.as_str().to_string();
+                        let mut profile = parsed.envelope.sender_profile.take().unwrap_or_default();
+                        if profile.nickname.is_none() && profile.card.is_none() {
+                            if let Some(fetched) = fetch_sender_profile(
+                                &mut link,
+                                &parsed.envelope.room_id,
+                                &sender_id,
+                            ) {
+                                profile.nickname = fetched.nickname;
+                                profile.card = fetched.card;
+                            }
+                        }
+                        if config.avatar.enabled {
+                            profile.avatar =
+                                avatar_cache.get(&AvatarTarget::User(sender_id.clone()));
+                        }
+                        if profile.nickname.is_some()
+                            || profile.card.is_some()
+                            || profile.avatar.is_some()
+                        {
+                            parsed.envelope.sender_profile = Some(profile);
+                        }
                         ingest_seq += 1;
                         send(
                             &mut writer,
@@ -328,6 +400,157 @@ pub fn run(config: Config) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RoomProfileState {
+    name: Option<String>,
+    avatar: Option<AvatarData>,
+}
+
+struct RoomTracker {
+    state: RoomProfileState,
+    sent: RoomProfileState,
+    last_refresh: Option<Instant>,
+}
+
+impl Default for RoomTracker {
+    fn default() -> Self {
+        Self {
+            state: RoomProfileState::default(),
+            sent: RoomProfileState::default(),
+            last_refresh: None,
+        }
+    }
+}
+
+fn room_target(room_id: &RoomId) -> Option<(&str, &str)> {
+    let raw = room_id.as_str();
+    let (_, rest) = raw.split_once(':')?;
+    let (kind, id) = rest.split_once('/')?;
+    (!id.is_empty()).then_some((kind, id))
+}
+
+fn refresh_room_profile(
+    link: &mut Link,
+    room_id: &RoomId,
+    avatar_config: &AvatarConfig,
+    avatar_cache: &mut AvatarCache,
+    trackers: &mut BTreeMap<String, RoomTracker>,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let tracker = trackers.entry(room_id.as_str().to_string()).or_default();
+    if tracker
+        .last_refresh
+        .is_some_and(|last| last.elapsed() < avatar_config.ttl)
+    {
+        return Ok(());
+    }
+    tracker.last_refresh = Some(Instant::now());
+    let Some((kind, id)) = room_target(room_id) else {
+        return Ok(());
+    };
+    match kind {
+        "group" => {
+            if let Some(name) = fetch_group_name(link, id) {
+                tracker.state.name = Some(name);
+            }
+            if avatar_config.enabled {
+                tracker.state.avatar = avatar_cache.get(&AvatarTarget::Group(id.to_string()));
+            }
+        }
+        "private" => {
+            tracker.state.name = None;
+            tracker.state.avatar = if avatar_config.enabled {
+                avatar_cache.get(&AvatarTarget::User(id.to_string()))
+            } else {
+                None
+            };
+        }
+        _ => return Ok(()),
+    }
+    if tracker.state != tracker.sent {
+        send(
+            writer,
+            &AdapterToHost::UpdateRoom {
+                room_id: room_id.clone(),
+                name: tracker.state.name.clone(),
+                avatar: tracker.state.avatar.clone(),
+            },
+        )
+        .map_err(|error| format!("send room update: {error}"))?;
+        tracker.sent = tracker.state.clone();
+    }
+    Ok(())
+}
+
+fn fetch_group_name(link: &mut Link, group_id: &str) -> Option<String> {
+    for action in ["get_group_info", "get_group_info_ex"] {
+        let Ok(response) = link.call_action(action, json!({"group_id": group_id}), PROFILE_TIMEOUT)
+        else {
+            continue;
+        };
+        if let Some(name) = parse_group_name(&response) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn parse_group_name(response: &Value) -> Option<String> {
+    if !action_ok(response) {
+        return None;
+    }
+    response
+        .get("data")
+        .and_then(|data| data.get("group_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn action_ok(response: &Value) -> bool {
+    let retcode = response.get("retcode").and_then(Value::as_i64).unwrap_or(0);
+    retcode == 0 || retcode == 1
+}
+
+fn fetch_sender_profile(
+    link: &mut Link,
+    room_id: &RoomId,
+    sender_id: &str,
+) -> Option<SenderProfile> {
+    let (kind, id) = room_target(room_id)?;
+    let (action, params) = match kind {
+        "group" => (
+            "get_group_member_info",
+            json!({"group_id": id, "user_id": sender_id}),
+        ),
+        "private" => ("get_stranger_info", json!({"user_id": sender_id})),
+        _ => return None,
+    };
+    let response = link.call_action(action, params, PROFILE_TIMEOUT).ok()?;
+    if !action_ok(&response) {
+        return None;
+    }
+    let data = response.get("data")?;
+    let field = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let nickname = field("nickname");
+    let card = if kind == "group" { field("card") } else { None };
+    if nickname.is_none() && card.is_none() {
+        return None;
+    }
+    Some(SenderProfile {
+        nickname,
+        card,
+        avatar: None,
+    })
 }
 
 enum HostAction {
@@ -423,6 +646,30 @@ impl Link {
         })
     }
 
+    fn is_connected(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| !client.is_closed())
+    }
+
+    fn call_action(
+        &mut self,
+        action: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, PortError> {
+        let result = self.ensure_client()?.call_action(action, params, timeout);
+        if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
+            self.client = None;
+            self.next_connect = Instant::now() + Duration::from_millis(500);
+        }
+        result.map_err(|error| PortError {
+            code: ErrorCode::Internal,
+            message: format!("onebot {action} failed: {error}"),
+            retryable: true,
+        })
+    }
+
     fn poll(&mut self, wait: Duration) -> Vec<Value> {
         let events = match self.ensure_client() {
             Ok(client) => client.poll_events(wait),
@@ -499,6 +746,117 @@ mod tests {
         assert_eq!(config.state_db.as_deref(), Some("state/onebot.sqlite3"));
         assert_eq!(config.send_timeout, Duration::from_millis(2500));
         assert!(Config::parse(["--adapter-id", "qq"]).is_err());
+    }
+
+    #[test]
+    fn parse_avatar_flags_and_validate_size() {
+        let config = Config::parse([
+            "--url",
+            "ws://127.0.0.1:53021/",
+            "--avatar-size",
+            "100",
+            "--avatar-ttl-secs",
+            "0",
+            "--avatar-timeout-ms",
+            "500",
+        ])
+        .unwrap();
+        assert!(config.avatar.enabled);
+        assert_eq!(config.avatar.size, 100);
+        assert_eq!(config.avatar.ttl, Duration::from_secs(0));
+        assert_eq!(config.avatar.timeout, Duration::from_millis(500));
+
+        let disabled = Config::parse([
+            "--url",
+            "ws://127.0.0.1:53021/",
+            "--no-avatars",
+            "--avatar-size",
+            "640",
+        ])
+        .unwrap();
+        assert!(!disabled.avatar.enabled);
+        assert_eq!(disabled.avatar.size, 640);
+        assert!(Config::parse(["--url", "ws://127.0.0.1:53021/", "--avatar-size", "50"]).is_err());
+    }
+
+    #[test]
+    fn private_room_uses_peer_personal_avatar() {
+        use crate::avatar::{AvatarCache, AvatarFetcher, FetchResult};
+        use ccb_proto::profile::AvatarData;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct OneFetcher {
+            calls: Rc<RefCell<Vec<String>>>,
+        }
+        impl AvatarFetcher for OneFetcher {
+            fn fetch(
+                &mut self,
+                url: &str,
+                _etag: Option<&str>,
+                _last_modified: Option<&str>,
+            ) -> FetchResult {
+                self.calls.borrow_mut().push(url.to_string());
+                FetchResult::Updated {
+                    bytes: b"avatar".to_vec(),
+                    media_type: "image/png".into(),
+                    etag: None,
+                    last_modified: None,
+                }
+            }
+        }
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let avatar_config = AvatarConfig::default();
+        let mut cache = AvatarCache::with_fetcher(
+            avatar_config.clone(),
+            Box::new(OneFetcher {
+                calls: calls.clone(),
+            }),
+        );
+        let mut link = Link {
+            url: "ws://127.0.0.1:1/".into(),
+            token: None,
+            timeout: Duration::from_secs(1),
+            policy: None,
+            client: None,
+            next_connect: Instant::now(),
+            last_connect_log: Instant::now(),
+        };
+        let mut trackers = BTreeMap::new();
+        let mut writer = Vec::new();
+        refresh_room_profile(
+            &mut link,
+            &RoomId::new("qq:private/42"),
+            &avatar_config,
+            &mut cache,
+            &mut trackers,
+            &mut writer,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            ["https://q1.qlogo.cn/g?b=qq&nk=42&s=640"]
+        );
+        let message: AdapterToHost = serde_json::from_slice(&writer).unwrap();
+        match message {
+            AdapterToHost::UpdateRoom {
+                room_id,
+                name,
+                avatar,
+            } => {
+                assert_eq!(room_id.as_str(), "qq:private/42");
+                assert_eq!(name, None);
+                assert_eq!(
+                    avatar,
+                    Some(AvatarData {
+                        media_type: "image/png".into(),
+                        data_base64: "YXZhdGFy".into(),
+                    })
+                );
+            }
+            other => panic!("expected update room, got {other:?}"),
+        }
     }
 
     #[test]

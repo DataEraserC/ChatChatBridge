@@ -56,6 +56,7 @@ fn bridge_with_messages(rooms: &[&str]) -> Bridge<MemoryRepository> {
             content: json!({"text": "hello history"}),
             reply_to_native_id: None,
             origin_bridge_id: None,
+            sender_profile: None,
         })
         .unwrap();
     bridge

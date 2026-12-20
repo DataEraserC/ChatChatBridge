@@ -39,6 +39,7 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
         content: json!({"text": text}),
         reply_to_native_id: None,
         origin_bridge_id: None,
+        sender_profile: None,
     }
 }
 
@@ -381,6 +382,8 @@ fn command_engine_registration_and_failure() {
         reply_to: None,
         origin_bridge_id: None,
         native_message_id: None,
+        origin_room_snapshot_id: None,
+        sender_snapshot_id: None,
     };
     match engine.execute(&message) {
         Some(ccb_extension::commands::CommandExecution::Failed { command, error }) => {

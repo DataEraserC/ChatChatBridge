@@ -3,6 +3,7 @@
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, InboundEnvelope};
+use ccb_proto::profile::{RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -13,6 +14,9 @@ struct Args {
     rooms: Vec<String>,
     inbound_room: Option<String>,
     sender_id: String,
+    room_name: Option<String>,
+    sender_name: Option<String>,
+    updates: Vec<(String, String)>,
     text: String,
     capture: Option<String>,
     start_capture: Option<String>,
@@ -28,6 +32,9 @@ fn parse_args() -> Result<Args, String> {
     let mut rooms: Option<Vec<String>> = None;
     let mut inbound_room = None;
     let mut sender_id = "fixture-user".to_string();
+    let mut room_name = None;
+    let mut sender_name = None;
+    let mut updates = Vec::new();
     let mut text = "hello".to_string();
     let mut capture = None;
     let mut start_capture = None;
@@ -53,6 +60,18 @@ fn parse_args() -> Result<Args, String> {
             }
             "--inbound-room" => inbound_room = Some(next()?),
             "--sender-id" => sender_id = next()?,
+            "--room-name" => room_name = Some(next()?),
+            "--sender-name" => sender_name = Some(next()?),
+            "--update-room" => {
+                let value = next()?;
+                let (room_id, name) = value.split_once('=').ok_or_else(|| {
+                    format!("invalid --update-room {value:?}; expected <room_id>=<name>")
+                })?;
+                if room_id.trim().is_empty() || name.trim().is_empty() {
+                    return Err("--update-room requires non-empty room_id and name".into());
+                }
+                updates.push((room_id.trim().to_string(), name.trim().to_string()));
+            }
             "--text" => text = next()?,
             "--capture" => capture = Some(next()?),
             "--start-capture" => start_capture = Some(next()?),
@@ -87,6 +106,9 @@ fn parse_args() -> Result<Args, String> {
         rooms,
         inbound_room,
         sender_id,
+        room_name,
+        sender_name,
+        updates,
         text,
         capture,
         start_capture,
@@ -139,6 +161,19 @@ fn run() -> Result<(), String> {
         file.flush()
             .map_err(|error| format!("flush start capture {path}: {error}"))?;
     }
+    let room_profiles = match (&args.room_name, rooms.first()) {
+        (Some(name), Some(room)) => vec![RoomProfile {
+            room_id: room.id.clone(),
+            name: Some(name.clone()),
+            avatar: None,
+        }],
+        _ => Vec::new(),
+    };
+    let sender_profile = args.sender_name.as_ref().map(|name| SenderProfile {
+        nickname: Some(name.clone()),
+        card: None,
+        avatar: None,
+    });
     send(
         &mut writer,
         &AdapterToHost::Register {
@@ -146,9 +181,21 @@ fn run() -> Result<(), String> {
             adapter_id: adapter_id.clone(),
             rooms,
             senders: Vec::new(),
+            room_profiles,
         },
     )
     .map_err(|error| format!("send register: {error}"))?;
+    for (room_id, name) in &args.updates {
+        send(
+            &mut writer,
+            &AdapterToHost::UpdateRoom {
+                room_id: RoomId::new(room_id.clone()),
+                name: Some(name.clone()),
+                avatar: None,
+            },
+        )
+        .map_err(|error| format!("send room update: {error}"))?;
+    }
     if let Some(room) = &args.inbound_room {
         if args.ingest_delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(args.ingest_delay_ms));
@@ -165,6 +212,7 @@ fn run() -> Result<(), String> {
                         content: json!({"text": args.text}),
                         reply_to_native_id: None,
                         origin_bridge_id: None,
+                        sender_profile: sender_profile.clone(),
                     },
                 },
             )

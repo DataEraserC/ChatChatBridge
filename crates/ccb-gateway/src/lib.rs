@@ -28,6 +28,7 @@ use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::message::DeliveryKey;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
+use ccb_proto::profile::RoomProfile;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
@@ -366,7 +367,16 @@ impl Gateway {
                         room.id
                     ));
                 }
-                bridge.register_room(room.clone());
+                let mut updated_room = room.clone();
+                if let Some(existing) = bridge.repository().get_room(&updated_room.id) {
+                    if updated_room.name.is_none() {
+                        updated_room.name = existing.name;
+                    }
+                    if updated_room.avatar.is_none() {
+                        updated_room.avatar = existing.avatar;
+                    }
+                }
+                bridge.register_room(updated_room);
                 registered_rooms.insert(
                     room.id.as_str().to_string(),
                     room.adapter_id.as_str().to_string(),
@@ -383,6 +393,12 @@ impl Gateway {
                         binding.room_id
                     ));
                 }
+            }
+            if let Err(error) =
+                apply_registration_profiles(&mut bridge, &started.room_profiles, &started.senders)
+            {
+                started.adapter.shutdown();
+                return Err(error);
             }
             external_adapters.insert(
                 adapter_config.adapter_id.clone(),
@@ -704,6 +720,34 @@ impl Gateway {
                     AdapterEvent::Message(AdapterToHost::Register { .. }) => {
                         eprintln!("ccb-gateway: adapter {adapter_id} sent duplicate register");
                     }
+                    AdapterEvent::Message(AdapterToHost::UpdateRoom {
+                        room_id,
+                        name,
+                        avatar,
+                    }) => {
+                        let owned = self
+                            .runtime
+                            .bridge()
+                            .repository()
+                            .get_room(&room_id)
+                            .is_some_and(|room| room.adapter_id.as_str() == adapter_id.as_str());
+                        if !owned {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} sent room profile update for room {room_id} it does not own"
+                            );
+                            continue;
+                        }
+                        if let Err(error) = self
+                            .runtime
+                            .bridge_mut()
+                            .apply_room_profile(&room_id, name, avatar)
+                        {
+                            eprintln!(
+                                "ccb-gateway: room profile update for {room_id} failed: {:?} {}",
+                                error.code, error.message
+                            );
+                        }
+                    }
                     AdapterEvent::Message(AdapterToHost::DeliverResult { .. }) => {
                         eprintln!(
                             "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
@@ -824,16 +868,24 @@ impl Gateway {
             ("CCB_GATEWAY_MCP_ENDPOINT".into(), self.mcp_endpoint.clone()),
             ("CCB_GATEWAY_MCP_TOKEN".into(), self.mcp_token.clone()),
         ];
-        let started = ExternalAdapter::start(&config, &host_env, startup_timeout, deliver_timeout)?;
+        let mut started =
+            ExternalAdapter::start(&config, &host_env, startup_timeout, deliver_timeout)?;
         if let Err(error) = validate_restart_registration(
             &expected_rooms,
             &expected_senders,
             &started.rooms,
             &started.senders,
         ) {
-            let mut adapter = started.adapter;
-            adapter.shutdown();
+            started.adapter.shutdown();
             return Err(format!("restart registration rejected: {error}"));
+        }
+        if let Err(error) = apply_registration_profiles(
+            self.runtime.bridge_mut(),
+            &started.room_profiles,
+            &started.senders,
+        ) {
+            started.adapter.shutdown();
+            return Err(error);
         }
         let slot = self
             .external_adapters
@@ -1120,13 +1172,54 @@ fn tool_error(code: &str, message: impl Into<String>) -> Value {
 }
 
 fn normalized_rooms(mut rooms: Vec<Room>) -> Vec<Room> {
+    for room in &mut rooms {
+        room.name = None;
+        room.avatar = None;
+    }
     rooms.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
     rooms
 }
 
 fn normalized_senders(mut senders: Vec<SenderBinding>) -> Vec<SenderBinding> {
+    for binding in &mut senders {
+        binding.profile = None;
+    }
     senders.sort_by(|a, b| a.room_id.as_str().cmp(b.room_id.as_str()));
     senders
+}
+
+fn apply_registration_profiles(
+    bridge: &mut Bridge<SqliteStore>,
+    room_profiles: &[RoomProfile],
+    senders: &[SenderBinding],
+) -> Result<(), String> {
+    for profile in room_profiles {
+        bridge
+            .apply_room_profile(
+                &profile.room_id,
+                profile.name.clone(),
+                profile.avatar.clone(),
+            )
+            .map_err(|error| {
+                format!(
+                    "apply room profile {}: {:?} {}",
+                    profile.room_id, error.code, error.message
+                )
+            })?;
+    }
+    for binding in senders {
+        if let Some(profile) = &binding.profile {
+            bridge
+                .apply_sender_profile(&binding.room_id, &binding.sender_id, profile.clone())
+                .map_err(|error| {
+                    format!(
+                        "apply sender profile {}/{}: {:?} {}",
+                        binding.room_id, binding.sender_id, error.code, error.message
+                    )
+                })?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_restart_registration(
@@ -1263,6 +1356,7 @@ request_timeout_secs = 2
         let senders = normalized_senders(vec![SenderBinding {
             room_id: RoomId::new("fixture:room/1"),
             sender_id: SenderId::new("alice"),
+            profile: None,
         }]);
         validate_restart_registration(
             &rooms,
@@ -1372,6 +1466,7 @@ rooms = ["P1", "P2"]
                 content: json!({"text": "hello via mcp"}),
                 reply_to_native_id: None,
                 origin_bridge_id: None,
+                sender_profile: None,
             })
             .unwrap();
         gateway

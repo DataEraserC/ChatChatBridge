@@ -1,4 +1,4 @@
-use crate::ids::{MergedRoomId, MessageId, RoomId};
+use crate::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderSnapshotId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -13,6 +13,10 @@ pub struct Message {
     pub reply_to: Option<MessageId>,
     pub origin_bridge_id: Option<String>,
     pub native_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_room_snapshot_id: Option<RoomSnapshotId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_snapshot_id: Option<SenderSnapshotId>,
 }
 
 impl Message {
@@ -25,6 +29,8 @@ impl Message {
             reply_to: None,
             origin_bridge_id: None,
             native_message_id: None,
+            origin_room_snapshot_id: None,
+            sender_snapshot_id: None,
         }
     }
 }

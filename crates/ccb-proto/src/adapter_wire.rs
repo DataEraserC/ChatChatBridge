@@ -5,10 +5,11 @@
 
 use crate::ids::{AdapterId, MessageId, RoomId, SenderId};
 use crate::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use crate::profile::{AvatarData, RoomProfile, SenderProfile};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_WIRE_VERSION: u32 = 1;
+pub const ADAPTER_WIRE_VERSION: u32 = 2;
 
 /// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub const ADAPTER_WIRE_VERSION: u32 = 1;
 pub struct SenderBinding {
     pub room_id: RoomId,
     pub sender_id: SenderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SenderProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +31,15 @@ pub enum AdapterToHost {
         rooms: Vec<Room>,
         #[serde(default)]
         senders: Vec<SenderBinding>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        room_profiles: Vec<RoomProfile>,
+    },
+    UpdateRoom {
+        room_id: RoomId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        avatar: Option<AvatarData>,
     },
     Ingest {
         request_id: u64,

@@ -6,9 +6,10 @@ use ccb_core::query::{
     QueryScalar,
 };
 use ccb_core::repository::{ApprovalAuditStore, Repository, StoreError};
-use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
+use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
+use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -105,6 +106,29 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS runtime_config (
                  key TEXT PRIMARY KEY,
                  data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS avatar_blobs (
+                 hash TEXT PRIMARY KEY,
+                 media_type TEXT NOT NULL,
+                 data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS room_snapshots (
+                 id TEXT PRIMARY KEY,
+                 data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS room_snapshot_latest (
+                 room_id TEXT PRIMARY KEY,
+                 snapshot_id TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sender_snapshots (
+                 id TEXT PRIMARY KEY,
+                 data TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sender_snapshot_latest (
+                 room_id TEXT NOT NULL,
+                 sender_id TEXT NOT NULL,
+                 snapshot_id TEXT NOT NULL,
+                 PRIMARY KEY (room_id, sender_id)
              );",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
@@ -503,6 +527,136 @@ impl Repository for SqliteStore {
                 message_id: MessageId::new(message_id),
                 target_room_id: room_id.clone(),
             })
+    }
+
+    fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool {
+        self.lock()
+            .execute(
+                "INSERT OR IGNORE INTO avatar_blobs(hash, media_type, data) VALUES (?1, ?2, ?3)",
+                params![blob.hash, blob.media_type, blob.data],
+            )
+            .expect("put avatar blob")
+            > 0
+    }
+
+    fn get_avatar_blob(&self, hash: &str) -> Option<AvatarBlob> {
+        self.lock()
+            .query_row(
+                "SELECT hash, media_type, data FROM avatar_blobs WHERE hash = ?1",
+                [hash],
+                |row| {
+                    Ok(AvatarBlob {
+                        hash: row.get(0)?,
+                        media_type: row.get(1)?,
+                        data: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .expect("get avatar blob")
+    }
+
+    fn put_room_snapshot(&mut self, snapshot: RoomSnapshot) {
+        let data = serde_json::to_string(&snapshot).expect("serialize room snapshot");
+        let mut conn = self.lock();
+        let tx = conn.transaction().expect("begin room snapshot transaction");
+        tx.execute(
+            "INSERT OR IGNORE INTO room_snapshots(id, data) VALUES (?1, ?2)",
+            params![snapshot.id.as_str(), data],
+        )
+        .expect("insert room snapshot");
+        tx.execute(
+            "INSERT INTO room_snapshot_latest(room_id, snapshot_id) VALUES (?1, ?2)
+             ON CONFLICT(room_id) DO UPDATE SET snapshot_id = excluded.snapshot_id",
+            params![snapshot.room_id.as_str(), snapshot.id.as_str()],
+        )
+        .expect("update latest room snapshot");
+        tx.commit().expect("commit room snapshot transaction");
+    }
+
+    fn get_room_snapshot(&self, id: &RoomSnapshotId) -> Option<RoomSnapshot> {
+        let data: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT data FROM room_snapshots WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("get room snapshot");
+        data.map(|text| serde_json::from_str(&text).expect("decode room snapshot"))
+    }
+
+    fn latest_room_snapshot(&self, room_id: &RoomId) -> Option<RoomSnapshot> {
+        let data: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT s.data FROM room_snapshot_latest l
+                 JOIN room_snapshots s ON s.id = l.snapshot_id
+                 WHERE l.room_id = ?1",
+                [room_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("latest room snapshot");
+        data.map(|text| serde_json::from_str(&text).expect("decode room snapshot"))
+    }
+
+    fn put_sender_snapshot(&mut self, snapshot: SenderSnapshot) {
+        let data = serde_json::to_string(&snapshot).expect("serialize sender snapshot");
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .expect("begin sender snapshot transaction");
+        tx.execute(
+            "INSERT OR IGNORE INTO sender_snapshots(id, data) VALUES (?1, ?2)",
+            params![snapshot.id.as_str(), data],
+        )
+        .expect("insert sender snapshot");
+        tx.execute(
+            "INSERT INTO sender_snapshot_latest(room_id, sender_id, snapshot_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(room_id, sender_id) DO UPDATE SET snapshot_id = excluded.snapshot_id",
+            params![
+                snapshot.room_id.as_str(),
+                snapshot.sender_id.as_str(),
+                snapshot.id.as_str()
+            ],
+        )
+        .expect("update latest sender snapshot");
+        tx.commit().expect("commit sender snapshot transaction");
+    }
+
+    fn get_sender_snapshot(&self, id: &SenderSnapshotId) -> Option<SenderSnapshot> {
+        let data: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT data FROM sender_snapshots WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("get sender snapshot");
+        data.map(|text| serde_json::from_str(&text).expect("decode sender snapshot"))
+    }
+
+    fn latest_sender_snapshot(
+        &self,
+        room_id: &RoomId,
+        sender_id: &SenderId,
+    ) -> Option<SenderSnapshot> {
+        let data: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT s.data FROM sender_snapshot_latest l
+                 JOIN sender_snapshots s ON s.id = l.snapshot_id
+                 WHERE l.room_id = ?1 AND l.sender_id = ?2",
+                params![room_id.as_str(), sender_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("latest sender snapshot");
+        data.map(|text| serde_json::from_str(&text).expect("decode sender snapshot"))
     }
 
     fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError> {

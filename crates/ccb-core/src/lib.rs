@@ -6,5 +6,6 @@ pub mod bridge;
 pub mod broadcast;
 pub mod error;
 pub mod memory;
+pub mod profile;
 pub mod query;
 pub mod repository;

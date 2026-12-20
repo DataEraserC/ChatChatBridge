@@ -1,6 +1,7 @@
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use ccb_proto::profile::SenderProfile;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -120,38 +121,52 @@ fn server_send_text(stream: &mut TcpStream, text: &str) {
     stream.flush().unwrap();
 }
 
-fn server_read_text(stream: &mut TcpStream) -> String {
+fn try_server_read_text(stream: &mut TcpStream) -> Option<String> {
     let mut header = [0u8; 2];
-    stream.read_exact(&mut header).unwrap();
+    stream.read_exact(&mut header).ok()?;
     let masked = header[1] & 0x80 != 0;
     let len = match header[1] & 0x7f {
         126 => {
             let mut b = [0u8; 2];
-            stream.read_exact(&mut b).unwrap();
+            stream.read_exact(&mut b).ok()?;
             u16::from_be_bytes(b) as usize
         }
         127 => {
             let mut b = [0u8; 8];
-            stream.read_exact(&mut b).unwrap();
+            stream.read_exact(&mut b).ok()?;
             u64::from_be_bytes(b) as usize
         }
         n => n as usize,
     };
     let mask = if masked {
         let mut m = [0u8; 4];
-        stream.read_exact(&mut m).unwrap();
+        stream.read_exact(&mut m).ok()?;
         Some(m)
     } else {
         None
     };
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).unwrap();
+    stream.read_exact(&mut payload).ok()?;
     if let Some(mask) = mask {
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[i % 4];
         }
     }
-    String::from_utf8(payload).unwrap()
+    String::from_utf8(payload).ok()
+}
+
+fn reply_action(action: &Value, message_id: &str) -> Value {
+    let data = match action["action"].as_str() {
+        Some("get_group_info") => json!({"group_name": "Test Group"}),
+        Some("get_group_member_info") => json!({"nickname": "Alice", "card": "Alice Card"}),
+        Some("get_stranger_info") => json!({"nickname": "Alice"}),
+        _ => json!({"message_id": message_id}),
+    };
+    let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
+    if let Some(echo) = action.get("echo") {
+        reply["echo"] = echo.clone();
+    }
+    reply
 }
 
 struct ChildIo {
@@ -175,6 +190,7 @@ impl ChildIo {
             url.to_string(),
             "--rooms".to_string(),
             "qq:group/123,qq:private/42".to_string(),
+            "--no-avatars".to_string(),
         ];
         if let Some(path) = state_db {
             args.push("--state-db".to_string());
@@ -281,14 +297,17 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             })
             .to_string(),
         );
-        let action: Value = serde_json::from_str(&server_read_text(&mut stream)).unwrap();
-        let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9001}});
-        if let Some(echo) = action.get("echo") {
-            reply["echo"] = echo.clone();
+        while let Some(text) = try_server_read_text(&mut stream) {
+            let action: Value = serde_json::from_str(&text).unwrap();
+            let reply = reply_action(&action, "9001");
+            server_send_text(&mut stream, &reply.to_string());
+            if action["action"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("send_"))
+            {
+                let _ = server_tx.send(action);
+            }
         }
-        server_send_text(&mut stream, &reply.to_string());
-        let _ = server_tx.send(action);
-        std::thread::sleep(Duration::from_millis(200));
     });
 
     let mut io = ChildIo::spawn(&format!("ws://127.0.0.1:{port}/"));
@@ -300,6 +319,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             adapter_id,
             rooms,
             senders,
+            room_profiles: _,
         } => {
             assert_eq!(version, ADAPTER_WIRE_VERSION);
             assert_eq!(adapter_id.as_str(), "qq-test");
@@ -310,12 +330,31 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
         other => panic!("expected register, got {other:?}"),
     }
 
-    let ingest = io.recv();
-    match ingest {
+    match io.recv() {
+        AdapterToHost::UpdateRoom {
+            room_id,
+            name,
+            avatar,
+        } => {
+            assert_eq!(room_id.as_str(), "qq:group/123");
+            assert_eq!(name.as_deref(), Some("Test Group"));
+            assert!(avatar.is_none());
+        }
+        other => panic!("expected room update, got {other:?}"),
+    }
+    match io.recv() {
         AdapterToHost::Ingest { envelope, .. } => {
             assert_eq!(envelope.room_id.as_str(), "qq:group/123");
             assert_eq!(envelope.sender_id.as_str(), "456");
             assert_eq!(envelope.content["text"], "hello process");
+            assert_eq!(
+                envelope.sender_profile,
+                Some(SenderProfile {
+                    nickname: Some("Alice".into()),
+                    card: Some("Alice Card".into()),
+                    avatar: None,
+                })
+            );
         }
         other => panic!("expected ingest, got {other:?}"),
     }
@@ -328,6 +367,10 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             origin_room_id: RoomId::new("qq:group/1"),
             speaker: "u1".into(),
             content: json!({"text": "hello group"}),
+            origin_room_name: Some("来源群".into()),
+            origin_room_avatar: None,
+            sender_name: Some("小明".into()),
+            sender_avatar: None,
         },
     });
     let result = io.recv();
@@ -351,7 +394,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
     assert_eq!(action["params"]["group_id"], "123");
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "[qq:group/1/u1] hello group"}}])
+        json!([{"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hello group"}}])
     );
 
     io.send(&HostToAdapter::Shutdown);
@@ -482,14 +525,17 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             })
             .to_string(),
         );
-        let action: Value = serde_json::from_str(&server_read_text(&mut stream)).unwrap();
-        let mut reply = json!({"status": "ok", "retcode": 0, "data": {"message_id": 9002}});
-        if let Some(echo) = action.get("echo") {
-            reply["echo"] = echo.clone();
+        while let Some(text) = try_server_read_text(&mut stream) {
+            let action: Value = serde_json::from_str(&text).unwrap();
+            let reply = reply_action(&action, "9002");
+            server_send_text(&mut stream, &reply.to_string());
+            if action["action"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("send_"))
+            {
+                let _ = action_tx.send(action);
+            }
         }
-        server_send_text(&mut stream, &reply.to_string());
-        let _ = action_tx.send(action);
-        std::thread::sleep(Duration::from_millis(200));
     });
 
     let mut io = ChildIo::spawn_with_state_db(&format!("ws://127.0.0.1:{port}/"), Some(&state_db));
@@ -497,19 +543,28 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
         AdapterToHost::Register { .. } => {}
         other => panic!("expected register, got {other:?}"),
     }
-    match io.recv() {
-        AdapterToHost::Ingest { envelope, .. } => {
-            assert_eq!(envelope.content["text"], " notice");
-            assert_eq!(
-                envelope.content["segments"],
-                json!([
-                    {"type": "at", "target": "", "all": true},
-                    {"type": "text", "text": " notice"}
-                ])
-            );
+    let mut updated_rooms = Vec::new();
+    loop {
+        match io.recv() {
+            AdapterToHost::UpdateRoom { room_id, name, .. } => {
+                assert_eq!(name.as_deref(), Some("Test Group"));
+                updated_rooms.push(room_id.as_str().to_string());
+            }
+            AdapterToHost::Ingest { envelope, .. } => {
+                assert_eq!(envelope.content["text"], " notice");
+                assert_eq!(
+                    envelope.content["segments"],
+                    json!([
+                        {"type": "at", "target": "", "all": true},
+                        {"type": "text", "text": " notice"}
+                    ])
+                );
+                break;
+            }
+            other => panic!("expected room update or ingest, got {other:?}"),
         }
-        other => panic!("expected ingest, got {other:?}"),
     }
+    assert_eq!(updated_rooms, ["qq:group/123"]);
 
     io.send(&HostToAdapter::Deliver {
         request_id: 10,
@@ -522,6 +577,10 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                 "text": "ordinary",
                 "segments": [{"type": "text", "text": "ordinary"}]
             }),
+            origin_room_name: None,
+            origin_room_avatar: None,
+            sender_name: None,
+            sender_avatar: None,
         },
     });
     match io.recv() {
@@ -554,6 +613,10 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                     {"type": "text", "text": " notice"}
                 ]
             }),
+            origin_room_name: None,
+            origin_room_avatar: None,
+            sender_name: None,
+            sender_avatar: None,
         },
     });
     match io.recv() {

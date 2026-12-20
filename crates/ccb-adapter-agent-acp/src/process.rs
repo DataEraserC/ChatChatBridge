@@ -12,6 +12,7 @@ use ccb_proto::adapter_wire::{
 };
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use ccb_proto::profile::{RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -40,6 +41,10 @@ pub struct ProcessConfig {
     pub adapter_id: String,
     pub room_id: String,
     pub sender_id: String,
+    #[serde(default)]
+    pub room_name: Option<String>,
+    #[serde(default)]
+    pub sender_name: Option<String>,
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -86,6 +91,20 @@ impl ProcessConfig {
         }
         if self.sender_id.trim().is_empty() {
             return Err("sender_id must not be empty".into());
+        }
+        if self
+            .room_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("room_name must not be empty".into());
+        }
+        if self
+            .sender_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("sender_name must not be empty".into());
         }
         if self.argv.is_empty() || self.argv[0].trim().is_empty() {
             return Err("argv must contain the ACP agent command".into());
@@ -173,6 +192,22 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
     let room_id = RoomId::new(config.room_id);
     let sender_id = SenderId::new(config.sender_id);
     let writer = SharedWriter::new();
+    let room_profiles = config
+        .room_name
+        .as_ref()
+        .map(|name| {
+            vec![RoomProfile {
+                room_id: room_id.clone(),
+                name: Some(name.trim().to_string()),
+                avatar: None,
+            }]
+        })
+        .unwrap_or_default();
+    let sender_profile = config.sender_name.as_ref().map(|name| SenderProfile {
+        nickname: Some(name.trim().to_string()),
+        card: None,
+        avatar: None,
+    });
     writer
         .send(&AdapterToHost::Register {
             version: ADAPTER_WIRE_VERSION,
@@ -181,7 +216,9 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
             senders: vec![SenderBinding {
                 room_id: room_id.clone(),
                 sender_id,
+                profile: sender_profile,
             }],
+            room_profiles,
         })
         .map_err(|error| format!("send register: {error}"))?;
 
@@ -482,6 +519,8 @@ unknown_field = 1
             adapter_id: "doubao".into(),
             room_id: "agent:doubao/room-1".into(),
             sender_id: "doubao".into(),
+            room_name: None,
+            sender_name: None,
             argv: vec!["agent".into()],
             cwd: None,
             env: BTreeMap::new(),

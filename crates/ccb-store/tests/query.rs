@@ -75,6 +75,8 @@ fn populate<R: Repository>(repo: &mut R) {
         reply_to: Some(MessageId::new("m1")),
         origin_bridge_id: Some("bridge-1".into()),
         native_message_id: None,
+        origin_room_snapshot_id: None,
+        sender_snapshot_id: None,
     };
     repo.insert_message(m3).unwrap();
     assert_eq!(

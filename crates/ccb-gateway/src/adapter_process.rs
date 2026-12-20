@@ -7,6 +7,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::AdapterId;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, IngestOutcome, PortError};
+use ccb_proto::profile::RoomProfile;
 use ccb_proto::room::Room;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +26,7 @@ pub struct StartedExternalAdapter {
     pub adapter: ExternalAdapter,
     pub rooms: Vec<Room>,
     pub senders: Vec<SenderBinding>,
+    pub room_profiles: Vec<RoomProfile>,
 }
 
 pub struct ExternalAdapter {
@@ -145,6 +147,7 @@ impl ExternalAdapter {
                     adapter_id,
                     rooms,
                     senders,
+                    room_profiles,
                 })) => {
                     if let Err(error) = validate_registration(
                         &config.adapter_id,
@@ -152,6 +155,7 @@ impl ExternalAdapter {
                         &adapter_id,
                         &rooms,
                         &senders,
+                        &room_profiles,
                     ) {
                         adapter.terminate();
                         return Err(error);
@@ -160,6 +164,7 @@ impl ExternalAdapter {
                         adapter,
                         rooms,
                         senders,
+                        room_profiles,
                     });
                 }
                 Ok(AdapterEvent::Message(AdapterToHost::Log { message })) => {
@@ -394,6 +399,7 @@ fn validate_registration(
     adapter_id: &AdapterId,
     rooms: &[Room],
     senders: &[SenderBinding],
+    room_profiles: &[RoomProfile],
 ) -> Result<(), String> {
     if version != ADAPTER_WIRE_VERSION {
         return Err(format!(
@@ -417,6 +423,21 @@ fn validate_registration(
             return Err(format!(
                 "adapter {adapter_id} registered duplicate room {}",
                 room.id
+            ));
+        }
+    }
+    let mut profile_rooms = BTreeSet::new();
+    for profile in room_profiles {
+        if !room_ids.contains(profile.room_id.as_str()) {
+            return Err(format!(
+                "adapter {adapter_id} sent profile for unregistered room {}",
+                profile.room_id
+            ));
+        }
+        if !profile_rooms.insert(profile.room_id.as_str().to_string()) {
+            return Err(format!(
+                "adapter {adapter_id} sent duplicate profile for room {}",
+                profile.room_id
             ));
         }
     }
@@ -448,6 +469,7 @@ fn validate_registration(
 mod tests {
     use super::*;
     use ccb_proto::ids::{RoomId, SenderId};
+    use ccb_proto::profile::RoomProfile;
 
     fn room(adapter: &str, room: &str) -> Room {
         Room::new(RoomId::new(room), AdapterId::new(adapter))
@@ -457,6 +479,7 @@ mod tests {
         SenderBinding {
             room_id: RoomId::new(room),
             sender_id: SenderId::new(sender),
+            profile: None,
         }
     }
 
@@ -470,6 +493,7 @@ mod tests {
             &adapter,
             &rooms,
             &[binding("agent:room/1", "sender")],
+            &[],
         )
         .unwrap();
         let error = validate_registration(
@@ -478,6 +502,7 @@ mod tests {
             &adapter,
             &rooms,
             &[binding("agent:room/missing", "sender")],
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("unregistered room"), "{error}");
@@ -487,6 +512,7 @@ mod tests {
             &adapter,
             &rooms,
             &[binding("agent:room/1", "  ")],
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("empty sender"), "{error}");
@@ -499,8 +525,49 @@ mod tests {
                 binding("agent:room/1", "one"),
                 binding("agent:room/1", "two"),
             ],
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("duplicate sender"), "{error}");
+    }
+
+    #[test]
+    fn registration_validates_room_profiles() {
+        let adapter = AdapterId::new("agent");
+        let rooms = vec![room("agent", "agent:room/1")];
+        let profile = |room_id: &str| RoomProfile {
+            room_id: RoomId::new(room_id),
+            name: Some("Room".into()),
+            avatar: None,
+        };
+        validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[],
+            &[profile("agent:room/1")],
+        )
+        .unwrap();
+        let error = validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[],
+            &[profile("agent:room/missing")],
+        )
+        .unwrap_err();
+        assert!(error.contains("unregistered room"), "{error}");
+        let error = validate_registration(
+            "agent",
+            ADAPTER_WIRE_VERSION,
+            &adapter,
+            &rooms,
+            &[],
+            &[profile("agent:room/1"), profile("agent:room/1")],
+        )
+        .unwrap_err();
+        assert!(error.contains("duplicate profile"), "{error}");
     }
 }

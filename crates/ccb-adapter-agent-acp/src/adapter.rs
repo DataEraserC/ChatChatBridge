@@ -73,6 +73,27 @@ pub fn render_delivery(content: &Value) -> String {
     content.to_string()
 }
 
+fn display_side(name: Option<&str>, id: &str) -> String {
+    match name.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(name) => format!("{name}({id})"),
+        None => id.to_string(),
+    }
+}
+
+/// 投给 agent 的文本带上逻辑来源归属，保留完整原始 ID。
+pub fn render_delivery_request(request: &DeliverRequest) -> String {
+    let content = render_delivery(&request.content);
+    if content.is_empty() {
+        return content;
+    }
+    let room = display_side(
+        request.origin_room_name.as_deref(),
+        request.origin_room_id.as_str(),
+    );
+    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
+    format!("[{room}/{sender}] {content}")
+}
+
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
 
 /// 在线控制请求：Unix socket 上的一行 JSON，也供库调用直接使用。
@@ -315,7 +336,7 @@ impl WorkerState {
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
-        let text = render_delivery(&request.content);
+        let text = render_delivery_request(request);
         if text.is_empty() {
             return Ok("empty".into());
         }

@@ -8,6 +8,7 @@ use ccb_proto::permission::{
     ToolClass, Verdict,
 };
 use ccb_proto::port::DeliverRequest;
+use ccb_proto::profile::AvatarRef;
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, RoomMember, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
@@ -106,6 +107,10 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         origin_room_id: msg.origin_room_id,
         speaker: msg.speaker,
         content: msg.content.clone(),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
     };
     let request_json = serde_json::to_value(&request).unwrap();
     assert_eq!(request_json["content"], json!({"text": "/status"}));
@@ -511,4 +516,61 @@ fn all_contract_types_round_trip() {
         .unwrap(),
         error
     );
+}
+
+#[test]
+fn room_and_message_accept_legacy_json_without_profile_fields() {
+    let room: Room = serde_json::from_value(json!({
+        "id": "qq:1",
+        "adapter_id": "qq",
+        "capabilities": {}
+    }))
+    .unwrap();
+    assert_eq!(room.name, None);
+    assert_eq!(room.avatar, None);
+
+    let message: Message = serde_json::from_value(json!({
+        "id": "m1",
+        "origin_room_id": "qq:1",
+        "speaker": "u1",
+        "content": {"text": "hi"},
+        "reply_to": null,
+        "origin_bridge_id": null,
+        "native_message_id": null
+    }))
+    .unwrap();
+    assert_eq!(message.origin_room_snapshot_id, None);
+    assert_eq!(message.sender_snapshot_id, None);
+
+    let with_profile = Room {
+        name: Some("Room One".into()),
+        avatar: Some(AvatarRef {
+            hash: "h1".into(),
+            media_type: "image/png".into(),
+        }),
+        ..room
+    };
+    let value = serde_json::to_value(&with_profile).unwrap();
+    assert_eq!(value["name"], "Room One");
+    assert_eq!(value["avatar"]["hash"], "h1");
+
+    let envelope: ccb_proto::port::InboundEnvelope = serde_json::from_value(json!({
+        "room_id": "qq:1",
+        "sender_id": "u1",
+        "native_message_id": "n1",
+        "content": {"text": "hi"},
+        "reply_to_native_id": null
+    }))
+    .unwrap();
+    assert_eq!(envelope.sender_profile, None);
+    let request: DeliverRequest = serde_json::from_value(json!({
+        "message_id": "m1",
+        "target_room_id": "qq:2",
+        "origin_room_id": "qq:1",
+        "speaker": "u1",
+        "content": {"text": "hi"}
+    }))
+    .unwrap();
+    assert_eq!(request.origin_room_name, None);
+    assert_eq!(request.sender_name, None);
 }

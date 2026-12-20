@@ -9,3 +9,5 @@ license.workspace = true
 ccb-proto = { path = "../ccb-proto" }
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+sha2 = "0.10"

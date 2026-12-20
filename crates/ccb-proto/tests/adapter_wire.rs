@@ -4,6 +4,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MessageId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::profile::{AvatarData, RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::json;
 
@@ -26,9 +27,29 @@ fn adapter_wire_messages_round_trip() {
         senders: vec![SenderBinding {
             room_id: RoomId::new("fixture:room/1"),
             sender_id: SenderId::new("fixture-agent"),
+            profile: Some(SenderProfile {
+                nickname: Some("Agent".into()),
+                card: None,
+                avatar: None,
+            }),
+        }],
+        room_profiles: vec![RoomProfile {
+            room_id: RoomId::new("fixture:room/1"),
+            name: Some("Fixture Room".into()),
+            avatar: Some(AvatarData {
+                media_type: "image/png".into(),
+                data_base64: "aGVsbG8=".into(),
+            }),
         }],
     };
     assert_eq!(roundtrip(&register), register);
+
+    let update_room = AdapterToHost::UpdateRoom {
+        room_id: RoomId::new("fixture:room/1"),
+        name: Some("Renamed".into()),
+        avatar: None,
+    };
+    assert_eq!(roundtrip(&update_room), update_room);
 
     let ingest = AdapterToHost::Ingest {
         request_id: 1,
@@ -39,6 +60,7 @@ fn adapter_wire_messages_round_trip() {
             content: json!({"text": "hi"}),
             reply_to_native_id: None,
             origin_bridge_id: None,
+            sender_profile: None,
         },
     };
     assert_eq!(roundtrip(&ingest), ingest);
@@ -61,6 +83,13 @@ fn adapter_wire_messages_round_trip() {
             origin_room_id: RoomId::new("fixture:room/1"),
             speaker: "u1".into(),
             content: json!({"text": "hi"}),
+            origin_room_name: Some("Room".into()),
+            origin_room_avatar: Some(ccb_proto::profile::AvatarRef {
+                hash: "h1".into(),
+                media_type: "image/png".into(),
+            }),
+            sender_name: Some("Alice".into()),
+            sender_avatar: None,
         },
     };
     assert_eq!(roundtrip(&deliver), deliver);
@@ -135,6 +164,7 @@ fn adapter_wire_is_tagged_and_versioned() {
         adapter_id: AdapterId::new("fixture"),
         rooms: Vec::new(),
         senders: Vec::new(),
+        room_profiles: Vec::new(),
     })
     .unwrap();
     assert_eq!(register["type"], "register");
@@ -152,6 +182,7 @@ fn adapter_wire_is_tagged_and_versioned() {
             adapter_id: AdapterId::new("fixture"),
             rooms: Vec::new(),
             senders: Vec::new(),
+            room_profiles: Vec::new(),
         }
     );
 
