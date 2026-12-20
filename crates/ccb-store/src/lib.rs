@@ -1,11 +1,16 @@
 //! CCB 核心状态 SQLite 持久化底座：实现 core 的 `Repository` 与审批/审计存储。
 //! ACP 会话映射与配置由 agent 适配器自己的数据库维护。
 
+use ccb_core::query::{
+    MessageQuery, MessageQueryItem, MessageQueryResult, QueryField, QueryFilter, QueryOrder,
+    QueryScalar,
+};
 use ccb_core::repository::{ApprovalAuditStore, Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -454,6 +459,206 @@ impl Repository for SqliteStore {
                 target_room_id: room_id.clone(),
             })
     }
+
+    fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError> {
+        query
+            .validate()
+            .map_err(|error| StoreError(format!("invalid message query: {error}")))?;
+        let mut sql = String::from(
+            "SELECT p.seq, m.data FROM message_projections p
+             JOIN messages m ON m.id = p.message_id
+             WHERE p.merged_room_id = ?",
+        );
+        let mut query_params = vec![SqlValue::Text(query.merged_room_id.as_str().to_string())];
+        if let Some(after_seq) = query.after_seq {
+            sql.push_str(" AND p.seq > ?");
+            query_params.push(SqlValue::Integer(after_seq));
+        }
+        if let Some(before_seq) = query.before_seq {
+            sql.push_str(" AND p.seq < ?");
+            query_params.push(SqlValue::Integer(before_seq));
+        }
+        if let Some(filter) = &query.filter {
+            sql.push_str(" AND (");
+            compile_filter(filter, &mut sql, &mut query_params)?;
+            sql.push(')');
+        }
+        sql.push_str(match query.order {
+            QueryOrder::Asc => " ORDER BY p.seq ASC",
+            QueryOrder::Desc => " ORDER BY p.seq DESC",
+        });
+        sql.push_str(" LIMIT ?");
+        query_params.push(SqlValue::Integer((query.limit + 1) as i64));
+
+        let conn = self.lock();
+        let raw = {
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|error| db_error("prepare query_messages", error))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| db_error("query_messages", error))?;
+            let mut raw = Vec::new();
+            for row in rows {
+                let (seq, data) =
+                    row.map_err(|error| db_error("read query_messages row", error))?;
+                let message: Message = serde_json::from_str(&data)
+                    .map_err(|error| StoreError(format!("decode queried message: {error}")))?;
+                raw.push((seq, message));
+            }
+            raw
+        };
+        let has_more = raw.len() > query.limit;
+        let mut delivery_stmt = if query.include_deliveries {
+            Some(
+                conn.prepare(
+                    "SELECT data FROM deliveries WHERE message_id = ?1 ORDER BY target_room_id",
+                )
+                .map_err(|error| db_error("prepare query_messages deliveries", error))?,
+            )
+        } else {
+            None
+        };
+        let mut messages = Vec::new();
+        for (seq, message) in raw.into_iter().take(query.limit) {
+            let deliveries = match delivery_stmt.as_mut() {
+                Some(stmt) => {
+                    let rows = stmt
+                        .query_map([message.id.as_str()], |row| row.get::<_, String>(0))
+                        .map_err(|error| db_error("query_messages deliveries", error))?;
+                    let mut deliveries = Vec::new();
+                    for row in rows {
+                        let data = row
+                            .map_err(|error| db_error("read query_messages delivery row", error))?;
+                        deliveries.push(parse_delivery(&data));
+                    }
+                    Some(deliveries)
+                }
+                None => None,
+            };
+            messages.push(MessageQueryItem {
+                seq,
+                message,
+                deliveries,
+            });
+        }
+        Ok(MessageQueryResult::finish(messages, has_more, query.order))
+    }
+}
+
+fn field_expr(field: QueryField) -> &'static str {
+    match field {
+        QueryField::Seq => "p.seq",
+        QueryField::MessageId => "m.id",
+        QueryField::OriginRoomId => "m.origin_room_id",
+        QueryField::Speaker => "COALESCE(json_extract(m.data, '$.speaker'), '')",
+        QueryField::NativeMessageId => "COALESCE(m.native_message_id, '')",
+        QueryField::ReplyTo => "COALESCE(json_extract(m.data, '$.reply_to'), '')",
+        QueryField::ContentText => {
+            "CASE WHEN json_type(m.data, '$.content') = 'text' THEN json_extract(m.data, '$.content') WHEN json_type(m.data, '$.content.text') = 'text' THEN json_extract(m.data, '$.content.text') ELSE '' END"
+        }
+    }
+}
+
+fn bind_scalar(scalar: &QueryScalar) -> SqlValue {
+    match scalar {
+        QueryScalar::String(text) => SqlValue::Text(text.clone()),
+        QueryScalar::Integer(value) => SqlValue::Integer(*value),
+    }
+}
+
+fn compile_group(
+    clauses: &[QueryFilter],
+    separator: &str,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), StoreError> {
+    if clauses.is_empty() {
+        return Err(StoreError(
+            "invalid message query: empty and/or filter".into(),
+        ));
+    }
+    sql.push('(');
+    for (index, clause) in clauses.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(separator);
+        }
+        compile_filter(clause, sql, params)?;
+    }
+    sql.push(')');
+    Ok(())
+}
+
+fn compile_compare(
+    field: QueryField,
+    operator: &str,
+    value: &QueryScalar,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    sql.push_str(field_expr(field));
+    sql.push_str(operator);
+    sql.push('?');
+    params.push(bind_scalar(value));
+}
+
+fn compile_filter(
+    filter: &QueryFilter,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) -> Result<(), StoreError> {
+    match filter {
+        QueryFilter::And { clauses } => compile_group(clauses, " AND ", sql, params)?,
+        QueryFilter::Or { clauses } => compile_group(clauses, " OR ", sql, params)?,
+        QueryFilter::Not { clause } => {
+            sql.push_str("NOT (");
+            compile_filter(clause, sql, params)?;
+            sql.push(')');
+        }
+        QueryFilter::Eq { field, value } => {
+            compile_compare(*field, " = ", value, sql, params);
+        }
+        QueryFilter::Ne { field, value } => {
+            compile_compare(*field, " != ", value, sql, params);
+        }
+        QueryFilter::Gt { field, value } => {
+            compile_compare(*field, " > ", value, sql, params);
+        }
+        QueryFilter::Gte { field, value } => {
+            compile_compare(*field, " >= ", value, sql, params);
+        }
+        QueryFilter::Lt { field, value } => {
+            compile_compare(*field, " < ", value, sql, params);
+        }
+        QueryFilter::Lte { field, value } => {
+            compile_compare(*field, " <= ", value, sql, params);
+        }
+        QueryFilter::In { field, value } => {
+            if value.is_empty() {
+                sql.push('0');
+                return Ok(());
+            }
+            sql.push_str(field_expr(*field));
+            sql.push_str(" IN (");
+            for (index, scalar) in value.iter().enumerate() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+                params.push(bind_scalar(scalar));
+            }
+            sql.push(')');
+        }
+        QueryFilter::Contains { field, value } => {
+            sql.push_str("instr(");
+            sql.push_str(field_expr(*field));
+            sql.push_str(", ?) > 0");
+            params.push(SqlValue::Text(value.clone()));
+        }
+    }
+    Ok(())
 }
 
 impl ApprovalAuditStore for SqliteStore {

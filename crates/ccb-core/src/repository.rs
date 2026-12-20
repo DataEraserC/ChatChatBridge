@@ -1,3 +1,4 @@
+use crate::query::{MessageQuery, MessageQueryResult};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
@@ -41,6 +42,9 @@ pub trait Repository {
     fn put_delivery(&mut self, delivery: Delivery);
     fn all_deliveries(&self) -> Vec<Delivery>;
     fn delivery_by_native_id(&self, room_id: &RoomId, native_id: &str) -> Option<DeliveryKey>;
+
+    /// 按 MergedRoom 投影历史查询消息；不返回未投影到该集合的消息。
+    fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError>;
 }
 
 /// 审批与审计持久化接口。core 只定义契约；具体存储由下层实现（SQLite）。

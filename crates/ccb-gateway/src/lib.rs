@@ -1278,4 +1278,104 @@ request_timeout_secs = 2
         );
         assert_eq!(value["name"], "ccb:send");
     }
+
+    #[test]
+    fn mcp_query_messages_tool_is_listed_and_callable() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "ccb-gateway-query-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-query"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "P1"
+adapter_id = "a1"
+
+[[rooms]]
+id = "P2"
+adapter_id = "a2"
+
+[[rooms]]
+id = "P3"
+adapter_id = "a3"
+
+[[merged_rooms]]
+id = "M"
+rooms = ["P1", "P2"]
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let bootstrap = BootstrapConfig::from_toml_str("[permission]\nmode = \"wide\"\n").unwrap();
+        let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+        gateway
+            .runtime
+            .bridge_mut()
+            .ingest(ccb_proto::port::InboundEnvelope {
+                room_id: RoomId::new("P1"),
+                sender_id: SenderId::new("alice"),
+                native_message_id: "n1".into(),
+                content: json!({"text": "hello via mcp"}),
+                reply_to_native_id: None,
+                origin_bridge_id: None,
+            })
+            .unwrap();
+        gateway
+            .mcp_senders
+            .insert("P1".to_string(), "alice".to_string());
+        gateway
+            .mcp_senders
+            .insert("P3".to_string(), "carol".to_string());
+
+        let tools = gateway.list_mcp_tools();
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == "ccb:query_messages"),
+            "{tools:?}"
+        );
+        let result = gateway.call_mcp_tool(&json!({
+            "room_id": "P1",
+            "sender_id": "alice",
+            "name": "ccb:query_messages",
+            "args": {
+                "merged_room_id": "M",
+                "filter": {"op": "contains", "field": "content.text", "value": "mcp"}
+            }
+        }));
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            result["value"]["messages"][0]["message"]["content"]["text"],
+            json!("hello via mcp")
+        );
+        assert!(result["value"]["messages"][0].get("deliveries").is_none());
+
+        let out_of_scope = gateway.call_mcp_tool(&json!({
+            "room_id": "P3",
+            "sender_id": "carol",
+            "name": "ccb:query_messages",
+            "args": {"merged_room_id": "M"}
+        }));
+        assert_eq!(out_of_scope["ok"], false);
+        assert_eq!(out_of_scope["code"], "room_not_in_merged_room");
+
+        let forbidden = gateway.call_mcp_tool(&json!({
+            "room_id": "P3",
+            "sender_id": "alice",
+            "name": "ccb:query_messages",
+            "args": {"merged_room_id": "M"}
+        }));
+        assert_eq!(forbidden["ok"], false);
+        assert_eq!(forbidden["code"], "forbidden");
+
+        gateway.shutdown();
+        let _ = std::fs::remove_file(&db_path);
+    }
 }

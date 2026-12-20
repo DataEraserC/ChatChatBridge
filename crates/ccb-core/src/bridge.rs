@@ -1,5 +1,6 @@
 use crate::broadcast::{plan_broadcast, plan_reply_broadcast};
 use crate::error::CoreError;
+use crate::query::{MessageQuery, MessageQueryResult};
 use crate::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
@@ -508,5 +509,32 @@ impl<R: Repository> Bridge<R> {
         delivery.skip_reason = None;
         self.repo.put_delivery(delivery.clone());
         Ok(delivery)
+    }
+
+    /// 按调用者所在房间的 MergedRoom 成员资格查询集合历史。
+    pub fn query_messages(
+        &self,
+        caller_room_id: &RoomId,
+        query: MessageQuery,
+    ) -> Result<MessageQueryResult, CoreError> {
+        query
+            .validate()
+            .map_err(|error| CoreError::new(ErrorCode::InvalidArgument, error))?;
+        if !self
+            .repo
+            .memberships_for_room(caller_room_id)
+            .contains(&query.merged_room_id)
+        {
+            return Err(CoreError::new(
+                ErrorCode::RoomNotInMergedRoom,
+                format!(
+                    "room {caller_room_id} is not a member of merged room {}",
+                    query.merged_room_id
+                ),
+            ));
+        }
+        self.repo
+            .query_messages(&query)
+            .map_err(|error| CoreError::new(ErrorCode::Internal, error.to_string()))
     }
 }

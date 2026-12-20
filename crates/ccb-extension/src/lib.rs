@@ -9,6 +9,7 @@ pub mod journal;
 pub mod members;
 pub mod permission;
 pub mod plugin_host;
+pub mod query;
 pub mod registry;
 pub mod runtime;
 pub mod send;

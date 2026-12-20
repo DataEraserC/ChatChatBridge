@@ -20,6 +20,7 @@
 | T9 | hold | **未实现**：Discord 适配器呈现示例 | 用于验证每条消息可独立设置昵称/头像的适配器呈现能力，确保 core 不需要平台分支。 |
 | T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
 | T11 | done | 跳过投递状态与适配器投递策略 | 新增终态 `DeliverOutcome::Skipped` / `DeliveryStatus::Skipped`（`skip_reason`）并跨 proto/core/store/gateway 与 `delivery_update` 持久化；core 保留规范消息、投影与投递记录且不自动重试。OneBot 适配器新增自有 SQLite 策略库与 `--state-db` / `--set-policy` / `--get-policy` 管理入口；`mention_all_only` 仅放行含规范 `@全体` 段的消息，其余在发送前回报 `Skipped`。 |
+| T12 | done | Agent 历史消息查询工具 `ccb:query_messages` | 新增只读内置工具（Neutral / Class A / 权限字符 `r`），按调用者房间的 MergedRoom 成员资格查询投影历史；支持递归 `and`/`or`/`not` 与 `eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`in`/`contains` 过滤、`seq` 游标分页、可选投递详情（含 `skipped`）；core 定义独立查询 AST 与限制（深度 8、节点 64、`in` 32、`contains` 256、limit 1–100），SQLite 以固定字段参数化编译执行，Memory/SQLite 语义一致；跳过投递的消息仍可查询。 |
 
 ## 最近已验证
 
@@ -33,3 +34,4 @@
   `Skipped` 落盘并在重开数据库后保留，普通消息在 `mention_all_only` 目标房间记录
   `Skipped` 且适配器不发出任何 OneBot 动作，随后 `@全体` 消息正常 `Sent` 并保留规范消息与投影（2026-12-20）。
 - 真实链路 ACP 会话配置在线管理已验证：`multi-instance doubao-cli 1 doubao acp serve` 声明 `modes` 与 `_permissions`/`model`/`effort` 配置项，在线 `set_config`/`set_mode` 生效并收到服务端 `current_mode_update` / `config_option_update`，期望配置持久化到适配器 SQLite，重启 `session/load` 后续接同一 `session_id` 并重放偏离的期望配置，非法值与未知选项显式报错且不修改持久化期望值（2026-12-20）。
+- `ccb:query_messages` 已由 core 查询语义（嵌套 `and`/`or`/`not`、字段/范围/`in`/子串、游标分页、权限范围与校验上限）、store 的 SQLite/Memory 一致性及重开持久化、extension 权限字符 `r` 与 strict 放行/拒绝、以及网关 MCP `tools/list`/`tools/call` 调用测试覆盖；跳过投递消息可携带 `Skipped` 投递详情被查到（2026-12-20）。

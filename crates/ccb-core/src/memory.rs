@@ -1,3 +1,7 @@
+use crate::query::{
+    MessageQuery, MessageQueryItem, MessageQueryResult, QueryField, QueryFilter, QueryOrder,
+    QueryScalar,
+};
 use crate::repository::{Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
@@ -147,5 +151,160 @@ impl Repository for MemoryRepository {
             .values()
             .find(|d| &d.target_room_id == room_id && d.native_id.as_deref() == Some(native_id))
             .map(Delivery::key)
+    }
+
+    fn query_messages(&self, query: &MessageQuery) -> Result<MessageQueryResult, StoreError> {
+        query
+            .validate()
+            .map_err(|error| StoreError(format!("invalid message query: {error}")))?;
+        let mut matched: Vec<(i64, Message)> = Vec::new();
+        for projections in self.projections.values() {
+            for projection in projections {
+                if projection.merged_room_id != query.merged_room_id {
+                    continue;
+                }
+                if query.after_seq.is_some_and(|after| projection.seq <= after) {
+                    continue;
+                }
+                if query
+                    .before_seq
+                    .is_some_and(|before| projection.seq >= before)
+                {
+                    continue;
+                }
+                let message = self.messages.get(&projection.message_id).ok_or_else(|| {
+                    StoreError(format!(
+                        "projection references missing message {}",
+                        projection.message_id
+                    ))
+                })?;
+                if let Some(filter) = &query.filter
+                    && !filter_matches(filter, projection.seq, message)
+                {
+                    continue;
+                }
+                matched.push((projection.seq, message.clone()));
+            }
+        }
+        matched.sort_by_key(|(seq, _)| *seq);
+        if query.order == QueryOrder::Desc {
+            matched.reverse();
+        }
+        let has_more = matched.len() > query.limit;
+        matched.truncate(query.limit);
+        let mut messages = Vec::with_capacity(matched.len());
+        for (seq, message) in matched {
+            let deliveries = if query.include_deliveries {
+                let mut deliveries: Vec<Delivery> = self
+                    .deliveries
+                    .values()
+                    .filter(|delivery| delivery.message_id == message.id)
+                    .cloned()
+                    .collect();
+                deliveries.sort_by(|left, right| left.target_room_id.cmp(&right.target_room_id));
+                Some(deliveries)
+            } else {
+                None
+            };
+            messages.push(MessageQueryItem {
+                seq,
+                message,
+                deliveries,
+            });
+        }
+        Ok(MessageQueryResult::finish(messages, has_more, query.order))
+    }
+}
+
+fn filter_matches(filter: &QueryFilter, seq: i64, message: &Message) -> bool {
+    match filter {
+        QueryFilter::And { clauses } => clauses
+            .iter()
+            .all(|clause| filter_matches(clause, seq, message)),
+        QueryFilter::Or { clauses } => clauses
+            .iter()
+            .any(|clause| filter_matches(clause, seq, message)),
+        QueryFilter::Not { clause } => !filter_matches(clause, seq, message),
+        QueryFilter::Eq { field, value } => scalar_matches(*field, value, seq, message),
+        QueryFilter::Ne { field, value } => !scalar_matches(*field, value, seq, message),
+        QueryFilter::Gt { field, value } => {
+            compare_ordered(*field, value, seq, message, |a, b| a > b)
+        }
+        QueryFilter::Gte { field, value } => {
+            compare_ordered(*field, value, seq, message, |a, b| a >= b)
+        }
+        QueryFilter::Lt { field, value } => {
+            compare_ordered(*field, value, seq, message, |a, b| a < b)
+        }
+        QueryFilter::Lte { field, value } => {
+            compare_ordered(*field, value, seq, message, |a, b| a <= b)
+        }
+        QueryFilter::In { field, value } => value
+            .iter()
+            .any(|scalar| scalar_matches(*field, scalar, seq, message)),
+        QueryFilter::Contains { field, value } => field_string(*field, message).contains(value),
+    }
+}
+
+fn compare_ordered(
+    field: QueryField,
+    value: &QueryScalar,
+    seq: i64,
+    _message: &Message,
+    predicate: impl FnOnce(i64, i64) -> bool,
+) -> bool {
+    if field != QueryField::Seq {
+        return false;
+    }
+    match value {
+        QueryScalar::Integer(right) => predicate(seq, *right),
+        QueryScalar::String(_) => false,
+    }
+}
+
+fn scalar_matches(field: QueryField, scalar: &QueryScalar, seq: i64, message: &Message) -> bool {
+    if field == QueryField::Seq {
+        return match scalar {
+            QueryScalar::Integer(right) => seq == *right,
+            QueryScalar::String(_) => false,
+        };
+    }
+    match scalar_string(scalar) {
+        Some(text) => field_string(field, message) == text,
+        None => false,
+    }
+}
+
+fn scalar_string(scalar: &QueryScalar) -> Option<&str> {
+    match scalar {
+        QueryScalar::String(text) => Some(text),
+        QueryScalar::Integer(_) => None,
+    }
+}
+
+fn field_string(field: QueryField, message: &Message) -> &str {
+    match field {
+        QueryField::Seq => "",
+        QueryField::MessageId => message.id.as_str(),
+        QueryField::OriginRoomId => message.origin_room_id.as_str(),
+        QueryField::Speaker => message.speaker.as_str(),
+        QueryField::NativeMessageId => message.native_message_id.as_deref().unwrap_or(""),
+        QueryField::ReplyTo => message
+            .reply_to
+            .as_ref()
+            .map(MessageId::as_str)
+            .unwrap_or(""),
+        QueryField::ContentText => content_text(&message.content),
+    }
+}
+
+fn content_text(content: &serde_json::Value) -> &str {
+    match content {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Object(object) => object
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(""),
+        _ => "",
     }
 }

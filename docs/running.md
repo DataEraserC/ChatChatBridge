@@ -114,6 +114,73 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 `skipped` 是终态：迟到 `sent`/`failed` 更新会被忽略，不自动重试，`ccb:retry_delivery` 返回冲突。
 适配器也可以在后台通过 `delivery_update` 把已回 `Sent` 的投递纠正为 `Skipped`。
 
+### Agent 查询历史消息 `ccb:query_messages`
+
+内置只读工具 `ccb:query_messages` 供 Agent 通过 MCP 查询 MergedRoom 历史消息，
+不需要修改或重新编译 `ccb-gateway`。工具描述符为 Neutral 层、Class A，权限字符为 `r`；
+`permission.mode = "strict"` 时需要把 `"r"` 加入 `strict.allowlist`（或由管理员放行），
+所有调用照常写入审计日志。
+
+查询范围与权限：
+
+- 只返回投影到目标 `merged_room_id` 的消息（即进入该集合历史的消息）；未进入集合历史的
+  `ccb:send target=room` 消息不会被查到。
+- 调用者（MCP 绑定的 `room_id`）必须属于请求的 `merged_room_id`，否则返回
+  `room_not_in_merged_room`；MCP 的 `(room_id, sender_id)` 绑定校验与其它工具一致。
+- 查询只读，不会写消息、投递或改变任何状态。被适配器记为 `Skipped` 的消息仍在集合历史中，
+  可以正常查到；传 `include_deliveries = true` 时会返回每条消息的投递记录（含
+  `status`、`skip_reason` 等）。适配器本身不负责历史查询。
+
+参数：
+
+```json
+{
+  "merged_room_id": "fake-target",
+  "filter": {
+    "op": "and",
+    "clauses": [
+      {
+        "op": "or",
+        "clauses": [
+          {"op": "eq", "field": "speaker", "value": "alice"},
+          {"op": "contains", "field": "content.text", "value": "公告"}
+        ]
+      },
+      {
+        "op": "not",
+        "clause": {"op": "eq", "field": "origin_room_id", "value": "qq:group/<group-id>"}
+      }
+    ]
+  },
+  "order": "desc",
+  "limit": 20,
+  "before_seq": null,
+  "after_seq": null,
+  "include_deliveries": true
+}
+```
+
+- `merged_room_id` 必填；`order` 为 `"asc"` 或 `"desc"`（默认 `"desc"`）；`limit` 为
+  1–100（默认 20）；`before_seq` / `after_seq` 为 `seq` 开区间游标；`include_deliveries`
+  默认 `false`。
+- `filter` 是递归 AST，支持 `and` / `or` 任意嵌套 `not` 以及相互嵌套：
+  - `{"op":"and","clauses":[...]}`、`{"op":"or","clauses":[...]}`（列表非空）
+  - `{"op":"not","clause":{...}}`
+  - 比较：`{"op":"eq"|"ne"|"gt"|"gte"|"lt"|"lte","field":...,"value":...}`
+  - 集合：`{"op":"in","field":...,"value":[...]}`
+  - 子串：`{"op":"contains","field":...,"value":"..."}`（大小写敏感）
+- 字段：`seq`（整数）、`message_id`、`origin_room_id`、`speaker`、`native_message_id`、
+  `reply_to`、`content.text`（取字符串内容或 `content.text` 字符串；其它内容形状视为空串）。
+  `gt`/`gte`/`lt`/`lte` 仅支持 `seq`；`contains` 仅支持字符串字段。
+- 限制：过滤树深度 ≤ 8、节点数 ≤ 64、`in` 值个数 ≤ 32、`contains` 值长度 ≤ 256 字符；
+  过滤对象与参数中的未知字段会直接报错。缺失的可选字符串字段（如无 `reply_to`）按空串比较。
+- 返回 `{"messages":[{"seq":...,"message":{...},"deliveries":[...]}],"has_more":...}`；
+  `deliveries` 仅在请求时出现。`has_more = true` 时，`desc` 返回 `next_before_seq` 作为下一页
+  `before_seq`，`asc` 返回 `next_after_seq` 作为下一页 `after_seq`。
+- 查询由核心编译为固定字段、参数化的 SQLite 查询，不接受原始 SQL/OData 字符串；过滤语法
+  （未来若增加 OData/RSQL 前端）与执行/存储层分离。当前 `Message` 尚无时间戳字段，因此暂不
+  提供按时间过滤或中文全文检索。
+
 网关会监督外部适配器进程：检测到进程退出后按退避策略自动重启（初始 500ms，
 每次失败翻倍，上限 10s；重启成功后重置）。重启后的适配器必须重新注册，且房间集合
 与 MCP sender 绑定必须与初次注册一致，否则网关关闭新进程并继续退避。重启窗口内

@@ -2,6 +2,7 @@ use crate::approval::{ApprovalHandle, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS}
 use crate::bus::{ActionBus, ActionResult};
 use crate::commands::{self, CommandEngine, CommandIngest};
 use crate::dispatch::{self, DispatchBook};
+use crate::query::{self, CCB_QUERY_MESSAGES};
 use crate::send::{
     self, CCB_DISPATCH, CCB_DISPATCH_RETRY, CCB_REQUEST_APPROVAL, CCB_RETRY_DELIVERY, CCB_SEND,
     CCB_SU,
@@ -102,6 +103,7 @@ impl<R: Repository> Runtime<R> {
             ),
             CCB_RETRY_DELIVERY => send::execute_retry_delivery(&mut self.bridge, action),
             CCB_REQUEST_APPROVAL => self.execute_request_approval(action, now),
+            CCB_QUERY_MESSAGES => query::execute_query_messages(&self.bridge, action),
             CCB_SU => self.execute_su(action, now),
             _ => self.bus.execute_authorized(action),
         }

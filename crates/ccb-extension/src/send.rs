@@ -141,6 +141,7 @@ pub fn builtin_descriptors() -> Vec<ToolDescriptor> {
             }),
             execution: json!({"kind": "builtin"}),
         },
+        crate::query::query_descriptor(),
     ]
 }
 
