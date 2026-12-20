@@ -28,3 +28,4 @@
 - 审批与审计持久化已由 store 往返、extension 恢复/过期/重放/存储失败回滚、网关审计落盘与重启加载测试覆盖（2026-12-19）。
 - 真实链路 ACP `session/load` 失败（`-32002 Resource not found`）会把会话标为 `broken`、保留原 `session_id` 并显式报错；后续投递持续报错且不静默新建，删除该 `room_id` 记录后重新投递会 `session/new` 并恢复 Agent 回合（2026-12-20）。
 - 真实链路 `/reject <ticket_id>` 已单独验证：插件拒绝 `ccb:dispatch`、Agent 知票号并回传、测试账号发 `/reject` 后桥接账号回复 `rejected approval-ticket-N`，票据持久化为 `rejected`，原动作未执行，后续 `/approve` 同一票据返回 `ApprovalRejected`（2026-12-20）。
+- 真实链路 ACP 会话配置在线管理已验证：`multi-instance doubao-cli 1 doubao acp serve` 声明 `modes` 与 `_permissions`/`model`/`effort` 配置项，在线 `set_config`/`set_mode` 生效并收到服务端 `current_mode_update` / `config_option_update`，期望配置持久化到适配器 SQLite，重启 `session/load` 后续接同一 `session_id` 并重放偏离的期望配置，非法值与未知选项显式报错且不修改持久化期望值（2026-12-20）。
