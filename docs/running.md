@@ -123,8 +123,8 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 
 查询范围与权限：
 
-- 只返回投影到目标 `merged_room_id` 的消息（即进入该集合历史的消息）；未进入集合历史的
-  `ccb:send target=room` 消息不会被查到。
+- 只返回投影到目标 `merged_room_id` 的消息。`ccb:send` 按调用者源房间所属的全部
+  MergedRoom 投影到集合历史并广播，因此发送的消息会进入对应集合历史并可被查到。
 - 调用者（MCP 绑定的 `room_id`）必须属于请求的 `merged_room_id`，否则返回
   `room_not_in_merged_room`；MCP 的 `(room_id, sender_id)` 绑定校验与其它工具一致。
 - 查询只读，不会写消息、投递或改变任何状态。被适配器记为 `Skipped` 的消息仍在集合历史中，
@@ -260,8 +260,9 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 - Agent 的 `argv` 必须启动支持 ACP `protocolVersion = 1` 的子进程。
   例如可用的 ACP 启动方式之一是 `multi-instance doubao-cli 1 ... acp serve`
   （具体实例名与参数按本机 ACP 配置填写）。
-- 工具调用中 `ccb:send` 的目标参数由网关从 MCP 参数中剥离成 Action 目标：
-  `target_kind` 为 `merged_room` 或 `room`，`target_id` 为目标 ID，`content` 为消息内容。
+- 工具调用中 `ccb:send` 只接收 `content`（消息内容），不暴露目标参数；
+  网关以调用者绑定的 `room_id` 作为源房间，按该房间所属的全部 MergedRoom 投影到集合历史，
+  并投递给这些集合成员房间的并集（排除源房间自身）。
 - MCP 调用只能使用适配器 `register.senders` 声明的 `(room_id, sender_id)`；
   绑定到未注册房间、空 sender 或重复绑定都会被网关拒绝启动。
 - ACP 会话映射与选项由 ACP 适配器保存在 `session_db_path` 的
@@ -342,8 +343,8 @@ ccb-adapter-onebot: connected to ws://127.0.0.1:<port>/
 ## 验证端到端链路
 
 1. 用测试发送账号（或群成员）向目标群发送一条普通消息，内容要求 Agent 调用
-   `ccb:send`，并给出 `target_kind = merged_room`、`target_id = <merged-room-id>`
-   与目标文本。
+   `ccb:send`（只需 `content`，例如 `{"content":{"text":"..."}}`）；消息会从
+   Agent 的虚拟房间按所属 MergedRoom 投影并广播回群。
 2. 观察网关日志依次出现：
 
    ```text

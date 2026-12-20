@@ -141,15 +141,18 @@ fn succeeded_value(result: ActionResult) -> Value {
 }
 
 #[test]
-fn ccb_send_room_only_delivers_target_and_does_not_enter_history() {
-    let mut runtime = runtime_wide(vec![room("P1", "a1"), room("P2", "a2")], &["P1", "P2"]);
+fn ccb_send_broadcasts_from_source_room_and_enters_history() {
+    let mut runtime = runtime_wide(
+        vec![room("P1", "a1"), room("P2", "a2"), room("P3", "a3")],
+        &["P1", "P2", "P3"],
+    );
     let result = runtime.call_tool(action(
         "act-1",
         CCB_SEND,
         "P1",
         "u1",
         TargetKind::Room,
-        "P2",
+        "P3",
         json!({"content": {"text": "hello"}}),
     ));
     let value = succeeded_value(result);
@@ -163,45 +166,6 @@ fn ccb_send_room_only_delivers_target_and_does_not_enter_history() {
     assert_eq!(message.origin_room_id, RoomId::new("P1"));
     assert_eq!(message.speaker, "u1");
     assert_eq!(message.content, json!({"text": "hello"}));
-
-    // target=room 不进集合历史
-    assert!(
-        runtime
-            .bridge()
-            .repository()
-            .projections_for_message(&message_id)
-            .is_empty()
-    );
-    let deliveries = runtime.bridge().repository().all_deliveries();
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].message_id, message_id);
-    assert_eq!(deliveries[0].target_room_id, RoomId::new("P2"));
-    assert_eq!(deliveries[0].status, DeliveryStatus::Pending);
-    assert_eq!(runtime.bus().permissions().journal().len(), 1);
-}
-
-#[test]
-fn ccb_send_merged_room_enters_history_and_delivers_other_rooms() {
-    let mut runtime = runtime_wide(
-        vec![
-            room("P1", "a1"),
-            room("P2", "a2"),
-            room("P3", "a3"),
-            room("A", "a4"),
-        ],
-        &["P1", "P2", "P3"],
-    );
-
-    let result = runtime.call_tool(action(
-        "act-1",
-        CCB_SEND,
-        "P1",
-        "u1",
-        TargetKind::MergedRoom,
-        "M",
-        json!({"content": {"text": "to merged"}}),
-    ));
-    let message_id = MessageId::new(succeeded_value(result)["message_id"].as_str().unwrap());
 
     let projections = runtime
         .bridge()
@@ -220,20 +184,46 @@ fn ccb_send_merged_room_enters_history_and_delivers_other_rooms() {
         .map(|d| d.target_room_id)
         .collect();
     targets.sort();
-    // 源房间在集合内时排除源房间，避免回显
     assert_eq!(targets, vec![RoomId::new("P2"), RoomId::new("P3")]);
+    assert_eq!(runtime.bus().permissions().journal().len(), 1);
+}
 
-    // 源房间不在集合内：集合所有房间都收到
+#[test]
+fn ccb_send_projects_to_all_source_memberships_and_never_delivers_to_source() {
+    let mut runtime = runtime_wide(
+        vec![
+            room("P1", "a1"),
+            room("P2", "a2"),
+            room("P3", "a3"),
+            room("P4", "a4"),
+            room("A", "a5"),
+        ],
+        &["P1", "P2", "P3"],
+    );
+    link(runtime.bridge_mut(), "M2", &["P1", "P3", "P4"]);
+
     let result = runtime.call_tool(action(
-        "act-2",
+        "act-1",
         CCB_SEND,
-        "A",
-        "agent-a",
+        "P1",
+        "u1",
         TargetKind::MergedRoom,
-        "M",
-        json!({"content": {"text": "from outside"}}),
+        "M2",
+        json!({"content": {"text": "overlap"}}),
     ));
     let message_id = MessageId::new(succeeded_value(result)["message_id"].as_str().unwrap());
+
+    let projections = runtime
+        .bridge()
+        .repository()
+        .projections_for_message(&message_id);
+    let mut projected: Vec<_> = projections
+        .iter()
+        .map(|p| (p.merged_room_id.as_str(), p.seq))
+        .collect();
+    projected.sort();
+    assert_eq!(projected, vec![("M", 1), ("M2", 1)]);
+
     let mut targets: Vec<_> = runtime
         .bridge()
         .repository()
@@ -245,14 +235,68 @@ fn ccb_send_merged_room_enters_history_and_delivers_other_rooms() {
     targets.sort();
     assert_eq!(
         targets,
-        vec![RoomId::new("P1"), RoomId::new("P2"), RoomId::new("P3")]
+        vec![RoomId::new("P2"), RoomId::new("P3"), RoomId::new("P4")]
     );
-    let projections = runtime
-        .bridge()
-        .repository()
-        .projections_for_message(&message_id);
-    assert_eq!(projections.len(), 1);
-    assert_eq!(projections[0].seq, 2);
+
+    // 源房间不在任何 MergedRoom：保留 canonical 消息，但不投影、不投递。
+    let result = runtime.call_tool(action(
+        "act-2",
+        CCB_SEND,
+        "A",
+        "agent-a",
+        TargetKind::MergedRoom,
+        "M",
+        json!({"content": {"text": "outside"}}),
+    ));
+    let message_id = MessageId::new(succeeded_value(result)["message_id"].as_str().unwrap());
+    assert!(
+        runtime
+            .bridge()
+            .repository()
+            .projections_for_message(&message_id)
+            .is_empty()
+    );
+    assert!(
+        runtime
+            .bridge()
+            .repository()
+            .all_deliveries()
+            .into_iter()
+            .all(|d| d.message_id != message_id)
+    );
+    assert!(
+        runtime
+            .bridge()
+            .repository()
+            .get_message(&message_id)
+            .is_some()
+    );
+}
+
+#[test]
+fn ccb_send_rejects_legacy_target_args() {
+    let mut runtime = runtime_wide(vec![room("P1", "a1"), room("P2", "a2")], &["P1", "P2"]);
+    let result = runtime.call_tool(action(
+        "act-1",
+        CCB_SEND,
+        "P1",
+        "u1",
+        TargetKind::MergedRoom,
+        "M",
+        json!({
+            "target_kind": "merged_room",
+            "target_id": "M",
+            "content": {"text": "nope"}
+        }),
+    ));
+    assert!(matches!(
+        result,
+        ActionResult::Failed {
+            code: ErrorCode::InvalidArgument,
+            ..
+        }
+    ));
+    assert!(runtime.bridge().repository().all_deliveries().is_empty());
 }
 
 #[test]

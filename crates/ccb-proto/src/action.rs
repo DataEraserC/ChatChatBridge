@@ -4,8 +4,9 @@ use crate::room::SenderRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Action / `ccb:send` 的唯一允许目标类型。
-/// `MergedRoom` 进集合历史并投影；`Room` 只投该房间、不进集合历史。
+/// Action 的通用目标类型，用于寻址目标房间或集合。
+/// 不决定 `ccb:send` 的广播语义：`ccb:send` 始终从 `source_room_id` 按该房间的
+/// MergedRoom 成员关系投影与广播。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {

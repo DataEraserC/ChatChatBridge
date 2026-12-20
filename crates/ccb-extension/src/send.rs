@@ -2,9 +2,9 @@ use crate::bus::ActionResult;
 use crate::registry::ToolRegistry;
 use ccb_core::bridge::Bridge;
 use ccb_core::repository::Repository;
-use ccb_proto::action::{Action, TargetKind};
+use ccb_proto::action::Action;
 use ccb_proto::error::{ContractViolation, ErrorCode};
-use ccb_proto::ids::{MergedRoomId, MessageId, PluginId, RoomId};
+use ccb_proto::ids::{MessageId, PluginId, RoomId};
 use ccb_proto::message::DeliveryKey;
 use ccb_proto::permission::{PermissionChars, ToolClass};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
@@ -152,28 +152,24 @@ pub fn register_builtin_descriptors(registry: &mut ToolRegistry) -> Result<(), C
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendArgs {
+    content: serde_json::Value,
+}
+
 pub fn execute_send<R: Repository>(bridge: &mut Bridge<R>, action: &Action) -> ActionResult {
-    let Some(content) = action.args.get("content").cloned() else {
-        return ActionResult::Failed {
-            code: ErrorCode::InvalidArgument,
-            message: "ccb:send requires args.content".into(),
-        };
+    let args: SendArgs = match serde_json::from_value(action.args.clone()) {
+        Ok(args) => args,
+        Err(error) => {
+            return failed(
+                ErrorCode::InvalidArgument,
+                format!("invalid ccb:send args: {error}"),
+            );
+        }
     };
     let speaker = action.effective_sender.sender_id.as_str().to_string();
-    let result = match action.target_kind {
-        TargetKind::MergedRoom => bridge.send_to_merged_room(
-            &action.source_room_id,
-            &MergedRoomId::new(action.target_id.clone()),
-            speaker,
-            content,
-        ),
-        TargetKind::Room => bridge.send_to_room(
-            &action.source_room_id,
-            &RoomId::new(action.target_id.clone()),
-            speaker,
-            content,
-        ),
-    };
+    let result = bridge.send_from_room(&action.source_room_id, speaker, args.content);
     match result {
         Ok(message_id) => ActionResult::Succeeded {
             value: json!({"message_id": message_id}),

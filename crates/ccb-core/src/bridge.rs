@@ -341,7 +341,29 @@ impl<R: Repository> Bridge<R> {
         Ok(())
     }
 
-    /// `ccb:send target=room`：只投目标房间，不进集合历史（不写投影）。
+    /// `ccb:send`：以源房间身份正常发言，按源房间所属 MergedRoom 投影并广播。
+    /// 投影到所有包含源房间的 MergedRoom，投递给这些集合成员的并集减去源房间自身。
+    pub fn send_from_room(
+        &mut self,
+        origin_room_id: &RoomId,
+        speaker: impl Into<String>,
+        content: Value,
+    ) -> Result<MessageId, CoreError> {
+        let message = self.create_generated_message(origin_room_id, speaker.into(), content)?;
+        let origin_memberships = self.repo.memberships_for_room(origin_room_id);
+        let plan = plan_broadcast(origin_room_id, &origin_memberships, |merged| {
+            self.repo.rooms_in_merged_room(merged)
+        });
+        for merged_room_id in &plan.projection_merged_rooms {
+            self.repo
+                .append_projection(merged_room_id.clone(), message.id.clone());
+        }
+        self.enqueue_deliveries(&message, plan.target_rooms)?;
+        Ok(message.id)
+    }
+
+    /// 底层单房间定向投递（不写投影），仅供 `ccb:dispatch` 等特殊工具使用；
+    /// 普通发言应走 `send_from_room`。
     pub fn send_to_room(
         &mut self,
         source_room_id: &RoomId,
@@ -357,35 +379,6 @@ impl<R: Repository> Bridge<R> {
             )
         })?;
         self.enqueue_deliveries(&message, std::iter::once(target_room.id))?;
-        Ok(message.id)
-    }
-
-    /// `ccb:send target=merged_room`：进该集合历史（投影），并投集合内除源房间外的房间。
-    pub fn send_to_merged_room(
-        &mut self,
-        source_room_id: &RoomId,
-        merged_room_id: &MergedRoomId,
-        speaker: impl Into<String>,
-        content: Value,
-    ) -> Result<MessageId, CoreError> {
-        if !self.repo.merged_room_exists(merged_room_id) {
-            return Err(CoreError::new(
-                ErrorCode::TargetNotFound,
-                format!("unknown merged room {merged_room_id}"),
-            ));
-        }
-        let mut targets = self.repo.rooms_in_merged_room(merged_room_id);
-        if targets.is_empty() {
-            return Err(CoreError::new(
-                ErrorCode::InvalidArgument,
-                format!("merged room {merged_room_id} has no rooms"),
-            ));
-        }
-        targets.remove(source_room_id);
-        let message = self.create_generated_message(source_room_id, speaker.into(), content)?;
-        self.repo
-            .append_projection(merged_room_id.clone(), message.id.clone());
-        self.enqueue_deliveries(&message, targets)?;
         Ok(message.id)
     }
 

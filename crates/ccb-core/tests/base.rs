@@ -133,6 +133,65 @@ fn overlapping_merged_rooms_deliver_once_per_target_room() {
 }
 
 #[test]
+fn send_from_room_broadcasts_from_source_memberships_and_excludes_source() {
+    // M1 {P1, P2}, M2 {P1, P3}; L 不属于任何 MergedRoom。
+    let mut bridge = bridge_with(&["P1", "P2", "P3", "L"]);
+    for (m, rooms) in [("M1", &["P1", "P2"][..]), ("M2", &["P1", "P3"][..])] {
+        bridge.register_merged_room(merged(m));
+        for r in rooms.iter().copied() {
+            bridge
+                .link_room(MergedRoomId::new(m), RoomId::new(r))
+                .unwrap();
+        }
+    }
+
+    let msg = bridge
+        .send_from_room(&RoomId::new("P1"), "agent", json!({"text": "hi"}))
+        .unwrap();
+    let message = bridge.repository().get_message(&msg).unwrap();
+    assert_eq!(message.origin_room_id, RoomId::new("P1"));
+    assert_eq!(message.speaker, "agent");
+
+    let mut projections = bridge.repository().projections_for_message(&msg);
+    projections.sort_by(|a, b| a.merged_room_id.as_str().cmp(b.merged_room_id.as_str()));
+    assert_eq!(
+        projections
+            .iter()
+            .map(|p| (p.merged_room_id.as_str(), p.seq))
+            .collect::<Vec<_>>(),
+        vec![("M1", 1), ("M2", 1)]
+    );
+
+    let mut targets: Vec<_> = bridge
+        .repository()
+        .all_deliveries()
+        .into_iter()
+        .filter(|d| d.message_id == msg)
+        .map(|d| d.target_room_id)
+        .collect();
+    targets.sort();
+    assert_eq!(targets, vec![RoomId::new("P2"), RoomId::new("P3")]);
+
+    let solo = bridge
+        .send_from_room(&RoomId::new("L"), "solo", json!({"text": "solo"}))
+        .unwrap();
+    assert!(
+        bridge
+            .repository()
+            .projections_for_message(&solo)
+            .is_empty()
+    );
+    assert!(
+        bridge
+            .repository()
+            .all_deliveries()
+            .into_iter()
+            .all(|d| d.message_id != solo)
+    );
+    assert!(bridge.repository().get_message(&solo).is_some());
+}
+
+#[test]
 fn room_outside_any_merged_room_is_stored_without_projections_or_deliveries() {
     let mut bridge = bridge_with(&["L1"]);
     let msg = accepted_id(bridge.ingest(envelope("L1", "n1", "solo")).unwrap());

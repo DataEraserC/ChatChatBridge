@@ -175,8 +175,8 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
     assert_eq!(params["room_id"], "agent:doubao/room-1");
     assert_eq!(params["sender_id"], "doubao");
     assert_eq!(params["name"], "ccb:send");
-    assert_eq!(params["args"]["target_kind"], "merged_room");
-    assert_eq!(params["args"]["target_id"], "fake-target");
+    assert!(params["args"].get("target_kind").is_none());
+    assert!(params["args"].get("target_id").is_none());
     assert_eq!(params["args"]["content"]["text"], "hello agent");
 
     adapter.shutdown();

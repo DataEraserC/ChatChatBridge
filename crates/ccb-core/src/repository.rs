@@ -32,7 +32,7 @@ pub trait Repository {
     fn insert_message(&mut self, message: Message) -> Result<(), StoreError>;
     fn get_message(&self, id: &MessageId) -> Option<Message>;
 
-    /// 给 `target=merged_room` 的消息追加投影，返回该 MergedRoom 内的 seq。
+    /// 给消息追加 MergedRoom 投影，返回该 MergedRoom 内的 seq。
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64;
     fn projections_for_message(&self, message_id: &MessageId) -> Vec<MessageProjection>;
 

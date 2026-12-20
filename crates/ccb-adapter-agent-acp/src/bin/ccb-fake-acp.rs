@@ -618,8 +618,6 @@ fn call_mcp_tool(server: &Value, prompt_text: &str) -> Value {
                 "params": {
                     "name": tool_name,
                     "arguments": {
-                        "target_kind": "merged_room",
-                        "target_id": "fake-target",
                         "content": {"text": prompt_text}
                     }
                 }

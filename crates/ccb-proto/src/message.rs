@@ -29,7 +29,7 @@ impl Message {
     }
 }
 
-/// 只给 `target=merged_room` 的消息；`seq` 在 MergedRoom 内单调递增。
+/// 消息进入 MergedRoom 历史的投影；`seq` 在 MergedRoom 内单调递增。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageProjection {

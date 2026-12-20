@@ -20,7 +20,7 @@ use ccb_extension::plugin_host::{
 };
 use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
-use ccb_extension::send::{CCB_DISPATCH, CCB_SEND, register_builtin_descriptors};
+use ccb_extension::send::{CCB_DISPATCH, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{AdapterToHost, SenderBinding, WireResult};
 use ccb_proto::error::ErrorCode;
@@ -997,29 +997,10 @@ fn build_command_engine(
 }
 
 fn mcp_tool_descriptor(descriptor: &ToolDescriptor) -> Value {
-    let schema = if descriptor.name == CCB_SEND {
-        let content_schema = descriptor
-            .input_schema
-            .get("properties")
-            .and_then(|properties| properties.get("content"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        json!({
-            "type": "object",
-            "required": ["target_kind", "target_id", "content"],
-            "properties": {
-                "target_kind": {"type": "string", "enum": ["merged_room", "room"]},
-                "target_id": {"type": "string"},
-                "content": content_schema
-            }
-        })
-    } else {
-        descriptor.input_schema.clone()
-    };
     json!({
         "name": descriptor.name,
         "description": format!("CCB tool {}", descriptor.name),
-        "inputSchema": schema
+        "inputSchema": descriptor.input_schema.clone()
     })
 }
 
@@ -1028,31 +1009,6 @@ fn build_action_target(
     source_room_id: &str,
     args: Value,
 ) -> Result<(TargetKind, String, Value), String> {
-    if name == CCB_SEND {
-        let mut object = args
-            .as_object()
-            .cloned()
-            .ok_or_else(|| "ccb:send arguments must be an object".to_string())?;
-        let kind = object
-            .remove("target_kind")
-            .and_then(|value| value.as_str().map(str::to_string))
-            .ok_or_else(|| "ccb:send requires target_kind (room|merged_room)".to_string())?;
-        let target_kind = match kind.as_str() {
-            "merged_room" => TargetKind::MergedRoom,
-            "room" => TargetKind::Room,
-            other => {
-                return Err(format!(
-                    "ccb:send target_kind must be room or merged_room, got {other}"
-                ));
-            }
-        };
-        let target_id = object
-            .remove("target_id")
-            .and_then(|value| value.as_str().map(str::to_string))
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| "ccb:send requires non-empty target_id".to_string())?;
-        return Ok((target_kind, target_id, Value::Object(object)));
-    }
     if name == CCB_DISPATCH
         && let Some(merged) = args
             .get("merged_room_id")
@@ -1113,6 +1069,7 @@ fn generate_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ccb_extension::send::CCB_SEND;
 
     #[test]
     fn config_parses_rooms_and_external_adapters() {
@@ -1246,35 +1203,30 @@ request_timeout_secs = 2
     }
 
     #[test]
-    fn ccb_send_mcp_args_map_target_out_of_action_args() {
-        let (kind, id, args) = build_action_target(
-            CCB_SEND,
-            "agent:r",
-            json!({
-                "target_kind": "merged_room",
-                "target_id": "M",
-                "content": {"text": "hi"}
-            }),
-        )
-        .unwrap();
-        assert_eq!(kind, TargetKind::MergedRoom);
-        assert_eq!(id, "M");
+    fn ccb_send_mcp_args_use_source_room_and_keep_content_only() {
+        let (kind, id, args) =
+            build_action_target(CCB_SEND, "agent:r", json!({"content": {"text": "hi"}})).unwrap();
+        assert_eq!(kind, TargetKind::Room);
+        assert_eq!(id, "agent:r");
         assert_eq!(args, json!({"content": {"text": "hi"}}));
-
-        let error = build_action_target(CCB_SEND, "agent:r", json!({"content": {"text": "hi"}}))
-            .unwrap_err();
-        assert!(error.contains("target_kind"));
     }
 
     #[test]
-    fn mcp_tool_descriptor_exposes_send_target() {
+    fn mcp_tool_descriptor_exposes_send_content_only() {
         let mut registry = ToolRegistry::new();
         register_builtin_descriptors(&mut registry).unwrap();
         let send = registry.get(CCB_SEND).unwrap();
         let value = mcp_tool_descriptor(send);
-        assert_eq!(
-            value["inputSchema"]["required"],
-            json!(["target_kind", "target_id", "content"])
+        assert_eq!(value["inputSchema"]["required"], json!(["content"]));
+        assert!(
+            value["inputSchema"]["properties"]
+                .get("target_kind")
+                .is_none()
+        );
+        assert!(
+            value["inputSchema"]["properties"]
+                .get("target_id")
+                .is_none()
         );
         assert_eq!(value["name"], "ccb:send");
     }
