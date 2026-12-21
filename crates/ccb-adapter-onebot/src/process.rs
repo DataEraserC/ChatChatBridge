@@ -883,6 +883,7 @@ fn handle_host_message(
             }
             Ok(HostAction::Continue)
         }
+        HostToAdapter::AvatarBlob { .. } => Ok(HostAction::Continue),
         HostToAdapter::ReloadConfig { .. } => {
             Err("config reload must be handled by the adapter loop".into())
         }

@@ -73,12 +73,16 @@ startup_timeout_secs = 5
 deliver_timeout_secs = 10
 
 # Discord 适配器：Webhook 出站 + Bot Token 入站，一个连接可维护多个频道房间。
-# 房间需同时登记到 [[rooms]] 与 mergedroom。token 与 Webhook URL 只放本地 600 配置，
-# 不要提交真实值。
+# 房间需同时登记到 [[rooms]] 与 mergedroom。token、Webhook URL 与 R2 凭证只放本地 600
+# 配置或环境变量，不要提交真实值。
+# 可选 R2 头像公共桶：settings 配 r2_endpoint / r2_bucket / r2_public_base_url，
+# 凭证可用 r2_access_key_id / r2_secret_access_key 或环境变量
+# CCB_DISCORD_R2_ACCESS_KEY_ID / CCB_DISCORD_R2_SECRET_ACCESS_KEY。
+# avatar_url_template 设置时优先作为手动覆盖；使用 R2 时不要配置该字段。
 [[adapter_connections]]
 id = "discord-main"
 adapter_id = "discord"
-settings = { bot_token = "<bot-token>", avatar_url_template = "https://cdn.example/{avatar_hash}" }
+settings = { bot_token = "<bot-token>", r2_endpoint = "https://<account-id>.r2.cloudflarestorage.com", r2_bucket = "<bucket>", r2_public_base_url = "https://<public-r2-base>" }
 
 [[adapter_rooms]]
 room_id = "discord:channel/<channel-id>"

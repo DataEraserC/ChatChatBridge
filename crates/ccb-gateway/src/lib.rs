@@ -30,7 +30,7 @@ use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::message::DeliveryKey;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
-use ccb_proto::profile::RoomProfile;
+use ccb_proto::profile::{AvatarData, RoomProfile};
 use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig, MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
@@ -907,6 +907,20 @@ impl Gateway {
                             "ccb-gateway: adapter {adapter_id} sent unexpected reload result"
                         );
                     }
+                    AdapterEvent::Message(AdapterToHost::FetchAvatar { request_id, hash }) => {
+                        let result = avatar_data_result(self.runtime.bridge().repository(), &hash);
+                        let sent = self
+                            .external_adapters
+                            .get_mut(&adapter_id)
+                            .and_then(|slot| slot.adapter.as_mut())
+                            .map(|adapter| adapter.send_avatar_blob(request_id, result));
+                        if let Some(Err(error)) = sent {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id}: {:?} {}",
+                                error.code, error.message
+                            );
+                        }
+                    }
                     AdapterEvent::Message(AdapterToHost::UpdateRoom {
                         room_id,
                         name,
@@ -1763,11 +1777,13 @@ impl Gateway {
             external_adapters,
             ..
         } = self;
+        let avatar_store = runtime.bridge().repository().clone();
         let result = runtime.bridge_mut().flush_outbox(|adapter_id, request| {
             let key = adapter_id.as_str();
             if let Some(slot) = external_adapters.get_mut(key) {
                 if let Some(adapter) = slot.adapter.as_mut() {
-                    return adapter.deliver(request);
+                    let mut fetch_avatar = |hash: &str| avatar_data_result(&avatar_store, hash);
+                    return adapter.deliver(request, &mut fetch_avatar);
                 }
                 return Err(PortError {
                     code: ErrorCode::Internal,
@@ -1803,6 +1819,25 @@ impl Gateway {
                 );
             }
         }
+    }
+}
+
+fn avatar_data_result(store: &SqliteStore, hash: &str) -> WireResult<AvatarData> {
+    use base64::Engine as _;
+    match store.get_avatar_blob(hash) {
+        Some(blob) => WireResult::Ok {
+            value: AvatarData {
+                media_type: blob.media_type,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(blob.data),
+            },
+        },
+        None => WireResult::Err {
+            error: PortError {
+                code: ErrorCode::TargetNotFound,
+                message: format!("avatar {hash} not found"),
+                retryable: false,
+            },
+        },
     }
 }
 

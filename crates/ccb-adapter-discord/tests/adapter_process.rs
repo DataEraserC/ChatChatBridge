@@ -1,15 +1,15 @@
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
-use ccb_proto::profile::AvatarRef;
+use ccb_proto::profile::{AvatarData, AvatarRef};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-fn read_request(stream: &mut TcpStream) -> (String, Value) {
+fn read_raw_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 512];
     let header_end = loop {
@@ -35,8 +35,107 @@ fn read_request(stream: &mut TcpStream) -> (String, Value) {
         assert!(n > 0, "connection closed before request body");
         raw.extend_from_slice(&chunk[..n]);
     }
-    let body = serde_json::from_slice(&raw[header_end..header_end + content_length]).unwrap();
-    (header_text, body)
+    (
+        header_text,
+        raw[header_end..header_end + content_length].to_vec(),
+    )
+}
+
+fn read_request(stream: &mut TcpStream) -> (String, Value) {
+    let (headers, body) = read_raw_request(stream);
+    (headers, serde_json::from_slice(&body).unwrap())
+}
+
+fn serve_requests(
+    listener: TcpListener,
+    expected: usize,
+    responses: Vec<(&'static str, &'static str)>,
+) -> std::thread::JoinHandle<Vec<(String, Vec<u8>)>> {
+    std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut captured = Vec::new();
+        while captured.len() < expected && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let (headers, body) = read_raw_request(&mut stream);
+                    let (status, response_body) = responses
+                        .get(captured.len())
+                        .copied()
+                        .unwrap_or(("200 OK", "{}"));
+                    write_response(&mut stream, status, response_body);
+                    captured.push((headers, body));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept test request: {error}"),
+            }
+        }
+        captured
+    })
+}
+
+fn deliver_with_avatar(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    request_id: u64,
+    request: DeliverRequest,
+    avatar_base64: Option<&str>,
+) -> (usize, DeliverOutcome) {
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Deliver {
+            request_id,
+            request,
+        })
+        .unwrap()
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut fetches = 0;
+    loop {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let message: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+        match message {
+            AdapterToHost::FetchAvatar {
+                request_id: fetch_id,
+                hash: _,
+            } => {
+                fetches += 1;
+                let data_base64 = avatar_base64.expect("unexpected FetchAvatar request");
+                let response = HostToAdapter::AvatarBlob {
+                    request_id: fetch_id,
+                    result: WireResult::Ok {
+                        value: AvatarData {
+                            media_type: "image/png".into(),
+                            data_base64: data_base64.into(),
+                        },
+                    },
+                };
+                writeln!(stdin, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                stdin.flush().unwrap();
+            }
+            AdapterToHost::Log { .. } => {}
+            AdapterToHost::DeliverResult {
+                request_id: id,
+                result,
+            } => {
+                assert_eq!(id, request_id);
+                match result {
+                    WireResult::Ok { value } => return (fetches, value),
+                    WireResult::Err { error } => panic!("deliver failed: {error:?}"),
+                }
+            }
+            other => panic!("unexpected adapter message: {other:?}"),
+        }
+    }
 }
 
 fn write_response(stream: &mut TcpStream, status: &str, body: &str) {
@@ -433,4 +532,169 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
     );
     assert_eq!(body_two["username"], "Bob");
     let _ = std::fs::remove_file(&db_path);
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+#[test]
+fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let webhook_port = webhook_listener.local_addr().unwrap().port();
+    let r2_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r2_port = r2_listener.local_addr().unwrap().port();
+    let webhook_server = serve_requests(
+        webhook_listener,
+        4,
+        vec![
+            ("200 OK", r#"{"id":"d-1"}"#),
+            ("200 OK", r#"{"id":"d-2"}"#),
+            ("200 OK", r#"{"id":"d-3"}"#),
+            ("200 OK", r#"{"id":"d-4"}"#),
+        ],
+    );
+    let r2_server = serve_requests(
+        r2_listener,
+        3,
+        vec![
+            ("200 OK", ""),
+            ("500 Internal Server Error", "<Error/>"),
+            ("200 OK", ""),
+        ],
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
+        .args([
+            "--adapter-id",
+            "discord",
+            "--rooms",
+            "discord:channel/1",
+            "--timeout-ms",
+            "5000",
+        ])
+        .env(
+            "CCB_DISCORD_WEBHOOK_URL",
+            format!("http://127.0.0.1:{webhook_port}/api/webhooks/1/token"),
+        )
+        .env(
+            "CCB_DISCORD_R2_ENDPOINT",
+            format!("http://127.0.0.1:{r2_port}"),
+        )
+        .env("CCB_DISCORD_R2_BUCKET", "media")
+        .env(
+            "CCB_DISCORD_R2_PUBLIC_BASE_URL",
+            "https://cdn.example.test/media/",
+        )
+        .env("CCB_DISCORD_R2_ACCESS_KEY_ID", "test-access")
+        .env("CCB_DISCORD_R2_SECRET_ACCESS_KEY", "test-secret")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let register: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(register, AdapterToHost::Register { .. }));
+
+    let deliveries = [
+        (
+            1,
+            request("m-1", "Alice", "1001", "hash-a"),
+            Some("aGVsbG8tYQ=="),
+            1,
+            "d-1",
+        ),
+        (
+            2,
+            request("m-2", "Bob", "1002", "hash-b"),
+            Some("aGVsbG8tYg=="),
+            1,
+            "d-2",
+        ),
+        (
+            3,
+            request("m-3", "Bob", "1002", "hash-b"),
+            Some("aGVsbG8tYg=="),
+            1,
+            "d-3",
+        ),
+        (4, request("m-4", "Alice", "1001", "hash-a"), None, 0, "d-4"),
+    ];
+    for (request_id, request, avatar, expected_fetches, native_id) in deliveries {
+        let (fetches, outcome) =
+            deliver_with_avatar(&mut stdin, &mut stdout, request_id, request, avatar);
+        assert_eq!(fetches, expected_fetches);
+        assert_eq!(
+            outcome,
+            DeliverOutcome::Sent {
+                native_id: native_id.into()
+            }
+        );
+    }
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Shutdown).unwrap()
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let webhooks = webhook_server.join().unwrap();
+    assert_eq!(webhooks.len(), 4);
+    let bodies: Vec<Value> = webhooks
+        .iter()
+        .map(|(_, body)| serde_json::from_slice(body).unwrap())
+        .collect();
+    assert_eq!(
+        bodies[0]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-a"
+    );
+    assert!(bodies[1].get("avatar_url").is_none());
+    assert_eq!(
+        bodies[2]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-b"
+    );
+    assert_eq!(
+        bodies[3]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-a"
+    );
+
+    let uploads = r2_server.join().unwrap();
+    assert_eq!(uploads.len(), 3);
+    for (index, (headers, body)) in uploads.iter().enumerate() {
+        let (hash, expected_body) = if index == 1 || index == 2 {
+            ("hash-b", b"hello-b".as_slice())
+        } else {
+            ("hash-a", b"hello-a".as_slice())
+        };
+        assert!(
+            headers
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with(&format!("PUT /media/avatars/{hash} HTTP/1.1"))
+        );
+        assert_eq!(header_value(headers, "content-type"), Some("image/png"));
+        assert_eq!(body.as_slice(), expected_body);
+        let amz_date = header_value(headers, "x-amz-date").unwrap();
+        assert_eq!(amz_date.len(), 16);
+        assert!(amz_date.ends_with('Z'));
+        let authorization = header_value(headers, "authorization").unwrap();
+        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
+        assert!(authorization.contains("/auto/s3/aws4_request, "));
+        assert!(
+            authorization
+                .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+        );
+        let payload_hash = header_value(headers, "x-amz-content-sha256").unwrap();
+        assert_eq!(payload_hash.len(), 64);
+    }
 }

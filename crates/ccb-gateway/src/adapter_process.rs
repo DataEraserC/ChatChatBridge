@@ -8,7 +8,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::AdapterId;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, IngestOutcome, PortError};
-use ccb_proto::profile::RoomProfile;
+use ccb_proto::profile::{AvatarData, RoomProfile};
 use ccb_proto::room::Room;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -229,7 +229,11 @@ impl ExternalAdapter {
         self.alive
     }
 
-    pub fn deliver(&mut self, request: DeliverRequest) -> Result<DeliverOutcome, PortError> {
+    pub fn deliver(
+        &mut self,
+        request: DeliverRequest,
+        fetch_avatar: &mut dyn FnMut(&str) -> WireResult<AvatarData>,
+    ) -> Result<DeliverOutcome, PortError> {
         if !self.alive {
             return Err(self.not_running_error());
         }
@@ -272,6 +276,25 @@ impl ExternalAdapter {
                         "ccb-gateway: adapter {} sent an unexpected deliver result",
                         self.adapter_id
                     );
+                }
+                Ok(AdapterEvent::Message(AdapterToHost::FetchAvatar {
+                    request_id: fetch_id,
+                    hash,
+                })) => {
+                    let result = fetch_avatar(&hash);
+                    let response = HostToAdapter::AvatarBlob {
+                        request_id: fetch_id,
+                        result,
+                    };
+                    if let Err(error) = self.write_message(&response) {
+                        self.alive = false;
+                        return Ok(DeliverOutcome::Unknown {
+                            error: Some(format!(
+                                "adapter {} avatar response write failed: {}",
+                                self.adapter_id, error.message
+                            )),
+                        });
+                    }
                 }
                 Ok(AdapterEvent::Exited) => {
                     self.alive = false;
@@ -371,6 +394,19 @@ impl ExternalAdapter {
                 }
             }
         }
+    }
+
+    pub fn send_avatar_blob(
+        &mut self,
+        request_id: u64,
+        result: WireResult<AvatarData>,
+    ) -> Result<(), PortError> {
+        let message = HostToAdapter::AvatarBlob { request_id, result };
+        let outcome = self.write_message(&message);
+        if outcome.is_err() {
+            self.alive = false;
+        }
+        outcome
     }
 
     pub fn send_ingest_result(

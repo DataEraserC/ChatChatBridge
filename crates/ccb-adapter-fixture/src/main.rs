@@ -6,7 +6,7 @@ use ccb_proto::adapter_wire::{
 };
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, InboundEnvelope};
-use ccb_proto::profile::{RoomProfile, SenderProfile};
+use ccb_proto::profile::{AvatarData, RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -19,6 +19,8 @@ struct Args {
     sender_id: String,
     room_name: Option<String>,
     sender_name: Option<String>,
+    sender_avatar: Option<AvatarData>,
+    fetch_avatar: Option<String>,
     updates: Vec<(String, String)>,
     text: String,
     capture: Option<String>,
@@ -39,6 +41,8 @@ fn parse_args() -> Result<Args, String> {
     let mut sender_id = "fixture-user".to_string();
     let mut room_name = None;
     let mut sender_name = None;
+    let mut sender_avatar = None;
+    let mut fetch_avatar = None;
     let mut updates = Vec::new();
     let mut text = "hello".to_string();
     let mut capture = None;
@@ -69,6 +73,13 @@ fn parse_args() -> Result<Args, String> {
             "--sender-id" => sender_id = next()?,
             "--room-name" => room_name = Some(next()?),
             "--sender-name" => sender_name = Some(next()?),
+            "--sender-avatar" => {
+                sender_avatar = Some(AvatarData {
+                    media_type: "image/png".into(),
+                    data_base64: next()?,
+                });
+            }
+            "--fetch-avatar" => fetch_avatar = Some(next()?),
             "--update-room" => {
                 let value = next()?;
                 let (room_id, name) = value.split_once('=').ok_or_else(|| {
@@ -126,6 +137,8 @@ fn parse_args() -> Result<Args, String> {
         sender_id,
         room_name,
         sender_name,
+        sender_avatar,
+        fetch_avatar,
         updates,
         text,
         capture,
@@ -192,7 +205,7 @@ fn run() -> Result<(), String> {
     let sender_profile = args.sender_name.as_ref().map(|name| SenderProfile {
         nickname: Some(name.clone()),
         card: None,
-        avatar: None,
+        avatar: args.sender_avatar.clone(),
     });
     send(
         &mut writer,
@@ -260,16 +273,48 @@ fn run() -> Result<(), String> {
                 request_id,
                 request,
             } => {
+                let mut fetched_avatar = None;
+                if let Some(hash) = &args.fetch_avatar {
+                    send(
+                        &mut writer,
+                        &AdapterToHost::FetchAvatar {
+                            request_id: 9001,
+                            hash: hash.clone(),
+                        },
+                    )
+                    .map_err(|error| format!("send fetch avatar: {error}"))?;
+                    line.clear();
+                    let read = reader
+                        .read_line(&mut line)
+                        .map_err(|error| format!("read avatar response: {error}"))?;
+                    if read == 0 {
+                        return Err("host closed before avatar response".into());
+                    }
+                    let response: HostToAdapter = serde_json::from_str(line.trim())
+                        .map_err(|error| format!("decode avatar response: {error}"))?;
+                    match response {
+                        HostToAdapter::AvatarBlob {
+                            request_id: 9001,
+                            result: WireResult::Ok { value },
+                        } => fetched_avatar = Some(value),
+                        other => {
+                            return Err(format!("unexpected avatar response: {other:?}"));
+                        }
+                    }
+                }
                 if let Some(path) = &args.capture {
                     let mut file = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(path)
                         .map_err(|error| format!("open capture {path}: {error}"))?;
-                    let record = json!({
+                    let mut record = json!({
                         "request_id": request_id,
                         "request": request,
                     });
+                    if let Some(avatar) = &fetched_avatar {
+                        record["avatar"] = json!(avatar);
+                    }
                     writeln!(file, "{record}")
                         .map_err(|error| format!("write capture {path}: {error}"))?;
                     file.flush()
@@ -309,7 +354,7 @@ fn run() -> Result<(), String> {
                     .map_err(|error| format!("send delivery update: {error}"))?;
                 }
             }
-            HostToAdapter::IngestResult { .. } => {}
+            HostToAdapter::IngestResult { .. } | HostToAdapter::AvatarBlob { .. } => {}
             HostToAdapter::ReloadConfig { request_id } => {
                 if let Some(path) = &args.reload_capture {
                     let mut file = OpenOptions::new()

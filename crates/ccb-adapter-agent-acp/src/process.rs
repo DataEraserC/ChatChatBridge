@@ -392,7 +392,7 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
                     })
                     .map_err(|error| format!("send deliver result: {error}"))?;
             }
-            HostToAdapter::IngestResult { .. } => {}
+            HostToAdapter::IngestResult { .. } | HostToAdapter::AvatarBlob { .. } => {}
             HostToAdapter::ReloadConfig { request_id } => {
                 let result = match reload_config(source.as_ref(), &current_config) {
                     Ok((next_config, outcome)) => {

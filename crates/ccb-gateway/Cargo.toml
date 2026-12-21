@@ -9,6 +9,7 @@ ccb-core = { path = "../ccb-core" }
 ccb-extension = { path = "../ccb-extension" }
 ccb-proto = { path = "../ccb-proto" }
 ccb-store = { path = "../ccb-store" }
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

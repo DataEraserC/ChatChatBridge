@@ -6,6 +6,7 @@
 //! 或本地参数/环境变量（独立运行与测试用）。
 
 mod gateway;
+mod r2;
 
 use base64::Engine as _;
 use ccb_proto::adapter_wire::{
@@ -21,11 +22,16 @@ use gateway::GatewayEvent;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::time::{Duration, Instant};
 
 const WEBHOOK_URL_ENV: &str = "CCB_DISCORD_WEBHOOK_URL";
 const BOT_TOKEN_ENV: &str = "CCB_DISCORD_BOT_TOKEN";
+const R2_ENDPOINT_ENV: &str = "CCB_DISCORD_R2_ENDPOINT";
+const R2_BUCKET_ENV: &str = "CCB_DISCORD_R2_BUCKET";
+const R2_PUBLIC_BASE_URL_ENV: &str = "CCB_DISCORD_R2_PUBLIC_BASE_URL";
+const R2_ACCESS_KEY_ID_ENV: &str = "CCB_DISCORD_R2_ACCESS_KEY_ID";
+const R2_SECRET_ACCESS_KEY_ENV: &str = "CCB_DISCORD_R2_SECRET_ACCESS_KEY";
 const CONTENT_LIMIT: usize = 2000;
 const USERNAME_LIMIT: usize = 80;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
@@ -39,6 +45,7 @@ struct Config {
     rooms: Vec<String>,
     webhooks: BTreeMap<String, String>,
     avatar_url_template: Option<String>,
+    r2: Option<r2::R2Config>,
     timeout: Duration,
     bot_token: Option<String>,
 }
@@ -101,15 +108,20 @@ impl Config {
             .iter()
             .map(|room| (room.clone(), webhook_url.clone()))
             .collect();
-        let bot_token = std::env::var(BOT_TOKEN_ENV)
-            .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty());
+        let bot_token = env_text(BOT_TOKEN_ENV);
+        let r2 = r2::resolve_r2(
+            env_text(R2_ENDPOINT_ENV),
+            env_text(R2_BUCKET_ENV),
+            env_text(R2_PUBLIC_BASE_URL_ENV),
+            env_text(R2_ACCESS_KEY_ID_ENV),
+            env_text(R2_SECRET_ACCESS_KEY_ENV),
+        )?;
         Ok(Self {
             adapter_id,
             rooms,
             webhooks,
             avatar_url_template,
+            r2,
             timeout: Duration::from_millis(timeout_ms),
             bot_token,
         })
@@ -137,6 +149,18 @@ impl Config {
         };
         let bot_token = text_field("bot_token");
         let avatar_url_template = text_field("avatar_url_template");
+        let r2 = r2::resolve_r2(
+            r2::settings_text(&connection.settings, "r2_endpoint")
+                .or_else(|| env_text(R2_ENDPOINT_ENV)),
+            r2::settings_text(&connection.settings, "r2_bucket")
+                .or_else(|| env_text(R2_BUCKET_ENV)),
+            r2::settings_text(&connection.settings, "r2_public_base_url")
+                .or_else(|| env_text(R2_PUBLIC_BASE_URL_ENV)),
+            r2::settings_text(&connection.settings, "r2_access_key_id")
+                .or_else(|| env_text(R2_ACCESS_KEY_ID_ENV)),
+            r2::settings_text(&connection.settings, "r2_secret_access_key")
+                .or_else(|| env_text(R2_SECRET_ACCESS_KEY_ENV)),
+        )?;
         let timeout_ms = connection
             .settings
             .get("timeout_ms")
@@ -176,10 +200,18 @@ impl Config {
             rooms,
             webhooks,
             avatar_url_template,
+            r2,
             timeout: Duration::from_millis(timeout_ms),
             bot_token,
         })
     }
+}
+
+fn env_text(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn validate_webhook_url(url: &str, field: &str) -> Result<(), String> {
@@ -304,6 +336,8 @@ fn run() -> Result<(), String> {
     }
 
     let mut ingest_seq = 0u64;
+    let mut avatar_request_id = 0u64;
+    let mut uploader = r2::AvatarUploader::default();
     loop {
         match host_rx.try_recv() {
             Ok(Ok(message)) => match message {
@@ -311,16 +345,22 @@ fn run() -> Result<(), String> {
                     request_id,
                     request,
                 } => {
-                    let result = match deliver(&agent, &config, request) {
-                        Ok(outcome) => WireResult::Ok { value: outcome },
-                        Err(error) => WireResult::Err { error },
+                    let timeout = config.timeout;
+                    let mut fetch_avatar = |hash: &str| {
+                        avatar_request_id += 1;
+                        request_avatar(hash, avatar_request_id, &mut writer, &host_rx, timeout)
                     };
+                    let result =
+                        match deliver(&agent, &config, &mut uploader, request, &mut fetch_avatar) {
+                            Ok(outcome) => WireResult::Ok { value: outcome },
+                            Err(error) => WireResult::Err { error },
+                        };
                     send(
                         &mut writer,
                         &AdapterToHost::DeliverResult { request_id, result },
                     )?;
                 }
-                HostToAdapter::IngestResult { .. } => {}
+                HostToAdapter::IngestResult { .. } | HostToAdapter::AvatarBlob { .. } => {}
                 HostToAdapter::ReloadConfig { request_id } => {
                     let result = (|| -> Result<AdapterReloadOutcome, String> {
                         let next = if let Some((db_path, db_adapter_id)) = &config_db {
@@ -354,6 +394,9 @@ fn run() -> Result<(), String> {
                         } else if let Some(state) = inbound.as_mut() {
                             state.rooms = next.rooms.iter().cloned().collect();
                             state.agent = next_agent.clone();
+                        }
+                        if next.r2 != config.r2 {
+                            uploader.clear();
                         }
                         config = next;
                         agent = next_agent;
@@ -609,9 +652,18 @@ impl Inbound {
 }
 
 /// 把逻辑投递请求映射为 Discord Webhook JSON；示例只接受文本/提及段。
+#[cfg(test)]
 fn webhook_payload(
     request: &DeliverRequest,
     avatar_url_template: Option<&str>,
+) -> Result<Value, String> {
+    let url = avatar_url(avatar_url_template, request);
+    webhook_payload_with_url(request, url.as_deref())
+}
+
+fn webhook_payload_with_url(
+    request: &DeliverRequest,
+    avatar_url: Option<&str>,
 ) -> Result<Value, String> {
     let body = content_text(&request.content)?;
     let room = display_side(
@@ -639,7 +691,7 @@ fn webhook_payload(
         "username": name,
         "content": truncate_chars(&content, CONTENT_LIMIT),
     });
-    if let Some(url) = avatar_url(avatar_url_template, request) {
+    if let Some(url) = avatar_url.map(str::trim).filter(|url| !url.is_empty()) {
         payload["avatar_url"] = json!(url);
     }
     Ok(payload)
@@ -790,13 +842,133 @@ fn with_wait_param(webhook_url: &str) -> String {
     }
 }
 
+fn request_avatar(
+    hash: &str,
+    request_id: u64,
+    writer: &mut impl Write,
+    host_rx: &mpsc::Receiver<Result<HostToAdapter, String>>,
+    timeout: Duration,
+) -> Result<AvatarData, String> {
+    send(
+        writer,
+        &AdapterToHost::FetchAvatar {
+            request_id,
+            hash: hash.to_string(),
+        },
+    )?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("fetch avatar {hash}: timed out"));
+        }
+        match host_rx.recv_timeout(remaining) {
+            Ok(Ok(HostToAdapter::AvatarBlob {
+                request_id: id,
+                result,
+            })) if id == request_id => {
+                return match result {
+                    WireResult::Ok { value } => Ok(value),
+                    WireResult::Err { error } => Err(format!(
+                        "fetch avatar {hash}: {:?} {}",
+                        error.code, error.message
+                    )),
+                };
+            }
+            Ok(Ok(HostToAdapter::IngestResult { .. })) => {}
+            Ok(Ok(HostToAdapter::AvatarBlob { request_id: id, .. })) => {
+                return Err(format!("fetch avatar {hash}: unexpected response id {id}"));
+            }
+            Ok(Ok(other)) => {
+                return Err(format!(
+                    "fetch avatar {hash}: unexpected host message {other:?}"
+                ));
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(format!("fetch avatar {hash}: timed out"));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("host closed stdin".into());
+            }
+        }
+    }
+}
+
+fn resolve_avatar_url(
+    agent: &ureq::Agent,
+    config: &Config,
+    uploader: &mut r2::AvatarUploader,
+    request: &DeliverRequest,
+    fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
+) -> Option<String> {
+    if config.avatar_url_template.is_some() {
+        return avatar_url(config.avatar_url_template.as_deref(), request);
+    }
+    let (Some(r2_config), Some(avatar)) = (config.r2.as_ref(), request.sender_avatar.as_ref())
+    else {
+        return None;
+    };
+    if let Some(url) = uploader.cached(&avatar.hash) {
+        return Some(url.to_string());
+    }
+    let blob = match fetch_avatar(&avatar.hash) {
+        Ok(blob) => blob,
+        Err(error) => {
+            eprintln!(
+                "ccb-adapter-discord: avatar {} unavailable: {error}",
+                avatar.hash
+            );
+            return None;
+        }
+    };
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(blob.data_base64.trim()) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        Ok(_) => {
+            eprintln!("ccb-adapter-discord: avatar {} is empty", avatar.hash);
+            return None;
+        }
+        Err(error) => {
+            eprintln!(
+                "ccb-adapter-discord: avatar {} base64 invalid: {error}",
+                avatar.hash
+            );
+            return None;
+        }
+    };
+    let media_type = blob.media_type.trim();
+    let media_type = if media_type.is_empty() {
+        avatar.media_type.trim()
+    } else {
+        media_type
+    };
+    let media_type = if media_type.is_empty() {
+        "application/octet-stream"
+    } else {
+        media_type
+    };
+    match uploader.publish(agent, r2_config, &avatar.hash, media_type, &bytes) {
+        Ok(url) => Some(url),
+        Err(error) => {
+            eprintln!(
+                "ccb-adapter-discord: avatar {} upload failed: {error}",
+                avatar.hash
+            );
+            None
+        }
+    }
+}
+
 fn deliver(
     agent: &ureq::Agent,
     config: &Config,
+    uploader: &mut r2::AvatarUploader,
     request: DeliverRequest,
+    fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Result<DeliverOutcome, PortError> {
+    let resolved_avatar = resolve_avatar_url(agent, config, uploader, &request, fetch_avatar);
     let payload =
-        webhook_payload(&request, config.avatar_url_template.as_deref()).map_err(|message| {
+        webhook_payload_with_url(&request, resolved_avatar.as_deref()).map_err(|message| {
             PortError {
                 code: ErrorCode::InvalidArgument,
                 message,
@@ -1112,6 +1284,47 @@ mod tests {
         assert_eq!(
             config.avatar_url_template.as_deref(),
             Some("https://cdn.example/{avatar_hash}")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_loads_r2_settings_from_database() {
+        let path = std::env::temp_dir().join(format!(
+            "ccb-discord-r2-config-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connections = vec![ccb_proto::room::AdapterConnectionConfig {
+            id: "discord-main".into(),
+            adapter_id: "discord".into(),
+            settings: json!({
+                "r2_endpoint": "https://account.r2.cloudflarestorage.com",
+                "r2_bucket": "media",
+                "r2_public_base_url": "https://cdn.example.test",
+                "r2_access_key_id": "placeholder-access",
+                "r2_secret_access_key": "placeholder-secret"
+            }),
+        }];
+        let rooms = vec![ccb_proto::room::AdapterRoomConfig {
+            room_id: "discord:channel/1".into(),
+            adapter_id: "discord".into(),
+            connection_id: "discord-main".into(),
+            settings: json!({"webhook_url": "https://example.test/hook"}),
+        }];
+        {
+            let mut store = ccb_store::SqliteStore::open(&path).unwrap();
+            store.replace_adapter_config(&connections, &rooms).unwrap();
+        }
+        let config = Config::from_db("discord", path.to_str().unwrap()).unwrap();
+        let r2 = config.r2.unwrap();
+        assert_eq!(r2.bucket, "media");
+        assert_eq!(
+            r2.public_url("hash"),
+            "https://cdn.example.test/avatars/hash"
         );
         let _ = std::fs::remove_file(&path);
     }

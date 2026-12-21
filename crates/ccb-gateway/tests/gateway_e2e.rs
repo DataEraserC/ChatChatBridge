@@ -1538,3 +1538,84 @@ strict = { allowlist = ["r"] }
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&reload_capture);
 }
+
+#[test]
+fn external_adapter_fetches_avatar_blob_during_delivery() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-avatar-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let capture_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-avatar-capture-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let avatar_base64 = "aGVsbG8tYQ==";
+    let avatar_hash = "07173551b133c20f9a2f28b8c47fd713d131fd578644123e5d5e7b48eb6e847e";
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-avatar"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--sender-name", "Alice",
+    "--sender-avatar", "{avatar_base64}",
+    "--fetch-avatar", "{avatar_hash}",
+    "--text", "hello avatar",
+    "--capture", "{capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        capture = capture_path.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let record = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Ok(text) = std::fs::read_to_string(&capture_path)
+            && let Some(line) = text.lines().find(|line| !line.trim().is_empty())
+        {
+            break serde_json::from_str::<Value>(line).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for avatar fetch delivery"
+        );
+    };
+    assert_eq!(record["request"]["target_room_id"], "fixture:room/2");
+    assert_eq!(record["request"]["sender_avatar"]["hash"], avatar_hash);
+    assert_eq!(record["avatar"]["media_type"], "image/png");
+    assert_eq!(record["avatar"]["data_base64"], avatar_base64);
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&capture_path);
+}

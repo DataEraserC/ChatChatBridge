@@ -124,6 +124,23 @@ fn adapter_wire_messages_round_trip() {
     };
     assert_eq!(roundtrip(&skipped_update), skipped_update);
 
+    let fetch_avatar = AdapterToHost::FetchAvatar {
+        request_id: 4,
+        hash: "abc123".into(),
+    };
+    assert_eq!(roundtrip(&fetch_avatar), fetch_avatar);
+
+    let avatar_blob = HostToAdapter::AvatarBlob {
+        request_id: 4,
+        result: WireResult::Ok {
+            value: AvatarData {
+                media_type: "image/png".into(),
+                data_base64: "aGVsbG8=".into(),
+            },
+        },
+    };
+    assert_eq!(roundtrip(&avatar_blob), avatar_blob);
+
     let error = HostToAdapter::IngestResult {
         request_id: 3,
         result: WireResult::Err {

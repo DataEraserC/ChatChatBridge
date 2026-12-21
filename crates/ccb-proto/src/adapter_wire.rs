@@ -9,7 +9,7 @@ use crate::profile::{AvatarData, RoomProfile, SenderProfile};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_WIRE_VERSION: u32 = 3;
+pub const ADAPTER_WIRE_VERSION: u32 = 4;
 
 /// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +83,10 @@ pub enum AdapterToHost {
         request_id: u64,
         result: WireResult<AdapterReloadOutcome>,
     },
+    FetchAvatar {
+        request_id: u64,
+        hash: String,
+    },
     Log {
         message: String,
     },
@@ -101,6 +105,10 @@ pub enum HostToAdapter {
     },
     ReloadConfig {
         request_id: u64,
+    },
+    AvatarBlob {
+        request_id: u64,
+        result: WireResult<AvatarData>,
     },
     Shutdown,
 }

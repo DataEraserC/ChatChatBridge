@@ -72,6 +72,7 @@ dependencies = [
  "ccb-store",
  "futures-util",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "ureq",
@@ -123,6 +124,7 @@ dependencies = [
 name = "ccb-gateway"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "ccb-core",
  "ccb-extension",
  "ccb-proto",
