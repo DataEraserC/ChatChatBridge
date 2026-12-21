@@ -25,8 +25,11 @@ adapter_id = "doubao"
 id = "qq-agent-room"
 rooms = ["qq:group/<group-id>", "agent:doubao/room-1"]
 
-# OneBot 连接与房间：连接 settings 为 account / url / 可选 token；
+# OneBot 连接与房间：连接 settings 为 account / url / 可选 token / 可选 file_relay_base；
 # 房间 settings 为空对象。一个适配器进程可维护多条连接。
+# 容器内 OneBot（如 podman 中的 SnowLuma）在该连接 settings 写
+# file_relay_base = "http://host.containers.internal:3131" 启用文件中继；
+# 未写 file_relay_base 的连接不中继，本地 file.path 原样透传（适合同机裸跑/共享文件系统）。
 [[adapter_connections]]
 id = "qq-main"
 adapter_id = "qq"
@@ -66,10 +69,13 @@ args = [
 # 头像默认开启；不需要时在 args 末尾追加 "--no-avatars"。
 # 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）、
 # --avatar-mode blob|public-url|both（默认 blob；both 同时上报字节与 qlogo 公网 URL）。
-# OneBot 跑在 podman/docker 容器里时，本地 file 段需经文件中继换成容器可 GET 的 URL：
-# 追加 "--file-relay-base", "http://host.containers.internal:3131",
-# "--file-relay-listen", "0.0.0.0:3131"（可再加 "--file-relay-dir" / "--file-relay-max-bytes"）。
-# 未配置 --file-relay-base 时本地路径原样透传（适合同机裸跑 OneBot）。
+# OneBot 连接把宿主机本地文件转成容器内可访问 URL 的 HTTP 文件中继：
+# 进程级共享服务端参数（仅当至少一条连接设置了 file_relay_base 时启动监听）：
+# "--file-relay-listen"（默认 0.0.0.0:3131）、"--file-relay-dir"（默认 state-db 同目录 relay/）、
+# "--file-relay-max-bytes"（默认 4 GiB）。
+# 是否启用、以及容器侧看到的暴露地址，按连接写在 adapter_connections.settings.file_relay_base；
+# 适配器进程级不再接受 --file-relay-base（独立单连接模式仍可用）。
+# 同机裸跑、不设置 file_relay_base 的连接，本地路径原样透传。
 # 独立运行（不经网关）时可改用 --account/--url/--rooms 与 CCB_ONEBOT_TOKEN。
 startup_timeout_secs = 5
 deliver_timeout_secs = 15

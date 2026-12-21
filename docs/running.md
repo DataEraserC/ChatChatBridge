@@ -152,10 +152,12 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   OneBot 在发送任何动作前逐个准备文件，任一文件不可读或中继失败则整次投递返回不可重试失败、
   不会只发文字却报告成功；Discord 在单条消息内上传，文件失败按链接/不可用占位降级。
   `name` 缺省时用文件名或路径末段，`mime` 缺省时按二进制流处理。
-- OneBot 常跑在 podman/docker 容器里，看不到宿主机文件系统。配置文件中继后，
-  `file.path` 会先被复制到本机 `--file-relay-dir` 并换成
-  `{--file-relay-base}/f/<token>/<文件名>` 的短期只读 URL 再交给 `upload_*_file`；
-  `file.url` 则原样透传，由 OneBot 容器自行下载。
+- OneBot 常跑在 podman/docker 容器里，看不到宿主机文件系统。文件中继按**连接**
+  配置：在 `adapter_connections.settings` 写 `file_relay_base`（容器内可达的暴露地址，
+  如 `http://host.containers.internal:3131`）的连接会把 `file.path` 先复制到本机
+  `--file-relay-dir` 并换成 `{file_relay_base}/f/<token>/<文件名>` 的短期只读 URL
+  再交给 `upload_*_file`；未写 `file_relay_base` 的连接不中继，本地路径原样透传
+  （适合同机裸跑或共享文件系统）。`file.url` 始终原样透传，由 OneBot 自行下载。
 - 未来新增的段类型对旧适配器是未知段：消费方必须降级为占位文本
   （如 `[未知消息段: video]`），不能让整条投递失败；`opaque` 只在来源平台适配器还原，
   其他适配器同样占位降级（如 `[qq 消息段: face]`）。
@@ -296,10 +298,13 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   以及头像选项 `--avatar-size <40|100|140|640>`（默认 `640`）、`--avatar-ttl-secs <秒>`
   （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、
   `--avatar-mode <blob|public-url|both>`（默认 `blob`）、`--no-avatars`（禁用头像），
-  以及可选的容器文件中继参数 `--file-relay-base <容器可访问的桥地址>`（不配则不启用）、
-  `--file-relay-listen <host:port>`（默认 `0.0.0.0:3131`）、
+  以及文件中继参数：是否启用及容器看到的暴露地址在连接 `settings.file_relay_base`
+  （容器内可达地址，如 `http://host.containers.internal:3131`；不写则该连接不中继），
+  适配器进程级仅保留共享服务端选项 `--file-relay-listen <host:port>`（默认 `0.0.0.0:3131`）、
   `--file-relay-dir <目录>`（默认 `--state-db` 同目录的 `relay/`）与
-  `--file-relay-max-bytes <字节>`（默认 4 GiB）；
+  `--file-relay-max-bytes <字节>`（默认 4 GiB），仅当至少一条连接设置 `file_relay_base`
+  时才启动监听；数据库模式下不接受进程级 `--file-relay-base`（会报错提示改用连接配置），
+  独立单连接模式仍可用 `--file-relay-base <容器可访问的桥地址>` 开启中继；
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
   若该适配器在 `[[adapter_connections]]` 中登记了连接（`settings.account`、`settings.url`、
   可选 `settings.token`），则从 `[[adapter_rooms]]` 读取各连接绑定的房间清单并忽略
@@ -337,9 +342,11 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `file` 段逐个上传为文件消息（`upload_group_file` / `upload_private_file`，群聊/私聊按目标
   房间类型选择）。文件先全部准备（本地路径校验可读并复制进文件中继，http(s) URL 原样透传），
   任一文件准备失败则整次投递返回不可重试失败且不发送任何动作，不会只发文字却报告成功。
-  SnowLuma 在 podman 容器内时，配置 `--file-relay-base http://host.containers.internal:3131`
-  与 `--file-relay-listen 0.0.0.0:3131` 即可让容器取回宿主机本地文件；中继按 128-bit
-  随机 token 提供只读 URL，保留 24 小时并自动清理过期文件。返回 `native_id` 优先取正文消息
+  SnowLuma 在 podman 容器内时，在该连接 `settings` 加
+  `file_relay_base = "http://host.containers.internal:3131"`（服务监听默认
+  `0.0.0.0:3131`；同适配器下其它非容器连接不写该项即可原样透传本地路径），
+  即可让容器取回宿主机本地文件；中继按 128-bit 随机 token 提供只读 URL，
+  保留 24 小时并自动清理过期文件。返回 `native_id` 优先取正文消息
   ID，纯文件/纯归属时取对应动作 ID。入站非图片附件若为 http(s) URL 映射为规范 `file` 段。
 - ACP Agent 适配器：`ccb-adapter-agent-acp` 优先读取网关注入的
   `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 对应数据库配置（每个 Agent 一条连接与一个

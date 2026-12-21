@@ -6,8 +6,8 @@
 //! `{public_base}/f/{token}/{文件名}` 交给 OneBot；容器通过
 //! `host.containers.internal` 取回文件。
 //!
-//! 只有配置了 `[file_relay]`（本适配器通过 CLI 参数）才启用；未配置时本地路径
-//! 原样透传，兼容 OneBot 与桥共享文件系统或本机裸跑的场景。
+//! 按连接 `settings.file_relay_base` 启用（独立单连接模式仍可用 CLI 参数）；未配置的
+//! 连接不中继，本地路径原样透传，兼容 OneBot 与桥共享文件系统或本机裸跑的场景。
 
 use std::fs;
 use std::io::{self, Read, Write};

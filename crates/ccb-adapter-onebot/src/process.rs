@@ -33,12 +33,14 @@ pub struct ConnectionConfig {
     pub url: String,
     pub token: Option<String>,
     pub rooms: Vec<String>,
+    /// 该连接使用的文件中继公网基址；None 表示不中继，本地路径原样透传。
+    pub file_relay_base: Option<String>,
 }
 
+/// 文件中继 HTTP 服务端配置（进程级共享；是否启用按连接决定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRelayConfig {
+pub struct FileRelayServerConfig {
     pub listen: String,
-    pub public_base: String,
     pub dir: PathBuf,
     pub max_publish_bytes: u64,
 }
@@ -50,7 +52,7 @@ pub struct Config {
     pub state_db: Option<String>,
     pub send_timeout: Duration,
     pub avatar: AvatarConfig,
-    pub file_relay: Option<FileRelayConfig>,
+    pub file_relay: FileRelayServerConfig,
     config_db: Option<String>,
     default_token: Option<String>,
 }
@@ -138,59 +140,42 @@ impl Config {
             return Err("--state-db must not be empty".into());
         }
         avatar.validate()?;
-        let file_relay = match file_relay_base {
-            Some(base) => {
-                let base = base.trim().trim_end_matches('/').to_string();
-                if !base.starts_with("http://") && !base.starts_with("https://") {
-                    return Err("--file-relay-base must start with http:// or https://".into());
+        let relay_server_options_set = file_relay_listen.is_some()
+            || file_relay_dir.is_some()
+            || file_relay_max_bytes.is_some();
+        let listen = file_relay_listen.unwrap_or_else(|| "0.0.0.0:3131".to_string());
+        let listen = listen.trim().to_string();
+        if listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(format!(
+                "invalid --file-relay-listen {listen:?}: expected host:port"
+            ));
+        }
+        let dir = match file_relay_dir {
+            Some(dir) => {
+                let dir = dir.trim().to_string();
+                if dir.is_empty() {
+                    return Err("--file-relay-dir must not be empty".into());
                 }
-                if base == "http:" || base == "https:" || base.ends_with("//") {
-                    return Err("--file-relay-base must include a host".into());
-                }
-                let listen = file_relay_listen.unwrap_or_else(|| "0.0.0.0:3131".to_string());
-                let listen = listen.trim().to_string();
-                if listen.parse::<std::net::SocketAddr>().is_err() {
-                    return Err(format!(
-                        "invalid --file-relay-listen {listen:?}: expected host:port"
-                    ));
-                }
-                let dir = match file_relay_dir {
-                    Some(dir) => {
-                        let dir = dir.trim().to_string();
-                        if dir.is_empty() {
-                            return Err("--file-relay-dir must not be empty".into());
-                        }
-                        PathBuf::from(dir)
-                    }
-                    None => state_db
-                        .as_deref()
-                        .and_then(|path| Path::new(path).parent())
-                        .map(|parent| parent.join("relay"))
-                        .unwrap_or_else(|| PathBuf::from("state/relay")),
-                };
-                let max_publish_bytes = file_relay_max_bytes.unwrap_or(DEFAULT_MAX_PUBLISH_BYTES);
-                if max_publish_bytes == 0 {
-                    return Err("--file-relay-max-bytes must be greater than 0".into());
-                }
-                Some(FileRelayConfig {
-                    listen,
-                    public_base: base,
-                    dir,
-                    max_publish_bytes,
-                })
+                PathBuf::from(dir)
             }
-            None => {
-                if file_relay_listen.is_some()
-                    || file_relay_dir.is_some()
-                    || file_relay_max_bytes.is_some()
-                {
-                    return Err(
-                        "--file-relay-base is required when configuring file relay options".into(),
-                    );
-                }
-                None
-            }
+            None => state_db
+                .as_deref()
+                .and_then(|path| Path::new(path).parent())
+                .map(|parent| parent.join("relay"))
+                .unwrap_or_else(|| PathBuf::from("state/relay")),
         };
+        let max_publish_bytes = file_relay_max_bytes.unwrap_or(DEFAULT_MAX_PUBLISH_BYTES);
+        if max_publish_bytes == 0 {
+            return Err("--file-relay-max-bytes must be greater than 0".into());
+        }
+        let file_relay = FileRelayServerConfig {
+            listen,
+            dir,
+            max_publish_bytes,
+        };
+        let cli_file_relay_base = file_relay_base
+            .map(|base| normalize_file_relay_base(&base, "--file-relay-base"))
+            .transpose()?;
         let default_token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty());
@@ -198,10 +183,22 @@ impl Config {
             .ok()
             .filter(|path| !path.trim().is_empty());
         let connections = if let Some(config_db) = &config_db {
+            if cli_file_relay_base.is_some() {
+                return Err(
+                    "--file-relay-base cannot be used with CCB_ADAPTER_CONFIG_DB; set adapter_connections.settings.file_relay_base per connection"
+                        .into(),
+                );
+            }
             load_db_connections(config_db, &adapter_id, default_token.clone())?
         } else {
             if account.is_empty() {
                 return Err("account must not be empty".into());
+            }
+            if cli_file_relay_base.is_none() && relay_server_options_set {
+                return Err(
+                    "--file-relay-base is required when configuring file relay options in standalone mode"
+                        .into(),
+                );
             }
             let url = url.ok_or_else(|| "missing --url".to_string())?;
             vec![ConnectionConfig {
@@ -210,6 +207,7 @@ impl Config {
                 url,
                 token: default_token.clone(),
                 rooms,
+                file_relay_base: cli_file_relay_base,
             }]
         };
         validate_connections(&connections)?;
@@ -284,6 +282,17 @@ fn load_db_connections(
             )
         })?;
         let token = field("token").or_else(|| default_token.clone());
+        let file_relay_base = field("file_relay_base")
+            .map(|base| {
+                normalize_file_relay_base(
+                    &base,
+                    &format!(
+                        "adapter connection {} settings.file_relay_base",
+                        connection.id
+                    ),
+                )
+            })
+            .transpose()?;
         let rooms = adapter_rooms
             .iter()
             .filter(|room| room.connection_id == connection.id)
@@ -295,9 +304,25 @@ fn load_db_connections(
             url,
             token,
             rooms,
+            file_relay_base,
         });
     }
     Ok(connections)
+}
+
+fn normalize_file_relay_base(base: &str, what: &str) -> Result<String, String> {
+    let base = base.trim().trim_end_matches('/').to_string();
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err(format!("{what} must start with http:// or https://"));
+    }
+    let host = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default();
+    if host.is_empty() || host.starts_with('/') {
+        return Err(format!("{what} must include a host"));
+    }
+    Ok(base)
 }
 
 fn validate_connections(connections: &[ConnectionConfig]) -> Result<(), String> {
@@ -472,32 +497,14 @@ pub fn run(config: Config) -> Result<(), String> {
         Some(path) => Some(DeliveryPolicyStore::open(path)?),
         None => None,
     };
-    let file_relay = match &config.file_relay {
-        Some(relay_config) => {
-            let relay = Arc::new(FileRelay::new(
-                relay_config.dir.clone(),
-                relay_config.public_base.clone(),
-                relay_config.max_publish_bytes,
-            ));
-            let listener = TcpListener::bind(&relay_config.listen).map_err(|error| {
-                format!("bind file relay on {} failed: {error}", relay_config.listen)
-            })?;
-            let addr = spawn_server(listener, Arc::clone(&relay))?;
-            eprintln!(
-                "ccb-adapter-onebot: file relay listening on {addr}, public base {}",
-                relay_config.public_base
-            );
-            Some(relay)
-        }
-        None => None,
-    };
+    let mut file_relay_started = false;
+    ensure_file_relay_server(&config, &config.connections, &mut file_relay_started)?;
     let (mut connections, mut room_index, mut all_rooms) = build_connection_runtimes(
         &config.connections,
         Vec::new(),
         &adapter_id,
         &config,
         &policy_store,
-        file_relay.clone(),
     );
 
     let stdout = io::stdout();
@@ -554,28 +561,42 @@ pub fn run(config: Config) -> Result<(), String> {
                 HostToAdapter::ReloadConfig { request_id } => {
                     let result = match config.reload_connections() {
                         Ok(new_configs) => {
-                            let existing = std::mem::take(&mut connections);
-                            let (next_connections, next_index, next_rooms) =
-                                build_connection_runtimes(
-                                    &new_configs,
-                                    existing,
-                                    &adapter_id,
-                                    &config,
-                                    &policy_store,
-                                    file_relay.clone(),
-                                );
-                            connections = next_connections;
-                            room_index = next_index;
-                            all_rooms = next_rooms;
-                            config.connections = new_configs;
-                            WireResult::Ok {
-                                value: AdapterReloadOutcome {
-                                    registration: AdapterRegistration {
-                                        rooms: all_rooms.clone(),
-                                        senders: Vec::new(),
-                                        room_profiles: Vec::new(),
+                            match ensure_file_relay_server(
+                                &config,
+                                &new_configs,
+                                &mut file_relay_started,
+                            ) {
+                                Ok(()) => {
+                                    let existing = std::mem::take(&mut connections);
+                                    let (next_connections, next_index, next_rooms) =
+                                        build_connection_runtimes(
+                                            &new_configs,
+                                            existing,
+                                            &adapter_id,
+                                            &config,
+                                            &policy_store,
+                                        );
+                                    connections = next_connections;
+                                    room_index = next_index;
+                                    all_rooms = next_rooms;
+                                    config.connections = new_configs;
+                                    WireResult::Ok {
+                                        value: AdapterReloadOutcome {
+                                            registration: AdapterRegistration {
+                                                rooms: all_rooms.clone(),
+                                                senders: Vec::new(),
+                                                room_profiles: Vec::new(),
+                                            },
+                                            restart_required: false,
+                                        },
+                                    }
+                                }
+                                Err(message) => WireResult::Err {
+                                    error: PortError {
+                                        code: ErrorCode::InvalidArgument,
+                                        message,
+                                        retryable: false,
                                     },
-                                    restart_required: false,
                                 },
                             }
                         }
@@ -663,13 +684,44 @@ pub fn run(config: Config) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_file_relay_server(
+    config: &Config,
+    connection_configs: &[ConnectionConfig],
+    started: &mut bool,
+) -> Result<(), String> {
+    if *started
+        || !connection_configs
+            .iter()
+            .any(|connection| connection.file_relay_base.is_some())
+    {
+        return Ok(());
+    }
+    let listener = TcpListener::bind(&config.file_relay.listen).map_err(|error| {
+        format!(
+            "bind file relay on {} failed: {error}",
+            config.file_relay.listen
+        )
+    })?;
+    let server_relay = Arc::new(FileRelay::new(
+        config.file_relay.dir.clone(),
+        "",
+        config.file_relay.max_publish_bytes,
+    ));
+    let addr = spawn_server(listener, server_relay)?;
+    eprintln!(
+        "ccb-adapter-onebot: file relay listening on {addr} (dir {})",
+        config.file_relay.dir.display()
+    );
+    *started = true;
+    Ok(())
+}
+
 fn build_connection_runtimes(
     connection_configs: &[ConnectionConfig],
     existing: Vec<ConnectionRuntime>,
     adapter_id: &AdapterId,
     config: &Config,
     policy_store: &Option<DeliveryPolicyStore>,
-    file_relay: Option<Arc<FileRelay>>,
 ) -> (Vec<ConnectionRuntime>, BTreeMap<String, usize>, Vec<Room>) {
     let mut existing_by_id: BTreeMap<String, ConnectionRuntime> = existing
         .into_iter()
@@ -690,6 +742,13 @@ fn build_connection_runtimes(
             rooms.push(built);
         }
         let index = connections.len();
+        let connection_relay = connection.file_relay_base.as_ref().map(|base| {
+            Arc::new(FileRelay::new(
+                config.file_relay.dir.clone(),
+                base.clone(),
+                config.file_relay.max_publish_bytes,
+            ))
+        });
         let reuse = existing_by_id
             .remove(&connection.id)
             .and_then(|mut runtime| {
@@ -703,7 +762,7 @@ fn build_connection_runtimes(
                     runtime.registered_rooms = registered_rooms.clone();
                     runtime.link.timeout = config.send_timeout;
                     runtime.link.policy = policy_store.clone();
-                    runtime.link.relay = file_relay.clone();
+                    runtime.link.relay = connection_relay.clone();
                     Some(runtime)
                 } else {
                     None
@@ -719,7 +778,7 @@ fn build_connection_runtimes(
                 token: connection.token.clone(),
                 timeout: config.send_timeout,
                 policy: policy_store.clone(),
-                relay: file_relay.clone(),
+                relay: connection_relay,
                 client: None,
                 next_connect: Instant::now(),
                 last_connect_log: Instant::now() - Duration::from_secs(10),
@@ -1219,15 +1278,18 @@ mod tests {
             "1048576",
         ])
         .unwrap();
-        let relay = config.file_relay.expect("relay enabled");
-        assert_eq!(relay.public_base, "http://host.containers.internal:3131");
+        let relay = &config.file_relay;
+        assert_eq!(
+            config.connections[0].file_relay_base.as_deref(),
+            Some("http://host.containers.internal:3131")
+        );
         assert_eq!(relay.listen, "0.0.0.0:3131");
         assert_eq!(relay.dir, PathBuf::from("/var/lib/ccb/relay"));
         assert_eq!(relay.max_publish_bytes, 1_048_576);
 
-        // 未配置 --file-relay-base 时保持关闭；只给附属参数则报错，避免误开口。
+        // 未配置 --file-relay-base 时该连接不启用中继；只给附属参数则报错，避免误开口。
         let disabled = Config::parse(["--url", "ws://127.0.0.1:53021/"]).unwrap();
-        assert!(disabled.file_relay.is_none());
+        assert!(disabled.connections[0].file_relay_base.is_none());
         assert!(
             Config::parse([
                 "--url",
@@ -1257,6 +1319,81 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn builds_file_relay_per_connection_from_settings_base() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ccb-onebot-connection-relay-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"per-connection relay").unwrap();
+        let config = Config {
+            adapter_id: "qq".into(),
+            connections: vec![
+                ConnectionConfig {
+                    id: "container".into(),
+                    account: "qq".into(),
+                    url: "ws://127.0.0.1:1/".into(),
+                    token: None,
+                    rooms: vec!["qq:group/1".into()],
+                    file_relay_base: Some("http://host.containers.internal:3131".into()),
+                },
+                ConnectionConfig {
+                    id: "bare".into(),
+                    account: "qq".into(),
+                    url: "ws://127.0.0.1:2/".into(),
+                    token: None,
+                    rooms: vec!["qq:group/2".into()],
+                    file_relay_base: None,
+                },
+            ],
+            state_db: None,
+            send_timeout: SEND_TIMEOUT,
+            avatar: AvatarConfig::default(),
+            file_relay: FileRelayServerConfig {
+                listen: "127.0.0.1:0".into(),
+                dir: dir.join("relay"),
+                max_publish_bytes: 1024 * 1024,
+            },
+            config_db: None,
+            default_token: None,
+        };
+        let (runtimes, _, _) = build_connection_runtimes(
+            &config.connections,
+            Vec::new(),
+            &AdapterId::new("qq"),
+            &config,
+            &None,
+        );
+        let container = &runtimes[0].link;
+        let url = container
+            .relay
+            .as_ref()
+            .expect("container connection relays")
+            .publish(&source)
+            .unwrap();
+        assert!(
+            url.starts_with("http://host.containers.internal:3131/f/"),
+            "{url}"
+        );
+        let (token, name) = url.split("/f/").nth(1).unwrap().split_once('/').unwrap();
+        let (stored, size) = container
+            .relay
+            .as_ref()
+            .unwrap()
+            .lookup(token, name)
+            .unwrap();
+        assert_eq!(size, "per-connection relay".len() as u64);
+        assert_eq!(std::fs::read(stored).unwrap(), b"per-connection relay");
+        assert!(runtimes[1].link.relay.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1496,7 +1633,8 @@ mod tests {
                 settings: json!({
                     "account": "qq2",
                     "url": "ws://127.0.0.1:53021/",
-                    "token": "placeholder"
+                    "token": "placeholder",
+                    "file_relay_base": "http://127.0.0.1:3132/"
                 }),
             },
         ];
@@ -1525,10 +1663,15 @@ mod tests {
         assert_eq!(main.account, "qq");
         assert_eq!(main.rooms, ["qq:group/1"]);
         assert_eq!(main.token.as_deref(), Some("default"));
+        assert!(main.file_relay_base.is_none());
         let two = loaded.iter().find(|c| c.id == "qq-two").unwrap();
         assert_eq!(two.account, "qq2");
         assert_eq!(two.rooms, ["qq2:private/2"]);
         assert_eq!(two.token.as_deref(), Some("placeholder"));
+        assert_eq!(
+            two.file_relay_base.as_deref(),
+            Some("http://127.0.0.1:3132")
+        );
         assert!(
             validate_connections(&[
                 loaded[0].clone(),
