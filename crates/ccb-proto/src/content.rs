@@ -1,0 +1,390 @@
+//! 平台无关的规范消息内容模型。
+//!
+//! # 规范形态
+//!
+//! `Message.content` 与 `DeliverRequest.content` 是 JSON，支持两种形态：
+//!
+//! - 纯字符串：等价于只有一段文本。
+//! - 对象：`{"text": "<纯文本>", "segments": [Segment, ...]}`。`text` 是可检索的纯文本摘要
+//!   （供 `content.text` 查询与只看纯文本的消费者使用）；`segments` 按原顺序保存结构语义。
+//!   只有 `text` 没有 `segments` 的旧内容仍按纯文本解释。
+//!
+//! # 规范段类型
+//!
+//! 所有适配器按以下语义理解，不假设来源平台：
+//!
+//! - `text`：`{"type":"text","text":"..."}`
+//! - `at`：`{"type":"at","target":"<平台用户 ID>","all":false}`（`all=true` 表示 @全体）
+//! - `quote`：`{"type":"quote","message_id":"<来源平台消息 ID>"}`
+//! - `image`：`{"type":"image","url":"https://...", ...}`；可选 `name`、`mime`、`width`、
+//!   `height`、`size` 描述媒体。
+//! - `opaque`：`{"type":"opaque","platform":"qq","payload":{...}}`，平台私有兜底数据。
+//!
+//! 未来新增的段类型对旧适配器是 `Unknown`：消费方必须占位降级，不能让整条投递失败。
+//!
+//! # 图片媒体契约
+//!
+//! `image.url` 是“投递时可由任意 CCB 适配器直接 GET 的 http(s) 取回地址”。来源适配器负责
+//! 把平台私有引用转成这种地址；URL 可以是短期签名链接，只保证投递当时可访问，历史记录中
+//! 的链接可能已过期。消费适配器必须自己下载字节再以目标平台的方式上传/呈现，不应假设
+//! 目标平台服务器能拉取来源平台的 URL；下载失败时按降级处理（文本链接或原 URL 兜底），
+//! 不能让整条投递失败。平台私有格式只放在 `opaque` 段里，其他适配器不需要理解它。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 规范 `image` 段的媒体描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageSegment {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+impl ImageSegment {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            name: None,
+            mime: None,
+            width: None,
+            height: None,
+            size: None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), Value::String("image".into()));
+        object.insert("url".into(), Value::String(self.url.clone()));
+        if let Some(name) = &self.name {
+            object.insert("name".into(), Value::String(name.clone()));
+        }
+        if let Some(mime) = &self.mime {
+            object.insert("mime".into(), Value::String(mime.clone()));
+        }
+        if let Some(width) = self.width {
+            object.insert("width".into(), Value::from(width));
+        }
+        if let Some(height) = self.height {
+            object.insert("height".into(), Value::from(height));
+        }
+        if let Some(size) = self.size {
+            object.insert("size".into(), Value::from(size));
+        }
+        Value::Object(object)
+    }
+}
+
+/// 解析后的规范段；`Unknown` 保留原始数据以便纯文本占位与转发。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContentSegment {
+    Text {
+        text: String,
+    },
+    At {
+        target: String,
+        all: bool,
+    },
+    Quote {
+        message_id: String,
+    },
+    Image(ImageSegment),
+    Opaque {
+        platform: String,
+        payload: Value,
+    },
+    /// 当前版本不认识的段类型：消费方占位降级，不能失败。
+    Unknown {
+        kind: String,
+        raw: Value,
+    },
+}
+
+impl ContentSegment {
+    /// 无法原生呈现的段在纯文本渠道里的占位文字。
+    pub fn placeholder_text(&self) -> String {
+        match self {
+            ContentSegment::Opaque { platform, payload } => opaque_placeholder(platform, payload),
+            ContentSegment::Unknown { kind, .. } => format!("[未知消息段: {kind}]"),
+            ContentSegment::Text { text } => text.clone(),
+            ContentSegment::At { target, all } => {
+                if *all {
+                    "@全体成员".into()
+                } else {
+                    format!("@{target}")
+                }
+            }
+            ContentSegment::Quote { message_id } => format!("[引用: {message_id}]"),
+            ContentSegment::Image(image) => image_placeholder(image),
+        }
+    }
+}
+
+/// 解析后的规范内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedContent {
+    /// 内容自带的纯文本摘要（`content.text` 或字符串本身）。
+    pub text: String,
+    /// 按顺序解析出的规范段；没有 `segments` 时是单个文本段。
+    pub segments: Vec<ContentSegment>,
+}
+
+impl ParsedContent {
+    pub fn images(&self) -> impl Iterator<Item = &ImageSegment> {
+        self.segments.iter().filter_map(|segment| match segment {
+            ContentSegment::Image(image) => Some(image),
+            _ => None,
+        })
+    }
+}
+
+/// 校验媒体取回地址：必须是 http(s) URL。
+pub fn validate_media_url(url: &str) -> Result<(), String> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err("image segment url must be http(s)".into())
+    }
+}
+
+/// 解析规范内容；结构非法时返回错误（未知段类型不算错误，解析为 `Unknown`）。
+pub fn parse_content(content: &Value) -> Result<ParsedContent, String> {
+    match content {
+        Value::String(text) => Ok(ParsedContent {
+            text: text.clone(),
+            segments: vec![ContentSegment::Text { text: text.clone() }],
+        }),
+        Value::Object(object) => {
+            let text = match object.get("text") {
+                Some(Value::String(text)) => text.clone(),
+                Some(_) => return Err("content.text must be a string".into()),
+                None => String::new(),
+            };
+            if let Some(segments) = object.get("segments") {
+                let array = segments
+                    .as_array()
+                    .ok_or_else(|| "segments must be an array".to_string())?;
+                if array.is_empty() {
+                    return Err("segments must not be empty".into());
+                }
+                let segments = array
+                    .iter()
+                    .map(parse_segment)
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(ParsedContent { text, segments });
+            }
+            if object.contains_key("text") {
+                return Ok(ParsedContent {
+                    segments: vec![ContentSegment::Text { text: text.clone() }],
+                    text,
+                });
+            }
+            Err("content requires text or segments".into())
+        }
+        _ => Err("content must be string or object".into()),
+    }
+}
+
+fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
+    let object = segment
+        .as_object()
+        .ok_or_else(|| "segment must be an object".to_string())?;
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "segment missing type".to_string())?;
+    let string_field = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(match kind {
+        "text" => ContentSegment::Text {
+            text: string_field("text"),
+        },
+        "at" => ContentSegment::At {
+            target: string_field("target"),
+            all: object.get("all").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "quote" => ContentSegment::Quote {
+            message_id: string_field("message_id"),
+        },
+        "image" => ContentSegment::Image(parse_image_segment(object)?),
+        "opaque" => ContentSegment::Opaque {
+            platform: string_field("platform"),
+            payload: object.get("payload").cloned().unwrap_or(Value::Null),
+        },
+        other => ContentSegment::Unknown {
+            kind: other.to_string(),
+            raw: segment.clone(),
+        },
+    })
+}
+
+fn parse_image_segment(object: &serde_json::Map<String, Value>) -> Result<ImageSegment, String> {
+    let url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| "image segment missing url".to_string())?;
+    validate_media_url(url)?;
+    let optional_string = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let dimension = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    Ok(ImageSegment {
+        url: url.to_string(),
+        name: optional_string("name"),
+        mime: optional_string("mime"),
+        width: dimension("width"),
+        height: dimension("height"),
+        size: object.get("size").and_then(Value::as_u64),
+    })
+}
+
+/// 规范内容 → 纯文本展示（供 Agent prompt、唤醒匹配等不看平台结构的消费者使用）。
+///
+/// 对无法解析的内容做宽松兜底：优先对象里的 `text`，否则返回原 JSON 文本。
+pub fn render_text(content: &Value) -> String {
+    match parse_content(content) {
+        Ok(parsed) => parsed
+            .segments
+            .iter()
+            .map(ContentSegment::placeholder_text)
+            .collect::<String>(),
+        Err(_) => content
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| content.to_string()),
+    }
+}
+
+fn opaque_placeholder(platform: &str, payload: &Value) -> String {
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty());
+    match kind {
+        Some(kind) => format!("[{platform} 消息段: {kind}]"),
+        None => format!("[{platform} 消息段]"),
+    }
+}
+
+fn image_placeholder(image: &ImageSegment) -> String {
+    format!("[图片: {}]", image.url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_string_text_and_segments() {
+        let parsed = parse_content(&json!("hi")).unwrap();
+        assert_eq!(parsed.text, "hi");
+        assert_eq!(
+            parsed.segments,
+            vec![ContentSegment::Text { text: "hi".into() }]
+        );
+
+        let parsed = parse_content(&json!({"text": "hi"})).unwrap();
+        assert_eq!(parsed.text, "hi");
+        assert_eq!(
+            parsed.segments,
+            vec![ContentSegment::Text { text: "hi".into() }]
+        );
+
+        let parsed = parse_content(&json!({
+            "text": "hi @42",
+            "segments": [
+                {"type": "quote", "message_id": "7"},
+                {"type": "at", "target": "42", "all": false},
+                {"type": "text", "text": " hi "},
+                {"type": "image", "url": "https://cdn.example/a.png", "name": "a.png", "mime": "image/png", "width": 640, "height": 480, "size": 12},
+                {"type": "sticker", "id": "x"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(parsed.images().count(), 1);
+        assert_eq!(
+            parsed.segments[3],
+            ContentSegment::Image(ImageSegment {
+                url: "https://cdn.example/a.png".into(),
+                name: Some("a.png".into()),
+                mime: Some("image/png".into()),
+                width: Some(640),
+                height: Some(480),
+                size: Some(12),
+            })
+        );
+        assert!(matches!(
+            &parsed.segments[4],
+            ContentSegment::Unknown { kind, .. } if kind == "sticker"
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_content_and_image_urls() {
+        assert!(parse_content(&json!({})).is_err());
+        assert!(parse_content(&json!({"segments": []})).is_err());
+        assert!(parse_content(&json!({"text": 1})).is_err());
+        assert!(parse_content(&json!({"segments": [{"type": "image"}]})).is_err());
+        assert!(
+            parse_content(&json!({"segments": [{"type": "image", "url": "ftp://x"}]})).is_err()
+        );
+        assert!(parse_content(&json!({"segments": [{"type": "image", "url": "  "}]})).is_err());
+    }
+
+    #[test]
+    fn renders_plain_text_with_placeholders() {
+        assert_eq!(render_text(&json!("hi")), "hi");
+        assert_eq!(render_text(&json!({"text": "hi"})), "hi");
+        assert_eq!(
+            render_text(&json!({
+                "text": "hi",
+                "segments": [
+                    {"type": "quote", "message_id": "9"},
+                    {"type": "text", "text": "hi "},
+                    {"type": "at", "target": "42"},
+                    {"type": "at", "all": true},
+                    {"type": "image", "url": "https://cdn.example/a.png"},
+                    {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}},
+                    {"type": "sticker", "id": "x"}
+                ]
+            })),
+            "[引用: 9]hi @42@全体成员[图片: https://cdn.example/a.png][qq 消息段: face][未知消息段: sticker]"
+        );
+        // 宽松兜底：结构错误时退回 text 或原始 JSON。
+        assert_eq!(
+            render_text(&json!({"text": "fallback", "segments": []})),
+            "fallback"
+        );
+        assert_eq!(render_text(&json!({})), "{}");
+    }
+}

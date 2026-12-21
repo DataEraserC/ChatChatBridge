@@ -8,7 +8,7 @@ license.workspace = true
 ccb-proto = { path = "../ccb-proto" }
 ccb-store = { path = "../ccb-store" }
 serde_json.workspace = true
-ureq = "3.5"
+ureq = { version = "3.5", features = ["multipart"] }
 base64 = "0.22"
 sha2 = "0.10"
 futures-util = "0.3"

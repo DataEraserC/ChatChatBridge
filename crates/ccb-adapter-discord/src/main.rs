@@ -33,6 +33,10 @@ const R2_PUBLIC_BASE_URL_ENV: &str = "CCB_DISCORD_R2_PUBLIC_BASE_URL";
 const R2_ACCESS_KEY_ID_ENV: &str = "CCB_DISCORD_R2_ACCESS_KEY_ID";
 const R2_SECRET_ACCESS_KEY_ENV: &str = "CCB_DISCORD_R2_SECRET_ACCESS_KEY";
 const CONTENT_LIMIT: usize = 2000;
+const MAX_IMAGES: usize = 10;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const IMAGE_USER_AGENT: &str = "Mozilla/5.0 (compatible; ccb-discord/0.1)";
 const USERNAME_LIMIT: usize = 80;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_AVATAR_BYTES: u64 = 512 * 1024;
@@ -691,9 +695,58 @@ impl Inbound {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim();
-        if content.is_empty() {
+        let mut segments: Vec<Value> = Vec::new();
+        if !content.is_empty() {
+            segments.push(json!({"type": "text", "text": content}));
+        }
+        if let Some(attachments) = data.get("attachments").and_then(Value::as_array) {
+            for attachment in attachments {
+                let Some(url) = attachment
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| ccb_proto::content::validate_media_url(url).is_ok())
+                else {
+                    continue;
+                };
+                let content_type = attachment
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let filename = attachment
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let is_image = content_type.starts_with("image/")
+                    || (content_type.is_empty() && filename.is_some_and(is_image_filename));
+                if !is_image {
+                    continue;
+                }
+                let mut segment = json!({"type": "image", "url": url});
+                if let Some(name) = filename {
+                    segment["name"] = json!(name);
+                }
+                if !content_type.is_empty() {
+                    segment["mime"] = json!(content_type);
+                }
+                for field in ["width", "height", "size"] {
+                    if let Some(value) = attachment.get(field).and_then(Value::as_u64) {
+                        segment[field] = json!(value);
+                    }
+                }
+                segments.push(segment);
+            }
+        }
+        if segments.is_empty() {
             return None;
         }
+        let content = if content.is_empty() || segments.len() > 1 {
+            json!({"text": content, "segments": segments})
+        } else {
+            json!({"text": content})
+        };
         let display_name = author
             .get("global_name")
             .and_then(Value::as_str)
@@ -708,7 +761,7 @@ impl Inbound {
             room_id: RoomId::new(room_id),
             sender_id: ccb_proto::ids::SenderId::new(author_id),
             native_message_id: message_id.to_string(),
-            content: json!({"text": content}),
+            content,
             reply_to_native_id: data
                 .pointer("/message_reference/message_id")
                 .and_then(Value::as_str)
@@ -723,21 +776,35 @@ impl Inbound {
     }
 }
 
-/// 把逻辑投递请求映射为 Discord Webhook JSON；示例只接受文本/提及段。
+/// 测试用的 Webhook JSON 构造：不下载图片，图片段全部按原 URL 进 embeds（下载失败时的兜底形态）。
 #[cfg(test)]
 fn webhook_payload(
     request: &DeliverRequest,
     avatar_url_template: Option<&str>,
 ) -> Result<Value, String> {
+    let rendered = render_content(&request.content)?;
     let url = templated_avatar_url(avatar_url_template, request);
-    webhook_payload_with_url(request, url.as_deref())
+    let embed_urls: Vec<String> = rendered
+        .images
+        .iter()
+        .map(|image| image.url.clone())
+        .collect();
+    Ok(webhook_payload_json(
+        request,
+        url.as_deref(),
+        &rendered,
+        &embed_urls,
+        &[],
+    ))
 }
 
-fn webhook_payload_with_url(
+fn webhook_payload_json(
     request: &DeliverRequest,
     avatar_url: Option<&str>,
-) -> Result<Value, String> {
-    let body = content_text(&request.content)?;
+    rendered: &RenderedContent,
+    embed_urls: &[String],
+    attachments: &[DownloadedImage],
+) -> Value {
     let room = display_side(
         request.origin_room_name.as_deref(),
         request.origin_room_id.as_str(),
@@ -749,7 +816,7 @@ fn webhook_payload_with_url(
         merged_suffix(&request.merged_room_ids)
     ));
     let budget = CONTENT_LIMIT.saturating_sub(attribution.chars().count() + 1);
-    let body = truncate_chars(body.trim_end(), budget);
+    let body = truncate_chars(rendered.text.trim_end(), budget);
     let content = if body.is_empty() {
         attribution
     } else {
@@ -766,56 +833,176 @@ fn webhook_payload_with_url(
     if let Some(url) = avatar_url.map(str::trim).filter(|url| !url.is_empty()) {
         payload["avatar_url"] = json!(url);
     }
-    Ok(payload)
+    if !attachments.is_empty() {
+        payload["attachments"] = json!(
+            attachments
+                .iter()
+                .enumerate()
+                .map(|(id, file)| json!({"id": id, "filename": file.filename}))
+                .collect::<Vec<_>>()
+        );
+    }
+    // 自己下载失败的图片保留为 embed URL 兜底，由 Discord 尝试抓取。
+    if !embed_urls.is_empty() {
+        payload["embeds"] = json!(
+            embed_urls
+                .iter()
+                .map(|url| json!({"image": {"url": url}}))
+                .collect::<Vec<_>>()
+        );
+    }
+    payload
 }
 
-fn content_text(content: &Value) -> Result<String, String> {
-    if let Some(text) = content.as_str() {
-        return Ok(text.to_string());
-    }
-    let object = content
-        .as_object()
-        .ok_or_else(|| "content must be string or object".to_string())?;
-    if let Some(segments) = object.get("segments").and_then(Value::as_array) {
-        if segments.is_empty() {
-            return Err("segments must not be empty".into());
-        }
-        let mut out = String::new();
-        for segment in segments {
-            let kind = segment
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "segment missing type".to_string())?;
-            match kind {
-                "text" => out.push_str(
-                    segment
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                ),
-                "at" => {
-                    let target = if segment.get("all").and_then(Value::as_bool) == Some(true) {
-                        "everyone".to_string()
-                    } else {
-                        segment
-                            .get("target")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    out.push('@');
-                    out.push_str(&target);
+struct RenderedContent {
+    text: String,
+    images: Vec<ccb_proto::content::ImageSegment>,
+}
+
+fn render_content(content: &Value) -> Result<RenderedContent, String> {
+    use ccb_proto::content::ContentSegment;
+    let parsed = ccb_proto::content::parse_content(content)?;
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for segment in parsed.segments {
+        match segment {
+            ContentSegment::Text { text: part } => text.push_str(&part),
+            ContentSegment::At { target, all } => {
+                if all {
+                    text.push_str("@everyone");
+                } else {
+                    text.push('@');
+                    text.push_str(&target);
                 }
-                other => return Err(format!("unsupported segment type {other}")),
             }
+            ContentSegment::Quote { .. } => {}
+            ContentSegment::Image(image) => {
+                if images.len() < MAX_IMAGES {
+                    images.push(image);
+                }
+            }
+            other => text.push_str(&other.placeholder_text()),
         }
-        return Ok(out);
     }
-    object
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| "content requires text or segments".to_string())
+    Ok(RenderedContent { text, images })
+}
+
+#[derive(Debug, Clone)]
+struct DownloadedImage {
+    filename: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+/// 按规范媒体契约自己下载图片字节；下载失败或超限的图片返回原 URL 兜底。
+fn download_images(
+    agent: &ureq::Agent,
+    images: &[ccb_proto::content::ImageSegment],
+) -> (Vec<DownloadedImage>, Vec<String>) {
+    let mut attachments = Vec::new();
+    let mut embed_urls = Vec::new();
+    let mut total_bytes = 0usize;
+    for (index, image) in images.iter().enumerate() {
+        let Some(downloaded) = download_image(agent, &image.url, index, image.name.as_deref())
+        else {
+            embed_urls.push(image.url.clone());
+            continue;
+        };
+        if total_bytes + downloaded.bytes.len() > MAX_IMAGE_TOTAL_BYTES {
+            embed_urls.push(image.url.clone());
+            continue;
+        }
+        total_bytes += downloaded.bytes.len();
+        attachments.push(downloaded);
+    }
+    (attachments, embed_urls)
+}
+
+fn download_image(
+    agent: &ureq::Agent,
+    url: &str,
+    index: usize,
+    name: Option<&str>,
+) -> Option<DownloadedImage> {
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", IMAGE_USER_AGENT)
+        .call()
+        .ok()?;
+    if !(200..300).contains(&response.status().as_u16()) {
+        return None;
+    }
+    let header_mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_vec()
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mime = sniff_image_mime(&bytes, header_mime.as_deref())?;
+    let filename = name
+        .map(sanitize_image_filename)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("image-{index}.{}", image_extension(&mime)));
+    Some(DownloadedImage {
+        filename,
+        mime,
+        bytes,
+    })
+}
+
+/// 先按魔数识别常见图片；未知格式再信任响应头里的 `image/*`，避免把 HTML 错误页当图片上传。
+fn sniff_image_mime(bytes: &[u8], header: Option<&str>) -> Option<String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png".into());
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg".into());
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif".into());
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp".into());
+    }
+    let header = header
+        .map(|value| value.split(';').next().unwrap_or_default().trim())
+        .map(str::to_ascii_lowercase);
+    header.filter(|value| value.starts_with("image/"))
+}
+
+fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "img",
+    }
+}
+
+fn sanitize_image_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | '"'))
+        .take(100)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+fn is_image_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
 
 fn display_side(name: Option<&str>, id: &str) -> String {
@@ -1092,18 +1279,9 @@ fn deliver(
     request: DeliverRequest,
     fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Result<DeliverOutcome, PortError> {
-    let resolved_avatar = resolve_avatar_url(agent, config, uploader, &request, fetch_avatar);
-    let payload =
-        webhook_payload_with_url(&request, resolved_avatar.as_deref()).map_err(|message| {
-            PortError {
-                code: ErrorCode::InvalidArgument,
-                message,
-                retryable: false,
-            }
-        })?;
-    let body = serde_json::to_string(&payload).map_err(|error| PortError {
-        code: ErrorCode::Internal,
-        message: format!("encode discord webhook payload: {error}"),
+    let rendered = render_content(&request.content).map_err(|message| PortError {
+        code: ErrorCode::InvalidArgument,
+        message,
         retryable: false,
     })?;
     let Some(webhook_url) = config.webhooks.get(request.target_room_id.as_str()) else {
@@ -1114,11 +1292,51 @@ fn deliver(
             ),
         });
     };
+    let resolved_avatar = resolve_avatar_url(agent, config, uploader, &request, fetch_avatar);
+    // 规范媒体契约：自己下载图片字节再上传附件；下载失败的用 embed URL 兜底。
+    let (attachments, embed_urls) = download_images(agent, &rendered.images);
+    let payload = webhook_payload_json(
+        &request,
+        resolved_avatar.as_deref(),
+        &rendered,
+        &embed_urls,
+        &attachments,
+    );
     let url = with_wait_param(webhook_url);
-    let response = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .send(body);
+    let response = if attachments.is_empty() {
+        let body = serde_json::to_string(&payload).map_err(|error| PortError {
+            code: ErrorCode::Internal,
+            message: format!("encode discord webhook payload: {error}"),
+            retryable: false,
+        })?;
+        agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(body)
+    } else {
+        let payload_json = serde_json::to_string(&payload).map_err(|error| PortError {
+            code: ErrorCode::Internal,
+            message: format!("encode discord webhook payload: {error}"),
+            retryable: false,
+        })?;
+        let part_names: Vec<String> = (0..attachments.len())
+            .map(|index| format!("files[{index}]"))
+            .collect();
+        let mut form =
+            ureq::unversioned::multipart::Form::new().text("payload_json", &payload_json);
+        for (name, file) in part_names.iter().zip(attachments.iter()) {
+            let part = ureq::unversioned::multipart::Part::bytes(&file.bytes)
+                .file_name(&file.filename)
+                .mime_str(&file.mime)
+                .map_err(|error| PortError {
+                    code: ErrorCode::Internal,
+                    message: format!("encode discord attachment: {error}"),
+                    retryable: false,
+                })?;
+            form = form.part(name.as_str(), part);
+        }
+        agent.post(&url).send(form)
+    };
     let mut response = match response {
         Ok(response) => response,
         Err(_) => {
@@ -1325,10 +1543,83 @@ mod tests {
     }
 
     #[test]
-    fn payload_rejects_unsupported_content() {
+    fn payload_renders_images_as_embeds() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [{"type": "image", "url": "https://x"}]});
+        req.content = json!({"segments": [
+            {"type": "text", "text": "看图 "},
+            {"type": "image", "url": "https://cdn.example/a.png"},
+            {"type": "image", "url": "https://cdn.example/b.png"}
+        ]});
+        let payload = webhook_payload(&req, None).unwrap();
+        assert_eq!(
+            payload["content"],
+            "看图\n||[Room A(qq:group/100)/Alice(42)]||"
+        );
+        assert_eq!(
+            payload["embeds"],
+            json!([
+                {"image": {"url": "https://cdn.example/a.png"}},
+                {"image": {"url": "https://cdn.example/b.png"}}
+            ])
+        );
+
+        req.content =
+            json!({"segments": [{"type": "image", "url": "https://cdn.example/only.png"}]});
+        let payload = webhook_payload(&req, None).unwrap();
+        assert_eq!(payload["content"], "||[Room A(qq:group/100)/Alice(42)]||");
+        assert_eq!(
+            payload["embeds"],
+            json!([{"image": {"url": "https://cdn.example/only.png"}}])
+        );
+    }
+
+    #[test]
+    fn payload_degrades_unknown_and_opaque_segments() {
+        let mut req = request(Some("Alice"), "42");
+        req.content = json!({"segments": [
+            {"type": "video", "url": "https://x"},
+            {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
+        ]});
+        let payload = webhook_payload(&req, None).unwrap();
+        assert_eq!(
+            payload["content"],
+            "[未知消息段: video][qq 消息段: face]\n||[Room A(qq:group/100)/Alice(42)]||"
+        );
+    }
+
+    #[test]
+    fn payload_rejects_malformed_content() {
+        let mut req = request(Some("Alice"), "42");
+        req.content = json!({"segments": [{"type": "image", "url": "ftp://x"}]});
         assert!(webhook_payload(&req, None).is_err());
+        req.content = json!({"segments": [{"type": "image"}]});
+        assert!(webhook_payload(&req, None).is_err());
+        req.content = json!({});
+        assert!(webhook_payload(&req, None).is_err());
+    }
+
+    #[test]
+    fn image_download_helpers_sniff_mime_and_sanitize_names() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest", Some("text/html")).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(b"RIFF1234WEBPrest", None).as_deref(),
+            Some("image/webp")
+        );
+        assert_eq!(
+            sniff_image_mime(b"<html>nope</html>", Some("text/html")),
+            None
+        );
+        assert_eq!(
+            sniff_image_mime(b"unknown-bytes", Some("image/avif")).as_deref(),
+            Some("image/avif")
+        );
+        assert_eq!(image_extension("image/jpeg"), "jpg");
+        assert_eq!(sanitize_image_filename(" ../a\"b\r\n.png "), "..ab.png");
+        assert!(is_image_filename("photo.JPEG"));
+        assert!(!is_image_filename("notes.txt"));
     }
 
     #[test]
@@ -1647,6 +1938,34 @@ mod tests {
         let mut empty = message.clone();
         empty["content"] = json!("  ");
         assert!(inbound.message(&empty).is_none());
+
+        let mut with_images = message.clone();
+        with_images["content"] = json!("");
+        with_images["attachments"] = json!([
+            {"id": "a1", "filename": "cat.png", "content_type": "image/png", "url": "https://cdn.discordapp.com/attachments/1/cat.png", "width": 64, "height": 32, "size": 123},
+            {"id": "a2", "filename": "notes.txt", "content_type": "text/plain", "url": "https://cdn.discordapp.com/attachments/1/notes.txt"},
+            {"id": "a3", "filename": "no-type.JPG", "content_type": null, "url": "https://cdn.discordapp.com/attachments/1/no-type.JPG"},
+            {"id": "a4", "filename": "bad.png", "content_type": "image/png", "url": "ftp://cdn/bad.png"}
+        ]);
+        let envelope = inbound.message(&with_images).unwrap();
+        assert_eq!(
+            envelope.content,
+            json!({"text": "", "segments": [
+                {"type": "image", "url": "https://cdn.discordapp.com/attachments/1/cat.png", "name": "cat.png", "mime": "image/png", "width": 64, "height": 32, "size": 123},
+                {"type": "image", "url": "https://cdn.discordapp.com/attachments/1/no-type.JPG", "name": "no-type.JPG"}
+            ]})
+        );
+
+        let mut mixed = message.clone();
+        mixed["content"] = json!("look");
+        mixed["attachments"] = with_images["attachments"].clone();
+        let envelope = inbound.message(&mixed).unwrap();
+        assert_eq!(envelope.content["text"], "look");
+        assert_eq!(
+            envelope.content["segments"][0],
+            json!({"type": "text", "text": "look"})
+        );
+        assert_eq!(envelope.content["segments"][1]["type"], "image");
     }
 
     #[test]

@@ -130,6 +130,35 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 适配器进程自行负责平台连接、房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，
 不依赖具体适配器实现。
 
+### 规范消息内容模型
+
+`Message.content` / `DeliverRequest.content` 是平台无关的规范内容（契约与解析集中在
+`ccb_proto::content`），适配器只按段语义渲染，不消费其他平台的私有结构：
+
+- 纯字符串等价于纯文本；对象形态为 `{"text": "<纯文本摘要>", "segments": [...]}`。
+  `text` 用于 `content.text` 查询与纯文本消费者，`segments` 保持原顺序与结构语义。
+- 规范段：`text`、`at`（`target` / `all`）、`quote`（`message_id`）、
+  `image`（`url`，可选 `name` / `mime` / `width` / `height` / `size`）、
+  `opaque`（`platform` + `payload`，平台私有兜底）。
+- 未来新增的段类型对旧适配器是未知段：消费方必须降级为占位文本
+  （如 `[未知消息段: video]`），不能让整条投递失败；`opaque` 只在来源平台适配器还原，
+  其他适配器同样占位降级（如 `[qq 消息段: face]`）。
+- 图片媒体契约：`image.url` 是投递时可由任意 CCB 适配器直接 GET 的 http(s) 地址
+  （允许来源平台的短期签名 URL）。消费适配器必须**自己下载字节**再以目标平台方式上传，
+  不假设目标平台服务器能抓取来源 URL；下载失败时回落为原 URL（如 Discord embed）或
+  文本占位，且不影响整条投递成功。平台私有引用（如 QQ 的 `base64://` 或本地路径）
+  不作为规范图片段，保留为 `opaque` 并降级为占位文本。
+- 纯文本消费者（Agent prompt、唤醒条件匹配）使用 `ccb_proto::content::render_text`：
+  图片渲染为 `[图片: url]`，引用为 `[引用: id]`，不透明/未知段渲染为占位文字。
+
+当前各适配器映射：
+
+| 适配器 | 入站 | 出站 |
+| --- | --- | --- |
+| OneBot | `text` / `at` / `reply`→`quote` / `image`（仅 http(s) URL，否则 `opaque`）；其他段保留为 `opaque(qq)` | 规范段 → OneBot 消息段；`opaque(qq)` 原样还原，其他平台的 `opaque` 与未知段降级为文本占位 |
+| Discord | 文本 + `attachments` 中的图片附件 → `text` + `image` 段（非图片附件忽略） | 文本/提及/未知段占位进入 `content`；图片段最多 10 张，逐张下载后以 multipart `files[n]` 附件上传（单张 ≤ 8 MiB、合计 ≤ 24 MiB），下载失败或超限的保留为 `embeds[].image.url` 兜底 |
+| ACP Agent | — | `render_text` 作为投递正文，图片以 `[图片: url]` 告知 Agent |
+
 ### 运行期热更新
 
 网关在每个轮询周期读取数据库中的 `runtime_config("gateway")`、
@@ -332,9 +361,12 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   R2 的 `avatar_url`。发送请求带 `?wait=true`，
   返回消息 `id` 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试
   `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间没有配置 Webhook
-  时返回 `Skipped`。示例只支持文本/提及段内容；房间需同时在 `[[rooms]]` 与 mergedroom 中登记，
-  参考 `deploy/gateway.example.toml` 的注释示例。
-  入站只上报已注册房间的 `MESSAGE_CREATE` 文本消息，忽略 Bot/Webhook 自身消息、空内容与未注册
+  时返回 `Skipped`。文本/提及段与未知段占位进入 `content`，规范 `image` 段最多 10 张：
+  适配器自行下载图片字节后以 Webhook multipart `files[n]` 附件上传（`payload_json` 中登记
+  `attachments`），下载失败或超过大小上限的图片回落到 `embeds[].image.url`；房间需同时在
+  `[[rooms]]` 与 mergedroom 中登记，参考 `deploy/gateway.example.toml` 的注释示例。
+  入站上报已注册房间的 `MESSAGE_CREATE` 文本消息与图片附件（映射为规范 `text`/`image` 段，
+  非图片附件忽略），忽略 Bot/Webhook 自身消息、无文本且无图片的内容与未注册
   频道；启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者资料缓存头像并上报发送者
   昵称（`global_name` 优先，其次 `username`）。需要 Bot 在 Developer Portal 开启
   `MESSAGE_CONTENT` intent 并已加入目标 guild。

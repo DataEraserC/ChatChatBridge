@@ -770,3 +770,199 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
         assert_eq!(payload_hash.len(), 64);
     }
 }
+
+#[test]
+fn discord_process_downloads_images_and_uploads_multipart_attachments() {
+    let png: &[u8] = b"\x89PNG\r\n\x1a\nccb-fake-png-payload";
+    let image_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let image_port = image_listener.local_addr().unwrap().port();
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let webhook_port = webhook_listener.local_addr().unwrap().port();
+
+    let image_server = std::thread::spawn(move || {
+        let (mut stream, _) = image_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, _) = read_raw_request(&mut stream);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.write_all(png).unwrap();
+        headers
+    });
+    let webhook_server = std::thread::spawn(move || {
+        let (mut stream, _) = webhook_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, body) = read_raw_request(&mut stream);
+        write_response(&mut stream, "200 OK", &json!({"id": "d-img-1"}).to_string());
+        (headers, body)
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
+        .args([
+            "--adapter-id",
+            "discord",
+            "--rooms",
+            "discord:channel/1",
+            "--timeout-ms",
+            "5000",
+        ])
+        .env(
+            "CCB_DISCORD_WEBHOOK_URL",
+            format!("http://127.0.0.1:{webhook_port}/api/webhooks/1/dummy-token"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let register: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(register, AdapterToHost::Register { .. }));
+
+    let mut req = request("m-img", "Alice", "1001", "hash-a");
+    req.sender_avatar = None;
+    req.content = json!({
+        "text": "看图",
+        "segments": [
+            {"type": "text", "text": "看图 "},
+            {
+                "type": "image",
+                "url": format!("http://127.0.0.1:{image_port}/cat.png"),
+                "name": "cat.png",
+                "mime": "image/png"
+            }
+        ]
+    });
+    let (fetches, outcome) = deliver_with_avatar(&mut stdin, &mut stdout, 1, req, None);
+    assert_eq!(fetches, 0);
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "d-img-1".into()
+        }
+    );
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Shutdown).unwrap()
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let image_headers = image_server.join().unwrap();
+    assert!(
+        image_headers.starts_with("GET /cat.png HTTP/1.1"),
+        "unexpected image request: {image_headers}"
+    );
+    let (headers, body) = webhook_server.join().unwrap();
+    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("multipart/form-data; boundary="),
+        "unexpected content-type: {content_type}"
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("Content-Disposition: form-data; name=\"payload_json\""));
+    assert!(text.contains("\"attachments\":[{\"filename\":\"cat.png\",\"id\":0}]"));
+    assert!(!text.contains("\"embeds\""));
+    assert!(
+        text.contains("Content-Disposition: form-data; name=\"files[0]\"; filename=\"cat.png\"")
+    );
+    assert!(text.contains("Content-Type: image/png"));
+    assert!(text.contains("\"content\":\"看图\\n||[Room(qq:group/9)/Alice(1001)]||\""));
+    assert!(body.windows(png.len()).any(|window| window == png));
+}
+
+#[test]
+fn discord_process_falls_back_to_embed_when_image_download_fails() {
+    let image_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let image_port = image_listener.local_addr().unwrap().port();
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let webhook_port = webhook_listener.local_addr().unwrap().port();
+
+    let image_server = std::thread::spawn(move || {
+        let (mut stream, _) = image_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = read_raw_request(&mut stream);
+        let body = "not found";
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+    let webhook_server = std::thread::spawn(move || {
+        let (mut stream, _) = webhook_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, body) = read_request(&mut stream);
+        write_response(&mut stream, "200 OK", &json!({"id": "d-img-2"}).to_string());
+        (headers, body)
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
+        .args([
+            "--adapter-id",
+            "discord",
+            "--rooms",
+            "discord:channel/1",
+            "--timeout-ms",
+            "5000",
+        ])
+        .env(
+            "CCB_DISCORD_WEBHOOK_URL",
+            format!("http://127.0.0.1:{webhook_port}/api/webhooks/1/dummy-token"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let register: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(register, AdapterToHost::Register { .. }));
+
+    let image_url = format!("http://127.0.0.1:{image_port}/missing.png");
+    let mut req = request("m-img-fallback", "Alice", "1001", "hash-a");
+    req.sender_avatar = None;
+    req.content = json!({"segments": [{"type": "image", "url": image_url}]});
+    let (fetches, outcome) = deliver_with_avatar(&mut stdin, &mut stdout, 1, req, None);
+    assert_eq!(fetches, 0);
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "d-img-2".into()
+        }
+    );
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Shutdown).unwrap()
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+
+    image_server.join().unwrap();
+    let (headers, body) = webhook_server.join().unwrap();
+    assert_eq!(
+        header_value(&headers, "content-type"),
+        Some("application/json")
+    );
+    assert_eq!(body["embeds"], json!([{"image": {"url": image_url}}]));
+    assert!(body.get("attachments").is_none());
+    assert_eq!(body["content"], "||[Room(qq:group/9)/Alice(1001)]||");
+}

@@ -241,6 +241,32 @@ fn content_conversion_roundtrip() {
 }
 
 #[test]
+fn non_http_image_and_foreign_segments_degrade_instead_of_failing() {
+    let (content, _) = content_from_onebot(&json!([
+        {"type": "image", "data": {"file": "base64://abc"}}
+    ]));
+    assert_eq!(content["segments"][0]["type"], "opaque");
+    assert_eq!(content["segments"][0]["platform"], "qq");
+    assert_eq!(
+        content_to_onebot(&content).unwrap(),
+        vec![json!({"type": "image", "data": {"file": "base64://abc"}})]
+    );
+
+    let degraded = content_to_onebot(&json!({"segments": [
+        {"type": "video", "url": "https://x/v.mp4"},
+        {"type": "opaque", "platform": "discord", "payload": {"type": "sticker", "data": {}}}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        degraded,
+        vec![
+            json!({"type": "text", "data": {"text": "[未知消息段: video]"}}),
+            json!({"type": "text", "data": {"text": "[discord 消息段: sticker]"}}),
+        ]
+    );
+}
+
+#[test]
 fn send_action_maps_room_ids() {
     let (action, params) = send_action_for_room(&RoomId::new("qq:group/123")).unwrap();
     assert_eq!(action, "send_group_msg");

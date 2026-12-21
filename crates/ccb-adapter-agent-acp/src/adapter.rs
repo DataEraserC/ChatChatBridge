@@ -112,15 +112,7 @@ impl AgentAdapterConfig {
 
 /// CCB 规范内容 → 投给 agent 的纯文本（由 ACP 适配器自行呈现）。
 pub fn render_delivery(content: &Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-    if let Some(text) = content.get("text").and_then(Value::as_str) {
-        if !text.is_empty() {
-            return text.to_string();
-        }
-    }
-    content.to_string()
+    ccb_proto::content::render_text(content)
 }
 
 fn display_side(name: Option<&str>, id: &str) -> String {
@@ -1167,6 +1159,13 @@ mod tests {
         assert!(condition.matches(&request("hey DOUBAO")));
         assert!(condition.matches(&request("@豆包，说话")));
         assert!(!condition.matches(&request("普通消息")));
+        assert!(!condition.matches(&DeliverRequest {
+            content: json!({"text": "", "segments": [
+                {"type": "image", "url": "https://cdn.example/cat.png"},
+                {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
+            ]}),
+            ..request("")
+        }));
         assert!(
             WakeCondition {
                 contains_any: vec![" ".into()]
@@ -1175,6 +1174,24 @@ mod tests {
             .is_err()
         );
         assert!(WakeCondition::default().validate().is_err());
+    }
+
+    #[test]
+    fn render_delivery_renders_canonical_segments() {
+        assert_eq!(render_delivery(&json!("hi")), "hi");
+        assert_eq!(render_delivery(&json!({"text": "hi"})), "hi");
+        assert_eq!(
+            render_delivery(&json!({
+                "text": "",
+                "segments": [
+                    {"type": "image", "url": "https://cdn.example/cat.png"},
+                    {"type": "text", "text": " 看"},
+                    {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}},
+                    {"type": "video", "url": "https://x"}
+                ]
+            })),
+            "[图片: https://cdn.example/cat.png] 看[qq 消息段: face][未知消息段: video]"
+        );
     }
 
     #[test]

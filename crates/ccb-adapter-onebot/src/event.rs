@@ -136,7 +136,17 @@ pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
                     .or_else(|| data.get("file"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                segments.push(json!({"type": "image", "url": url}));
+                let url = url.trim();
+                if ccb_proto::content::validate_media_url(url).is_ok() {
+                    segments.push(json!({"type": "image", "url": url}));
+                } else {
+                    // 没有可用的 http(s) 取回地址时保留平台原始数据，按 opaque 占位降级。
+                    segments.push(json!({
+                        "type": "opaque",
+                        "platform": "qq",
+                        "payload": {"type": kind, "data": data.clone()}
+                    }));
+                }
             }
             other => {
                 segments.push(json!({"type": "opaque", "platform": "qq", "payload": {"type": other, "data": data}}));
@@ -190,23 +200,30 @@ fn unescape_cq(text: &str) -> String {
 
 /// CCB 规范内容 → OneBot 消息段数组。
 pub fn content_to_onebot(content: &Value) -> Result<Vec<Value>, String> {
-    if let Some(text) = content.as_str() {
-        return Ok(vec![json!({"type": "text", "data": {"text": text}})]);
-    }
-    let object = content
-        .as_object()
-        .ok_or_else(|| "rendered content must be object or string".to_string())?;
-    if let Some(segments) = object.get("segments").and_then(Value::as_array) {
-        if segments.is_empty() {
-            return Err("segments must not be empty".into());
+    let parsed = ccb_proto::content::parse_content(content)?;
+    Ok(parsed.segments.iter().map(segment_to_onebot).collect())
+}
+
+fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
+    use ccb_proto::content::ContentSegment;
+    match segment {
+        ContentSegment::Text { text } => json!({"type": "text", "data": {"text": text}}),
+        ContentSegment::At { target, all } => {
+            let qq = if *all { "all" } else { target.as_str() };
+            json!({"type": "at", "data": {"qq": qq}})
         }
-        return segments.iter().map(neutral_segment_to_onebot).collect();
+        ContentSegment::Quote { message_id } => {
+            json!({"type": "reply", "data": {"id": message_id}})
+        }
+        ContentSegment::Image(image) => json!({"type": "image", "data": {"file": image.url}}),
+        ContentSegment::Opaque { platform, payload }
+            if platform == "qq" && payload.get("type").is_some() =>
+        {
+            payload.clone()
+        }
+        // 其他平台的 opaque 段与未知段：降级为文本占位，不让整条投递失败。
+        other => json!({"type": "text", "data": {"text": other.placeholder_text()}}),
     }
-    let text = object
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "rendered content requires text or segments".to_string())?;
-    Ok(vec![json!({"type": "text", "data": {"text": text}})])
 }
 
 /// CCB 投递 → OneBot 消息段：在内容前加上逻辑来源归属。
@@ -252,39 +269,6 @@ fn merged_suffix(ids: &[ccb_proto::ids::MergedRoomId]) -> String {
     }
     let names: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
     format!("@{}", names.join(","))
-}
-
-fn neutral_segment_to_onebot(segment: &Value) -> Result<Value, String> {
-    let kind = segment
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "segment missing type".to_string())?;
-    let field = |key: &str| {
-        segment
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    Ok(match kind {
-        "text" => json!({"type": "text", "data": {"text": field("text")}}),
-        "at" => {
-            let all = segment.get("all").and_then(Value::as_bool).unwrap_or(false);
-            let qq = if all {
-                "all".to_string()
-            } else {
-                field("target")
-            };
-            json!({"type": "at", "data": {"qq": qq}})
-        }
-        "quote" => json!({"type": "reply", "data": {"id": field("message_id")}}),
-        "image" => json!({"type": "image", "data": {"file": field("url")}}),
-        "opaque" if field("platform") == "qq" => segment
-            .get("payload")
-            .cloned()
-            .ok_or_else(|| "opaque segment missing payload".to_string())?,
-        other => return Err(format!("unsupported segment type {other}")),
-    })
 }
 
 /// 房间编号 → OneBot 发送动作与目标参数。
