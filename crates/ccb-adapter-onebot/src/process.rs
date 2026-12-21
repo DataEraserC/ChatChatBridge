@@ -5,6 +5,7 @@ use crate::avatar::{AvatarCache, AvatarConfig, AvatarMode, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
 use crate::event::{ParsedMessage, parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
+use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     WireResult,
@@ -17,6 +18,9 @@ use ccb_proto::room::Room;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +35,14 @@ pub struct ConnectionConfig {
     pub rooms: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRelayConfig {
+    pub listen: String,
+    pub public_base: String,
+    pub dir: PathBuf,
+    pub max_publish_bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub adapter_id: String,
@@ -38,6 +50,7 @@ pub struct Config {
     pub state_db: Option<String>,
     pub send_timeout: Duration,
     pub avatar: AvatarConfig,
+    pub file_relay: Option<FileRelayConfig>,
     config_db: Option<String>,
     default_token: Option<String>,
 }
@@ -58,6 +71,10 @@ impl Config {
         let mut state_db = None;
         let mut send_timeout_ms = SEND_TIMEOUT.as_millis() as u64;
         let mut avatar = AvatarConfig::default();
+        let mut file_relay_base: Option<String> = None;
+        let mut file_relay_listen: Option<String> = None;
+        let mut file_relay_dir: Option<String> = None;
+        let mut file_relay_max_bytes: Option<u64> = None;
         let mut args = args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
             let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -98,6 +115,16 @@ impl Config {
                 }
                 "--no-avatars" => avatar.enabled = false,
                 "--avatar-mode" => avatar.mode = AvatarMode::parse(&next()?)?,
+                "--file-relay-base" => file_relay_base = Some(next()?),
+                "--file-relay-listen" => file_relay_listen = Some(next()?),
+                "--file-relay-dir" => file_relay_dir = Some(next()?),
+                "--file-relay-max-bytes" => {
+                    file_relay_max_bytes = Some(
+                        next()?
+                            .parse::<u64>()
+                            .map_err(|error| format!("invalid --file-relay-max-bytes: {error}"))?,
+                    );
+                }
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -111,6 +138,59 @@ impl Config {
             return Err("--state-db must not be empty".into());
         }
         avatar.validate()?;
+        let file_relay = match file_relay_base {
+            Some(base) => {
+                let base = base.trim().trim_end_matches('/').to_string();
+                if !base.starts_with("http://") && !base.starts_with("https://") {
+                    return Err("--file-relay-base must start with http:// or https://".into());
+                }
+                if base == "http:" || base == "https:" || base.ends_with("//") {
+                    return Err("--file-relay-base must include a host".into());
+                }
+                let listen = file_relay_listen.unwrap_or_else(|| "0.0.0.0:3131".to_string());
+                let listen = listen.trim().to_string();
+                if listen.parse::<std::net::SocketAddr>().is_err() {
+                    return Err(format!(
+                        "invalid --file-relay-listen {listen:?}: expected host:port"
+                    ));
+                }
+                let dir = match file_relay_dir {
+                    Some(dir) => {
+                        let dir = dir.trim().to_string();
+                        if dir.is_empty() {
+                            return Err("--file-relay-dir must not be empty".into());
+                        }
+                        PathBuf::from(dir)
+                    }
+                    None => state_db
+                        .as_deref()
+                        .and_then(|path| Path::new(path).parent())
+                        .map(|parent| parent.join("relay"))
+                        .unwrap_or_else(|| PathBuf::from("state/relay")),
+                };
+                let max_publish_bytes = file_relay_max_bytes.unwrap_or(DEFAULT_MAX_PUBLISH_BYTES);
+                if max_publish_bytes == 0 {
+                    return Err("--file-relay-max-bytes must be greater than 0".into());
+                }
+                Some(FileRelayConfig {
+                    listen,
+                    public_base: base,
+                    dir,
+                    max_publish_bytes,
+                })
+            }
+            None => {
+                if file_relay_listen.is_some()
+                    || file_relay_dir.is_some()
+                    || file_relay_max_bytes.is_some()
+                {
+                    return Err(
+                        "--file-relay-base is required when configuring file relay options".into(),
+                    );
+                }
+                None
+            }
+        };
         let default_token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty());
@@ -139,6 +219,7 @@ impl Config {
             state_db,
             send_timeout: Duration::from_millis(send_timeout_ms.max(1)),
             avatar,
+            file_relay,
             config_db,
             default_token,
         })
@@ -391,12 +472,32 @@ pub fn run(config: Config) -> Result<(), String> {
         Some(path) => Some(DeliveryPolicyStore::open(path)?),
         None => None,
     };
+    let file_relay = match &config.file_relay {
+        Some(relay_config) => {
+            let relay = Arc::new(FileRelay::new(
+                relay_config.dir.clone(),
+                relay_config.public_base.clone(),
+                relay_config.max_publish_bytes,
+            ));
+            let listener = TcpListener::bind(&relay_config.listen).map_err(|error| {
+                format!("bind file relay on {} failed: {error}", relay_config.listen)
+            })?;
+            let addr = spawn_server(listener, Arc::clone(&relay))?;
+            eprintln!(
+                "ccb-adapter-onebot: file relay listening on {addr}, public base {}",
+                relay_config.public_base
+            );
+            Some(relay)
+        }
+        None => None,
+    };
     let (mut connections, mut room_index, mut all_rooms) = build_connection_runtimes(
         &config.connections,
         Vec::new(),
         &adapter_id,
         &config,
         &policy_store,
+        file_relay.clone(),
     );
 
     let stdout = io::stdout();
@@ -461,6 +562,7 @@ pub fn run(config: Config) -> Result<(), String> {
                                     &adapter_id,
                                     &config,
                                     &policy_store,
+                                    file_relay.clone(),
                                 );
                             connections = next_connections;
                             room_index = next_index;
@@ -567,6 +669,7 @@ fn build_connection_runtimes(
     adapter_id: &AdapterId,
     config: &Config,
     policy_store: &Option<DeliveryPolicyStore>,
+    file_relay: Option<Arc<FileRelay>>,
 ) -> (Vec<ConnectionRuntime>, BTreeMap<String, usize>, Vec<Room>) {
     let mut existing_by_id: BTreeMap<String, ConnectionRuntime> = existing
         .into_iter()
@@ -600,6 +703,7 @@ fn build_connection_runtimes(
                     runtime.registered_rooms = registered_rooms.clone();
                     runtime.link.timeout = config.send_timeout;
                     runtime.link.policy = policy_store.clone();
+                    runtime.link.relay = file_relay.clone();
                     Some(runtime)
                 } else {
                     None
@@ -615,6 +719,7 @@ fn build_connection_runtimes(
                 token: connection.token.clone(),
                 timeout: config.send_timeout,
                 policy: policy_store.clone(),
+                relay: file_relay.clone(),
                 client: None,
                 next_connect: Instant::now(),
                 last_connect_log: Instant::now() - Duration::from_secs(10),
@@ -898,6 +1003,7 @@ struct Link {
     token: Option<String>,
     timeout: Duration,
     policy: Option<DeliveryPolicyStore>,
+    relay: Option<Arc<FileRelay>>,
     client: Option<OneBotClient>,
     next_connect: Instant,
     last_connect_log: Instant,
@@ -999,7 +1105,10 @@ impl Link {
             }
         }
         let timeout = self.timeout;
-        let outcome = self.ensure_client()?.deliver(request, timeout);
+        let relay = self.relay.clone();
+        let outcome = self
+            .ensure_client()?
+            .deliver(request, timeout, relay.as_deref());
         if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
             self.client = None;
             self.next_connect = Instant::now() + Duration::from_millis(500);
@@ -1096,6 +1205,61 @@ mod tests {
     }
 
     #[test]
+    fn parse_file_relay_flags_and_validate_config() {
+        let config = Config::parse([
+            "--url",
+            "ws://127.0.0.1:53021/",
+            "--state-db",
+            "/var/lib/ccb/onebot.sqlite3",
+            "--file-relay-base",
+            "http://host.containers.internal:3131/",
+            "--file-relay-listen",
+            "0.0.0.0:3131",
+            "--file-relay-max-bytes",
+            "1048576",
+        ])
+        .unwrap();
+        let relay = config.file_relay.expect("relay enabled");
+        assert_eq!(relay.public_base, "http://host.containers.internal:3131");
+        assert_eq!(relay.listen, "0.0.0.0:3131");
+        assert_eq!(relay.dir, PathBuf::from("/var/lib/ccb/relay"));
+        assert_eq!(relay.max_publish_bytes, 1_048_576);
+
+        // 未配置 --file-relay-base 时保持关闭；只给附属参数则报错，避免误开口。
+        let disabled = Config::parse(["--url", "ws://127.0.0.1:53021/"]).unwrap();
+        assert!(disabled.file_relay.is_none());
+        assert!(
+            Config::parse([
+                "--url",
+                "ws://127.0.0.1:53021/",
+                "--file-relay-listen",
+                "0.0.0.0:3131"
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::parse([
+                "--url",
+                "ws://127.0.0.1:53021/",
+                "--file-relay-base",
+                "ftp://host:1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::parse([
+                "--url",
+                "ws://127.0.0.1:53021/",
+                "--file-relay-base",
+                "http://host:3131",
+                "--file-relay-max-bytes",
+                "0"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn private_room_uses_peer_personal_avatar() {
         use crate::avatar::{AvatarCache, AvatarFetcher, FetchResult};
         use std::cell::RefCell;
@@ -1135,6 +1299,7 @@ mod tests {
             token: None,
             timeout: Duration::from_secs(1),
             policy: None,
+            relay: None,
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),
@@ -1202,6 +1367,7 @@ mod tests {
             token: None,
             timeout: Duration::from_secs(1),
             policy: None,
+            relay: None,
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),
@@ -1269,6 +1435,7 @@ mod tests {
             token: None,
             timeout: Duration::from_secs(1),
             policy: None,
+            relay: None,
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),

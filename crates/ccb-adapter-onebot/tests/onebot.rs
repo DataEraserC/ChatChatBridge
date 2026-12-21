@@ -3,12 +3,14 @@ use ccb_adapter_onebot::event::{
     attribution_text, content_from_onebot, content_to_onebot, parse_event, send_action_for_room,
     upload_action_for_room,
 };
+use ccb_adapter_onebot::relay::{FileRelay, spawn_server};
 use ccb_adapter_onebot::ws::{base64_encode, sha1};
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -402,6 +404,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
                 merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -457,6 +460,7 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
                 merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -481,6 +485,76 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
     assert_eq!(upload["params"]["file"], path.to_string_lossy().as_ref());
     assert_eq!(upload["params"]["name"], "ccb_test.txt");
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn deliver_file_path_with_relay_uploads_accessible_http_url() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ccb-onebot-relay-it-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let path = temp_dir.join("ccb_relay_测试.txt");
+    std::fs::write(&path, b"relay over http works").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_addr = listener.local_addr().unwrap();
+    let relay = Arc::new(FileRelay::new(
+        temp_dir.join("store"),
+        format!("http://{relay_addr}"),
+        1024 * 1024,
+    ));
+    spawn_server(listener, Arc::clone(&relay)).unwrap();
+
+    let server = fake_server(move |action| match action["action"].as_str() {
+        Some("send_group_msg") => json!({"status": "ok", "retcode": 0, "data": {"message_id": 21}}),
+        Some("upload_group_file") => json!({"status": "ok", "retcode": 0, "data": null}),
+        other => panic!("unexpected onebot action: {other:?}"),
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-relay"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"segments": [
+                    {"type": "text", "text": "文件来了"},
+                    {"type": "file", "path": path.to_string_lossy(), "name": "ccb_relay_测试.txt"}
+                ]}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+            Duration::from_secs(2),
+            Some(relay.as_ref()),
+        )
+        .unwrap();
+    assert!(matches!(outcome, DeliverOutcome::Sent { .. }));
+
+    let _attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    let _body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    let upload = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(upload["action"], "upload_group_file");
+    let url = upload["params"]["file"].as_str().expect("relay URL");
+    assert!(url.starts_with(&format!("http://{relay_addr}/f/")), "{url}");
+    assert!(!url.contains(&path.to_string_lossy().into_owned()), "{url}");
+    assert_eq!(upload["params"]["name"], "ccb_relay_测试.txt");
+
+    let response = ureq::get(url)
+        .call()
+        .expect("container can GET relayed file");
+    let fetched = response.into_body().read_to_string().unwrap();
+    assert_eq!(fetched, "relay over http works");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
@@ -518,6 +592,7 @@ fn deliver_file_only_sends_attribution_and_upload() {
                 merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -560,6 +635,7 @@ fn deliver_missing_file_fails_without_sending_anything() {
                 merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
     assert!(matches!(
@@ -597,6 +673,7 @@ fn pushed_event_is_queued_and_readable() {
                 merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
         )
         .unwrap();
     assert!(matches!(outcome, DeliverOutcome::Sent { .. }));

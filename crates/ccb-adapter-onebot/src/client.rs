@@ -1,20 +1,17 @@
 use crate::event::{
     attribution_text, content_to_onebot, send_action_for_room, upload_action_for_room,
 };
+use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
 use ccb_proto::content::FileSegment;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
-const FILE_USER_AGENT: &str = "Mozilla/5.0 (compatible; ccb-onebot/0.1)";
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -125,6 +122,7 @@ impl OneBotClient {
         &mut self,
         request: DeliverRequest,
         timeout: Duration,
+        relay: Option<&FileRelay>,
     ) -> Result<DeliverOutcome, PortError> {
         let (send_action, send_base) =
             send_action_for_room(&request.target_room_id).map_err(|message| PortError {
@@ -143,10 +141,10 @@ impl OneBotClient {
             message,
             retryable: false,
         })?;
-        // 先准备好全部文件（校验本地路径或下载 URL），失败时不发送任何消息。
+        // 先准备好全部文件（校验本地路径并按需中继，或原样透传 URL），失败时不发送任何消息。
         let mut prepared = Vec::new();
-        for (index, file) in parsed.files.iter().enumerate() {
-            match prepare_file(file, index) {
+        for file in &parsed.files {
+            match prepare_file(file, relay) {
                 Ok(item) => prepared.push(item),
                 Err(error) => {
                     return Ok(DeliverOutcome::Failed {
@@ -183,10 +181,7 @@ impl OneBotClient {
         for file in &prepared {
             let mut params = upload_base.clone();
             if let Some(object) = params.as_object_mut() {
-                object.insert(
-                    "file".into(),
-                    Value::String(file.path.to_string_lossy().into_owned()),
-                );
+                object.insert("file".into(), Value::String(file.source.clone()));
                 object.insert("name".into(), Value::String(file.name.clone()));
             }
             match self.call_outcome(upload_action, &params, timeout)? {
@@ -231,20 +226,12 @@ fn with_message(base: &Value, message: Vec<Value>) -> Value {
 }
 
 struct PreparedFile {
-    path: PathBuf,
+    /// OneBot `upload_*_file` 的 `file` 参数：http(s) URL 或本地路径。
+    source: String,
     name: String,
-    temporary: bool,
 }
 
-impl Drop for PreparedFile {
-    fn drop(&mut self) {
-        if self.temporary {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn prepare_file(file: &FileSegment, index: usize) -> Result<PreparedFile, String> {
+fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<PreparedFile, String> {
     let name = sanitize_upload_name(&file.display_name());
     if let Some(path) = &file.path {
         let metadata = std::fs::metadata(path)
@@ -257,60 +244,21 @@ fn prepare_file(file: &FileSegment, index: usize) -> Result<PreparedFile, String
         }
         std::fs::File::open(path)
             .map_err(|error| format!("file {} unreadable: {error}", file.display_name()))?;
-        return Ok(PreparedFile {
-            path: PathBuf::from(path),
-            name,
-            temporary: false,
-        });
+        let source = match relay {
+            Some(relay) => relay.publish(Path::new(path)).map_err(|error| {
+                format!("publish file {} to relay: {error}", file.display_name())
+            })?,
+            None => path.clone(),
+        };
+        return Ok(PreparedFile { source, name });
     }
     let Some(url) = &file.url else {
         return Err(format!("file {} missing url or path", file.display_name()));
     };
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let mut response = agent
-        .get(url)
-        .header("User-Agent", FILE_USER_AGENT)
-        .call()
-        .map_err(|error| format!("download file {}: {error}", file.display_name()))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "download file {}: HTTP {status}",
-            file.display_name()
-        ));
-    }
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_FILE_BYTES as u64 + 1)
-        .read_to_vec()
-        .map_err(|error| format!("download file {}: {error}", file.display_name()))?;
-    if bytes.is_empty() {
-        return Err(format!("download file {}: empty body", file.display_name()));
-    }
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "file {} exceeds {} bytes",
-            file.display_name(),
-            MAX_FILE_BYTES
-        ));
-    }
-    let path = std::env::temp_dir().join(format!(
-        "ccb-onebot-{}-{}-{}.upload",
-        std::process::id(),
-        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed),
-        index
-    ));
-    std::fs::write(&path, &bytes)
-        .map_err(|error| format!("stage file {}: {error}", file.display_name()))?;
+    // HTTP(S) URL 由平台侧直接下载；即使 OneBot 在容器里也能访问，无需宿主机转存。
     Ok(PreparedFile {
-        path,
+        source: url.clone(),
         name,
-        temporary: true,
     })
 }
 

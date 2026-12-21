@@ -5,4 +5,5 @@ pub mod client;
 pub mod event;
 pub mod policy;
 pub mod process;
+pub mod relay;
 pub mod ws;

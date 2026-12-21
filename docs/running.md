@@ -148,9 +148,14 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 - 内容对象只接受上述顶层字段（`text` / `segments`），未知顶层字段（例如旧误用的 `files`）
   会解析失败；`ccb:send` 在调用工具时即校验内容，不合法直接返回参数错误。
 - 文件媒体契约：`file.url` 必须是 http(s) 地址；`file.path` 必须是适配器本机可读的绝对路径；
-  消费适配器必须自己读取或下载字节并以目标平台方式上传为附件（不能只把路径当文本发送），
-  上传失败或文件不可读时降级为链接/不可用占位，不影响整条投递结果；`name` 缺省时用文件名
-  或路径末段，`mime` 缺省时按二进制流处理。
+  消费适配器必须自己读取或下载字节并以目标平台方式上传为附件（不能只把路径当文本发送）。
+  OneBot 在发送任何动作前逐个准备文件，任一文件不可读或中继失败则整次投递返回不可重试失败、
+  不会只发文字却报告成功；Discord 在单条消息内上传，文件失败按链接/不可用占位降级。
+  `name` 缺省时用文件名或路径末段，`mime` 缺省时按二进制流处理。
+- OneBot 常跑在 podman/docker 容器里，看不到宿主机文件系统。配置文件中继后，
+  `file.path` 会先被复制到本机 `--file-relay-dir` 并换成
+  `{--file-relay-base}/f/<token>/<文件名>` 的短期只读 URL 再交给 `upload_*_file`；
+  `file.url` 则原样透传，由 OneBot 容器自行下载。
 - 未来新增的段类型对旧适配器是未知段：消费方必须降级为占位文本
   （如 `[未知消息段: video]`），不能让整条投递失败；`opaque` 只在来源平台适配器还原，
   其他适配器同样占位降级（如 `[qq 消息段: face]`）。
@@ -166,7 +171,7 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 
 | 适配器 | 入站 | 出站 |
 | --- | --- | --- |
-| OneBot | `text` / `at` / `reply`→`quote` / `image`（仅 http(s) URL，否则 `opaque`）；`file`（仅 http(s) URL，否则 `opaque(qq)`）；其他段保留为 `opaque(qq)` | 先发独立归属消息（普通文本）；再发正文消息（纯文字/提及，不含归属，也不混文件）；`file` 段逐个以 `upload_group_file` / `upload_private_file` 上传；`opaque(qq)` 原样还原，其他平台的 `opaque` 与未知段降级为文本占位 |
+| OneBot | `text` / `at` / `reply`→`quote` / `image`（仅 http(s) URL，否则 `opaque`）；`file`（仅 http(s) URL，否则 `opaque(qq)`）；其他段保留为 `opaque(qq)` | 先发独立归属消息（普通文本）；再发正文消息（纯文字/提及，不含归属，也不混文件）；`file` 段逐个以 `upload_group_file` / `upload_private_file` 上传（本地路径先经文件中继换成容器可访问 URL，http(s) URL 原样透传）；`opaque(qq)` 原样还原，其他平台的 `opaque` 与未知段降级为文本占位 |
 | Discord | 文本 + `attachments`：图片 → `image` 段、非图片附件 → `file` 段；忽略无 http(s) URL 的附件 | 先发独立归属消息（`||...||` spoiler）；正文消息合并文字/提及与图片、文件附件（multipart `files[n]`，合计 ≤ 24 MiB、单文件 ≤ 8 MiB），图片下载失败回落 `embeds[].image.url`，文件不可读/下载失败回落正文链接占位 |
 | ACP Agent | — | `render_text` 作为投递正文，图片以 `[图片: url]` 告知 Agent，文件以 `[文件: 名称 来源]` 告知 Agent |
 
@@ -291,6 +296,10 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   以及头像选项 `--avatar-size <40|100|140|640>`（默认 `640`）、`--avatar-ttl-secs <秒>`
   （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、
   `--avatar-mode <blob|public-url|both>`（默认 `blob`）、`--no-avatars`（禁用头像），
+  以及可选的容器文件中继参数 `--file-relay-base <容器可访问的桥地址>`（不配则不启用）、
+  `--file-relay-listen <host:port>`（默认 `0.0.0.0:3131`）、
+  `--file-relay-dir <目录>`（默认 `--state-db` 同目录的 `relay/`）与
+  `--file-relay-max-bytes <字节>`（默认 4 GiB）；
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
   若该适配器在 `[[adapter_connections]]` 中登记了连接（`settings.account`、`settings.url`、
   可选 `settings.token`），则从 `[[adapter_rooms]]` 读取各连接绑定的房间清单并忽略
@@ -326,10 +335,12 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
   出站按平台能力拆分发送，统一先发独立归属文本消息：若有非文件段再发一条正文消息；
   `file` 段逐个上传为文件消息（`upload_group_file` / `upload_private_file`，群聊/私聊按目标
-  房间类型选择）。文件先全部准备（本地路径校验可读，URL 用 30s 超时下载且 ≤ 50 MiB，
-  临时文件在投递结束后清理），任一文件准备失败则整次投递返回不可重试失败且不发送任何动作，
-  不会只发文字却报告成功。返回 `native_id` 优先取正文消息 ID，纯文件/纯归属时取对应动作 ID。
-  入站非图片附件若为 http(s) URL 映射为规范 `file` 段。
+  房间类型选择）。文件先全部准备（本地路径校验可读并复制进文件中继，http(s) URL 原样透传），
+  任一文件准备失败则整次投递返回不可重试失败且不发送任何动作，不会只发文字却报告成功。
+  SnowLuma 在 podman 容器内时，配置 `--file-relay-base http://host.containers.internal:3131`
+  与 `--file-relay-listen 0.0.0.0:3131` 即可让容器取回宿主机本地文件；中继按 128-bit
+  随机 token 提供只读 URL，保留 24 小时并自动清理过期文件。返回 `native_id` 优先取正文消息
+  ID，纯文件/纯归属时取对应动作 ID。入站非图片附件若为 http(s) URL 映射为规范 `file` 段。
 - ACP Agent 适配器：`ccb-adapter-agent-acp` 优先读取网关注入的
   `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 对应数据库配置（每个 Agent 一条连接与一个
   房间）；未登记时回落独立运行 `--config <agent-acp.toml>`，模板见

@@ -43,11 +43,11 @@
   - 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`）、`image`（`url`，可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一，可选 `name`/`mime`/`size`）、`opaque`（`platform`+`payload`，平台私有兜底）。
   - 未知段类型与跨平台 `opaque` 必须占位降级（`[未知消息段: video]` / `[qq 消息段: face]`），不能让整条投递失败。
   - 图片媒体契约：`image.url` 是投递时可被任意 CCB 适配器直接 GET 的 http(s) 地址（允许短期签名 URL）；消费适配器必须自己下载字节再以目标平台方式上传，不假设目标平台服务器能抓取来源 URL；下载失败回落为原 URL（如 Discord embed）或文本占位，不影响投递成功。
-  - 文件媒体契约：`file.url` 为 http(s) 地址或 `file.path` 为适配器本机可读绝对路径；适配器必须自己读取/下载字节并作为附件上传，不能只发路径文本；失败降级链接/不可用占位。`file` 段支持 `ccb:send` 的规范内容，Agent prompt `deploy/agent-prompt.md` 已给出示例并明确不要用顶层 `files`。
+  - 文件媒体契约：`file.url` 为 http(s) 地址或 `file.path` 为适配器本机可读绝对路径；适配器必须自己读取/下载字节并作为附件上传，不能只发路径文本。OneBot 在发任何消息前逐个准备文件，任一失败整次返回不可重试失败且不发动作；OneBot 跑在 podman/docker 容器时配置文件中继（`--file-relay-base`/`--file-relay-listen`/`--file-relay-dir`），把 `file.path` 复制到中继目录并换成 `{base}/f/<token>/<文件名>` 只读 URL，容器通过 `host.containers.internal` 取回；`file.url` 原样透传由 OneBot 下载。Discord 在单条消息内上传，文件失败按链接/不可用占位降级。`file` 段支持 `ccb:send` 的规范内容，Agent prompt `deploy/agent-prompt.md` 已给出示例并明确不要用顶层 `files`。
   - `render_text` 用于 ACP prompt / 唤醒匹配：`[图片: url]`、`[文件: 名称 来源]`、`[引用: id]`、未知/不透明段占位。
 - 来源归属（T17）：`ccb_proto::port::attribution_text` 统一生成 `[房间名(id)/发送者名(id)]@M1,M2`（唯一 merged 不显示后缀）；适配器把归属作为独立消息先发，不拼进正文，归属发送失败则不发送正文/附件。平台差异只在适配器内部处理。
 - 适配器映射：
-  - OneBot：入站 `image`/`file` 仅在 http(s) URL 时映射为规范段，否则回落 `opaque(qq)`；其他未知段保留 `opaque(qq)`。出站按平台能力拆成独立归属文本消息 → 正文消息（纯文字/提及，不含归属）→ 逐个文件 `upload_group_file`/`upload_private_file` 上传；文件先全部准备（本地校验可读/URL 30s、≤50 MiB、临时文件投递后清理），任一失败整次返回不可重试失败且不发任何动作；`opaque(qq)` 还原，其他 `opaque`/未知段文本占位。
+  - OneBot：入站 `image`/`file` 仅在 http(s) URL 时映射为规范段，否则回落 `opaque(qq)`；其他未知段保留 `opaque(qq)`。出站按平台能力拆成独立归属文本消息 → 正文消息（纯文字/提及，不含归属）→ 逐个文件 `upload_group_file`/`upload_private_file` 上传；文件先全部准备（本地路径校验可读并按需经 HTTP 文件中继换成容器可访问 URL，http(s) URL 原样透传），任一失败整次返回不可重试失败且不发任何动作；`opaque(qq)` 还原，其他 `opaque`/未知段文本占位。文件中继按 128-bit 随机 token 只读提供文件，默认保留 24 小时后清理，`--file-relay-max-bytes` 默认 4 GiB。
   - Discord：出站拆成两条 Webhook 消息——先发独立归属消息（`||...||` spoiler），再发正文消息（文字/提及与图片、文件附件合并在同一条 multipart 请求；`image`/`file` 合计 ≤10 个、单文件 ≤8 MiB、合计 ≤24 MiB；图片下载失败回落 `embeds[].image.url`，文件失败回落正文链接/不可用占位）；`native_id` 取正文消息 ID。入站：文本 + 图片附件 → `image` 段、非图片附件（http(s) URL）→ `file` 段。
   - ACP：`render_delivery` 使用 `ccb_proto::content::render_text`，图片以 `[图片: url]`、文件以 `[文件: 名称 来源]` 告知 Agent。`session/prompt` 前检测连接已关闭（如空闲后 `doubao acp serve` 退出）或 prompt 返回 `connection closed` 时，丢弃旧连接、按已有 `session_id` 重新初始化/`session/load` 续接并重试一次；仍失败才报错。
 - `ccb-adapter-discord` 启用 `ureq` 的 `multipart` feature（`Cargo.lock` 增加 `mime_guess`/`getrandom` 等依赖）。
@@ -56,7 +56,7 @@
 
 - 当前项目**不由 Nix 构建/打包**：`~/nix-config` 只生成 systemd 用户服务，运行本地 `target/release` 二进制。
 - nix-config 仓库 `/home/nixos/nix-config`（分支 `replay/upstream-2026-11-22`）已提交 `69d9f0b8 feat(ccb): 新增 CCB 本地仓库开机自启服务`；模块 `modules/nixos/base/downstream/ai/ccb/default.nix`，`hosts/idols-ai/downstream.nix` 启用，`preservation-downstream.nix` 已同步到 3 个 host；`just build-host ai-gnome-wayland` 已通过，用户已执行 `just gnome-wayland`。
-- systemd 用户服务：`ccb-gateway.service`，`wantedBy = default.target`（用户 linger 已启用），当前 `active (running)`；新 release 已于 2026-12-22 04:15:37 重启生效（包含本轮文件投递/独立归属/ACP 重连修复），Discord Gateway 已就绪。
+- systemd 用户服务：`ccb-gateway.service`，`wantedBy = default.target`（用户 linger 已启用），当前 `active (running)`；最新 release 已于 2026-12-22 04:39:50 重启生效（包含 OneBot 文件中继），Discord Gateway 已就绪。OneBot 适配器以 `--file-relay-base http://host.containers.internal:3131 --file-relay-listen 0.0.0.0:3131 --file-relay-dir /home/nixos/.local/state/ccb/relay` 启动，文件服务监听 `0.0.0.0:3131`。
   - 非登录 shell 查询需：`XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user status ccb-gateway`
   - 日志：`journalctl --user -u ccb-gateway`。
 - 持久目录（首次 preservation 会隐藏切换前创建的同名 home 文件，后续配置写入当前挂载目录）：
@@ -74,10 +74,13 @@
 - QQ 图片 → Discord（2026-12-22）：`msg-44`（图片-only）与 `msg-46`（图文混排）在 QQ 私聊入站，规范内容解析出 `image` 段；投递 Discord 频道 `native_id` 分别为 `900000000000000013`、`900000000000000014`，其余 QQ 房间与 `agent:doubao/room-1` 全部 `sent`；豆包在 ACP 侧收到 `[图片: url]` 并读取到图片内容。
 - Discord 图片 → QQ/Agent（2026-12-22）：`msg-42` 入站解析为 `text` + 带 `mime`/`width`/`height`/`size` 的 `image` 段（Discord CDN URL），4 个 QQ 房间与 `agent:doubao/room-1` 投递全部 `sent`。
 
-- 文件投递、独立来源归属与 ACP 断线重连已通过全工作区测试、release 部署与真实 Discord 适配器验证（2026-12-22）：`cargo test --offline --workspace` 全绿；release 于 04:15:37 重启 active。直接以 release `ccb-adapter-discord` + 真实测试频道 Webhook 投递文字+本地 `file` 段，Discord REST 读回两条消息：归属消息 `900000000000000011` 为 `||[豆包测试房间(agent:doubao/room-1)/豆包(doubao)]@M1,M2||`，正文消息 `900000000000000012` 含正文文字与附件 `ccb_e2e_test.txt`（47 字节、`text/plain`），无 embed；真实 QQ 群 Agent 触发链路待复测。
+- 文件投递、独立来源归属与 ACP 断线重连已通过全工作区测试、release 部署与真实 Discord 适配器验证（2026-12-22）：`cargo test --offline --workspace` 全绿。真实 Discord 测试频道验证：归属消息 `900000000000000011` 为 `||[豆包测试房间(agent:doubao/room-1)/豆包(doubao)]@M1,M2||`，正文消息 `900000000000000012` 含文字与附件 `ccb_e2e_test.txt`（47 字节、`text/plain`），无 embed。
+- **真实 QQ 群触发与容器文件投递已验证（2026-12-22 04:40）**：从 SnowLuma 账号 `100000000002` 的 OneBot HTTP（端口 `53020`）以群 `200000000001` 发送触发消息（`message_id=40000001`），网关入站 `qq:group/200000000001`、ACP 加载会话 `00000000-0000-4000-8000-000000000001`，豆包 `ccb:send` 生成 `bridge-prod-msg-67`（文字 + `file.path=/tmp/ccb_e2e_test.txt`），5 个目标房间全部 `sent`：QQ 群 `200000000001` 独立归属消息 `40000003`、正文 `-40000004`、文件消息 `-40000005`（`get_msg` 读回 `file=ccb_e2e_test.txt`、83 字节）；QQ 另外三个房间与 Discord 均收到文件（Discord 消息 `900000000000000015` 附件 83 字节 `text/plain`）。
+- 文件中继真实网络已单独验证（2026-12-22 04:40）：SnowLuma 容器通过 `http://host.containers.internal:3131/f/<token>/...` 下载宿主文件并成功执行 `upload_group_file`（日志 `staged http source ccb_e2e_test.txt (83 bytes)`、`highway upload done`），证明容器到宿主 `3131` 端口可达。
+- 说明：本次真实 QQ 测试在 04:39 重启后立即触发，未单独等待 10 分钟空闲窗口；ACP 断开自动重连逻辑由代码与测试覆盖，如需复现真实空闲断线可在下次空闲后触发并查 `ccb-adapter-agent-acp` 日志。
 ## 5. 下一步建议
 
 1. 按需 push；push 前确认不包含本地配置/状态/真实 token。
-2. 真实 QQ 群链路待复测：在群 `ccb-1(3)`（`200000000001`）发送“豆包请你测试发送文件和bash”，确认 ACP 空闲断线后自动重连成功，且桥接账号依次发出归属消息、正文消息与 `ccb_e2e_test.txt` 文件消息（需确认 SnowLuma 接受 `upload_group_file` 的本地绝对路径 `file` 参数）。
+2. 文件投递与容器文件中继已完成真实 QQ/Discord 链路验证；如需验证 ACP 空闲 10 分钟后的真实断线重连，等待空闲窗口后从 `100000000002` 触发并在网关日志确认 `acp connection closed ... reconnecting`。
 3. 后续语音/视频等媒体，先在 `ccb_proto::content` 新增规范段与媒体契约，再让各适配器按语义映射；新段类型对旧适配器继续以未知段占位降级。
 4. 其他功能待办见 `docs/plan/todo-ledger.md`（T2/T4 hold，T8 余 `/get_avatar` pending）。

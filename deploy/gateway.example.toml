@@ -66,6 +66,10 @@ args = [
 # 头像默认开启；不需要时在 args 末尾追加 "--no-avatars"。
 # 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）、
 # --avatar-mode blob|public-url|both（默认 blob；both 同时上报字节与 qlogo 公网 URL）。
+# OneBot 跑在 podman/docker 容器里时，本地 file 段需经文件中继换成容器可 GET 的 URL：
+# 追加 "--file-relay-base", "http://host.containers.internal:3131",
+# "--file-relay-listen", "0.0.0.0:3131"（可再加 "--file-relay-dir" / "--file-relay-max-bytes"）。
+# 未配置 --file-relay-base 时本地路径原样透传（适合同机裸跑 OneBot）。
 # 独立运行（不经网关）时可改用 --account/--url/--rooms 与 CCB_ONEBOT_TOKEN。
 startup_timeout_secs = 5
 deliver_timeout_secs = 15
