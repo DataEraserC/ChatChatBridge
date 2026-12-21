@@ -72,6 +72,7 @@ pub struct AgentAdapterConfig {
     pub room_name: Option<String>,
     pub sender_name: Option<String>,
     pub instructions: Option<String>,
+    pub prompt_file: Option<PathBuf>,
     pub wake_condition: Option<WakeCondition>,
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -95,6 +96,7 @@ impl AgentAdapterConfig {
             room_name: None,
             sender_name: None,
             instructions: None,
+            prompt_file: None,
             wake_condition: None,
             argv,
             cwd: None,
@@ -142,12 +144,32 @@ pub fn render_delivery_request(request: &DeliverRequest) -> String {
     format!("[{room}/{sender}] {content}")
 }
 
-/// 构造投给 ACP Agent 的完整 prompt：身份、工具使用说明、当前 MergedRoom 与本次消息。
-pub fn render_agent_prompt(request: &DeliverRequest, config: &AgentAdapterConfig) -> String {
+/// 构造投给 ACP Agent 的完整 prompt：从 `prompt_file` 读取模板并在每次投递时渲染。
+/// 未配置 `prompt_file` 时保持旧行为，只发送带来源归属的消息文本。
+pub fn render_agent_prompt(
+    request: &DeliverRequest,
+    config: &AgentAdapterConfig,
+) -> Result<String, String> {
     let content = render_delivery(&request.content);
     if content.is_empty() {
-        return content;
+        return Ok(content);
     }
+    let Some(prompt_file) = &config.prompt_file else {
+        return Ok(render_delivery_request(request));
+    };
+    let template = std::fs::read_to_string(prompt_file)
+        .map_err(|error| format!("read agent prompt file {}: {error}", prompt_file.display()))?;
+    Ok(render_agent_prompt_template(
+        &template, request, config, &content,
+    ))
+}
+
+fn render_agent_prompt_template(
+    template: &str,
+    request: &DeliverRequest,
+    config: &AgentAdapterConfig,
+    content: &str,
+) -> String {
     let room = display_side(
         request.origin_room_name.as_deref(),
         request.origin_room_id.as_str(),
@@ -183,23 +205,23 @@ pub fn render_agent_prompt(request: &DeliverRequest, config: &AgentAdapterConfig
         ),
         None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
     };
-    let room_id = config.room_id.as_str();
-    let sender_id = config.sender_id.as_str();
-    let mut prompt = format!(
-        "你是 CCB（ChatChatBridge）中负责聊天和自然语言任务处理的 Agent「{agent_name}」，虚拟房间是 `{room_id}`{room_display}。\n\n你的工作方式：\n- 你的普通输出不会发送到聊天平台；要发言必须调用 `ccb:send` 工具，参数只有 `content`，例如 `{{\"content\":{{\"text\":\"回复内容\"}}}}`。消息会按当前房间所属的 MergedRoom 广播给其他房间，不会回投到你自己的房间。\n- 如果当前工具列表没有 `ccb:send`，先调用 `tool_search` 搜索 `ccb:send`，再通过 `execute_defer_tool` 调用。\n- 需要查看聊天上下文或主动拉取未投递给你的消息时，调用只读工具 `ccb:query_messages`，传入 `merged_room_id`（当前为 {merged_rooms}），可选 `filter`、`limit`、`order`、`before_seq`/`after_seq`、`include_deliveries`。被唤醒条件跳过（skipped）的消息仍在集合历史中，可以用它主动拉取；查询不会发送消息。\n- 工具调用使用当前绑定的房间 `{room_id}` 与发送者 `{sender_id}`，无需自行伪造身份。\n- 唤醒规则：{wake}。\n"
-    );
-    if let Some(extra) = config
+    let instructions_block = config
         .instructions
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-    {
-        prompt.push_str("\n补充说明：\n");
-        prompt.push_str(extra);
-        prompt.push('\n');
-    }
-    prompt.push_str(&format!("\n当前投递：\n[{room}/{sender}] {content}"));
-    prompt
+        .map(|extra| format!("\n补充说明：\n{extra}\n"))
+        .unwrap_or_default();
+    let delivery = format!("[{room}/{sender}] {content}");
+    template
+        .replace("{{agent_name}}", agent_name)
+        .replace("{{room_id}}", &config.room_id)
+        .replace("{{sender_id}}", &config.sender_id)
+        .replace("{{room_display}}", &room_display)
+        .replace("{{merged_rooms}}", &merged_rooms)
+        .replace("{{wake}}", &wake)
+        .replace("{{instructions_block}}", &instructions_block)
+        .replace("{{delivery}}", &delivery)
 }
 
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
@@ -444,7 +466,7 @@ impl WorkerState {
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
-        let text = render_agent_prompt(request, &self.config);
+        let text = render_agent_prompt(request, &self.config).map_err(AcpError::Protocol)?;
         if text.is_empty() {
             return Ok("empty".into());
         }
@@ -1165,10 +1187,13 @@ mod tests {
         config.room_name = Some("豆包生产房间".into());
         config.sender_name = Some("豆包".into());
         config.instructions = Some("你是聊天与自然语言任务处理 Agent。".into());
+        config.prompt_file = Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/agent-prompt.md"),
+        );
         config.wake_condition = Some(WakeCondition {
             contains_any: vec!["doubao".into(), "豆包".into()],
         });
-        let prompt = render_agent_prompt(&request("@doubao 帮我总结"), &config);
+        let prompt = render_agent_prompt(&request("@doubao 帮我总结"), &config).unwrap();
         for expected in [
             "聊天和自然语言任务处理",
             "豆包生产房间",

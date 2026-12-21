@@ -367,7 +367,7 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 网关托管时 ACP 配置登记在 `[[adapter_connections]]`（`settings`：`argv`、可选 `cwd`、
 `env`、`permission`、`mcp_command`、`session_db_path`、`initialize_timeout_secs`、
 `session_timeout_secs`、`prompt_timeout_secs`、`control_socket`）与 `[[adapter_rooms]]`
-（`settings`：`sender_id`、可选 `room_name`、`sender_name`、`instructions`、`wake_condition`），
+（`settings`：`sender_id`、可选 `room_name`、`sender_name`、`instructions`、`prompt_file`、`wake_condition`），
 每个 ACP 适配器必须恰好有一条连接与一个绑定到该连接的房间。未在 `adapter_connections`
 登记时，适配器可用 `--config <path>` 读取独立 TOML 配置（模板见 `deploy/agent-acp.example.toml`）。
 
@@ -375,7 +375,11 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   表示消息内容（忽略大小写）包含任意关键词时才投递给 ACP Agent；不匹配的投递由适配器返回
   `Skipped`（`skip_reason` 为唤醒条件未匹配），不创建会话、不调用 ACP，但消息仍保留在
   MergedRoom 历史中，Agent 可通过 `ccb:query_messages` 主动拉取。未配置时所有投递都会唤醒。
-- `instructions` 可选，附加到每次 ACP prompt 的自定义说明。适配器默认会在每次投递前注入
+- `prompt_file` 可选，运行时读取的 prompt 模板路径（例如 `deploy/agent-prompt.md`）；每次投递
+  重新读取文件，修改文案无需重编译或重启。模板支持 `{{agent_name}}`、`{{room_id}}`、
+  `{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、
+  `{{delivery}}` 占位符。未配置时退回仅发送 `[房间/发送者] 内容` 的旧格式。
+- `instructions` 可选，附加到 prompt 的自定义说明。默认模板 `deploy/agent-prompt.md` 已包含
   Agent 身份（聊天与自然语言任务处理）、虚拟房间、当前 MergedRoom、`ccb:send` 发言方式、
   `ccb:query_messages` 上下文/未投递消息拉取方式以及唤醒规则；`ccb:send` 是延迟工具时
   提示先 `tool_search` 再 `execute_defer_tool`。
@@ -389,7 +393,8 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 | `sender_id` | 该 Agent 通过 MCP 调工具时使用的 sender 身份 |
 | `room_name` | 可选，虚拟房间展示名；缺失时投递来源显示 `(房间 ID)` |
 | `sender_name` | 可选，Agent 发送者展示名；缺失时投递来源显示 `(sender ID)` |
-| `instructions` | 可选，附加到 ACP prompt 的自定义说明；默认 prompt 已包含身份与工具用法 |
+| `instructions` | 可选，附加到 ACP prompt 的自定义说明 |
+| `prompt_file` | 可选，运行时读取的 prompt 模板路径；默认模板见 `deploy/agent-prompt.md` |
 | `wake_condition` | 可选，唤醒条件；例如 `{ contains_any = ["doubao", "豆包"] }`，不匹配则 `Skipped` |
 | `argv` | 启动 ACP Agent 的命令与参数，例如 `multi-instance doubao-cli 1 ... acp serve` |
 | `cwd` | 可选，ACP Agent 工作目录 |

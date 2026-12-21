@@ -10,8 +10,10 @@ sender_id = "doubao"
 # 可选：投递来源展示名；缺失时分别回退显示 room_id / sender_id
 # room_name = "豆包房间"
 # sender_name = "豆包"
-# 可选：附加到每次 ACP prompt 的自定义说明（默认已注入身份与工具用法）
+# 可选：附加到 ACP prompt 的自定义说明（默认模板已包含身份与工具用法）
 # instructions = "你在房间里负责聊天和自然语言任务处理。"
+# 可选：运行时读取的 prompt 模板路径；每次投递重新读取，改文案无需重编译
+# prompt_file = "/opt/ccb/agent-prompt.md"
 # 可选：只有消息内容包含任意关键词时才唤醒 Agent；不匹配的投递记为 Skipped
 # [wake_condition]
 # contains_any = ["doubao", "豆包"]
@@ -33,7 +35,7 @@ prompt_timeout_secs = 300
 #   连接 settings: argv / cwd / env / permission / mcp_command / session_db_path /
 #                  initialize_timeout_secs / session_timeout_secs / prompt_timeout_secs /
 #                  control_socket
-#   房间 settings: sender_id / room_name / sender_name / instructions / wake_condition
+#   房间 settings: sender_id / room_name / sender_name / instructions / prompt_file / wake_condition
 # 每个 ACP 适配器必须恰好有一条连接与一个绑定到该连接下的房间。
 
 # ACP 的 session_mode 与 config_options 不在此文件里：

@@ -70,6 +70,8 @@ pub struct ProcessConfig {
     #[serde(default)]
     pub instructions: Option<String>,
     #[serde(default)]
+    pub prompt_file: Option<String>,
+    #[serde(default)]
     pub wake_condition: Option<WakeCondition>,
 }
 
@@ -111,6 +113,8 @@ struct AcpRoomSettings {
     sender_name: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    prompt_file: Option<String>,
     #[serde(default)]
     wake_condition: Option<WakeCondition>,
 }
@@ -195,6 +199,7 @@ impl ProcessConfig {
             prompt_timeout_secs: connection_settings.prompt_timeout_secs,
             control_socket: connection_settings.control_socket,
             instructions: room_settings.instructions,
+            prompt_file: room_settings.prompt_file,
             wake_condition: room_settings.wake_condition,
         };
         config.validate()?;
@@ -216,6 +221,7 @@ impl ProcessConfig {
             && self.prompt_timeout_secs == other.prompt_timeout_secs
             && self.control_socket == other.control_socket
             && self.instructions == other.instructions
+            && self.prompt_file == other.prompt_file
             && self.wake_condition == other.wake_condition
     }
 
@@ -262,6 +268,13 @@ impl ProcessConfig {
             .is_some_and(|text| text.trim().is_empty())
         {
             return Err("instructions must not be empty".into());
+        }
+        if self
+            .prompt_file
+            .as_deref()
+            .is_some_and(|path| path.trim().is_empty())
+        {
+            return Err("prompt_file must not be empty".into());
         }
         if let Some(condition) = &self.wake_condition {
             condition.validate()?;
@@ -315,6 +328,7 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     adapter_config.room_name = config.room_name.clone();
     adapter_config.sender_name = config.sender_name.clone();
     adapter_config.instructions = config.instructions.clone();
+    adapter_config.prompt_file = config.prompt_file.as_ref().map(PathBuf::from);
     adapter_config.wake_condition = config.wake_condition.clone();
     adapter_config.cwd = config.cwd.as_ref().map(PathBuf::from);
     adapter_config.envs = config
@@ -762,6 +776,7 @@ unknown_field = 1
                 "room_name": "豆包房间",
                 "sender_name": "豆包",
                 "instructions": "你是测试 Agent",
+                "prompt_file": "/opt/ccb/agent-prompt.md",
                 "wake_condition": {"contains_any": ["doubao", "豆包"]}
             }),
         }];
@@ -785,6 +800,10 @@ unknown_field = 1
         assert_eq!(config.session_db_path, "/tmp/sessions.sqlite3");
         assert_eq!(config.prompt_timeout_secs, Some(42));
         assert_eq!(config.instructions.as_deref(), Some("你是测试 Agent"));
+        assert_eq!(
+            config.prompt_file.as_deref(),
+            Some("/opt/ccb/agent-prompt.md")
+        );
         assert_eq!(
             config
                 .wake_condition
@@ -816,6 +835,7 @@ unknown_field = 1
             prompt_timeout_secs: None,
             control_socket: None,
             instructions: None,
+            prompt_file: None,
             wake_condition: None,
         };
         config.validate().unwrap();
