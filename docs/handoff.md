@@ -6,7 +6,8 @@
 
 - 主工作仓库：`/home/nixos/Documents/code/ChatChatBridge`，分支 `main`。
 - 最近提交（均未 push）：
-  - `fix(delivery): 文件投递、独立来源归属与 ACP 断线重连`（本轮 HEAD，见 `git log -1`；含 `ccb-proto`/`ccb-extension`/ACP/OneBot/Discord/网关测试/prompt/文档）
+  - `1c3e876 fix(delivery): OneBot 容器文件投递新增 HTTP 文件中继`（`ccb-adapter-onebot` 文件中继、真实 QQ/Discord 验证与文档）
+  - `eb33b0c fix(delivery): 文件投递、独立来源归属与 ACP 断线重连`（含 `ccb-proto`/`ccb-extension`/ACP/OneBot/Discord/网关测试/prompt/文档）
   - `0e28fb4 feat(content): 统一跨平台消息内容模型并支持图片投递`（含 `ccb_proto::content`、OneBot/ACP/Discord 适配与文档）
   - `c992916 refactor(acp): 将 Agent prompt 模板外置为运行时文件`
   - `90ea3f5 feat(acp): 支持唤醒条件与 Agent 身份工具说明`
