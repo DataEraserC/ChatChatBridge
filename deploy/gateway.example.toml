@@ -40,7 +40,8 @@ settings = {}
 
 # ACP Agent 连接与房间：连接 settings 为 argv / cwd / env / permission /
 # mcp_command / session_db_path / timeouts / control_socket；
-# 房间 settings 为 sender_id / room_name / sender_name。
+# 房间 settings 为 sender_id / room_name / sender_name / 可选 instructions / 可选 wake_condition。
+# wake_condition 例如 { contains_any = ["doubao", "豆包"] }：仅匹配消息唤醒 Agent，其余投递 Skipped。
 # 每个 ACP 适配器只能有一条连接与一个房间。
 [[adapter_connections]]
 id = "doubao-main"

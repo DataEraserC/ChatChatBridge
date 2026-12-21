@@ -214,11 +214,15 @@ fn main() {
                     .unwrap_or_default()
                     .to_string();
                 let text = prompt_text(&params);
-                let command_text = text
+                let delivery_text = text
+                    .rsplit_once("当前投递：\n")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&text);
+                let command_text = delivery_text
                     .strip_prefix('[')
                     .and_then(|rest| rest.split_once("] "))
                     .map(|(_, rest)| rest)
-                    .unwrap_or(&text);
+                    .unwrap_or(delivery_text);
                 let result = if command_text.starts_with("MODE:") {
                     let mode = sessions
                         .get(&session_id)

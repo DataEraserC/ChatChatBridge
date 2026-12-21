@@ -4,6 +4,7 @@
 use crate::acp::{McpServerSpec, PermissionPolicy};
 use crate::adapter::{
     AcpAgentAdapter, AcpControlHandle, AgentAdapterConfig, ControlRequest, SessionStateView,
+    WakeCondition,
 };
 use crate::session::SharedAgentSessionStore;
 use crate::sqlite_session::SqliteAgentSessionStore;
@@ -66,6 +67,10 @@ pub struct ProcessConfig {
     pub prompt_timeout_secs: Option<u64>,
     #[serde(default)]
     pub control_socket: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub wake_condition: Option<WakeCondition>,
 }
 
 fn default_session_db_path() -> String {
@@ -104,6 +109,10 @@ struct AcpRoomSettings {
     room_name: Option<String>,
     #[serde(default)]
     sender_name: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    wake_condition: Option<WakeCondition>,
 }
 
 /// 适配器配置来源：独立运行时读 TOML，网关托管时读数据库。
@@ -185,6 +194,8 @@ impl ProcessConfig {
             session_timeout_secs: connection_settings.session_timeout_secs,
             prompt_timeout_secs: connection_settings.prompt_timeout_secs,
             control_socket: connection_settings.control_socket,
+            instructions: room_settings.instructions,
+            wake_condition: room_settings.wake_condition,
         };
         config.validate()?;
         Ok(config)
@@ -204,6 +215,8 @@ impl ProcessConfig {
             && self.session_timeout_secs == other.session_timeout_secs
             && self.prompt_timeout_secs == other.prompt_timeout_secs
             && self.control_socket == other.control_socket
+            && self.instructions == other.instructions
+            && self.wake_condition == other.wake_condition
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -242,6 +255,16 @@ impl ProcessConfig {
             .is_some_and(|path| path.trim().is_empty())
         {
             return Err("control_socket must not be empty".into());
+        }
+        if self
+            .instructions
+            .as_deref()
+            .is_some_and(|text| text.trim().is_empty())
+        {
+            return Err("instructions must not be empty".into());
+        }
+        if let Some(condition) = &self.wake_condition {
+            condition.validate()?;
         }
         Ok(())
     }
@@ -289,6 +312,10 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
         config.sender_id.clone(),
         config.argv.clone(),
     );
+    adapter_config.room_name = config.room_name.clone();
+    adapter_config.sender_name = config.sender_name.clone();
+    adapter_config.instructions = config.instructions.clone();
+    adapter_config.wake_condition = config.wake_condition.clone();
     adapter_config.cwd = config.cwd.as_ref().map(PathBuf::from);
     adapter_config.envs = config
         .env
@@ -733,7 +760,9 @@ unknown_field = 1
             settings: serde_json::json!({
                 "sender_id": "doubao",
                 "room_name": "豆包房间",
-                "sender_name": "豆包"
+                "sender_name": "豆包",
+                "instructions": "你是测试 Agent",
+                "wake_condition": {"contains_any": ["doubao", "豆包"]}
             }),
         }];
         {
@@ -755,6 +784,14 @@ unknown_field = 1
         );
         assert_eq!(config.session_db_path, "/tmp/sessions.sqlite3");
         assert_eq!(config.prompt_timeout_secs, Some(42));
+        assert_eq!(config.instructions.as_deref(), Some("你是测试 Agent"));
+        assert_eq!(
+            config
+                .wake_condition
+                .as_ref()
+                .map(|condition| condition.contains_any.clone()),
+            Some(vec!["doubao".into(), "豆包".into()])
+        );
         let error = ProcessConfig::from_db(path.to_str().unwrap(), "missing").unwrap_err();
         assert!(error.contains("exactly one adapter connection"), "{error}");
         let _ = std::fs::remove_file(&path);
@@ -778,6 +815,8 @@ unknown_field = 1
             session_timeout_secs: None,
             prompt_timeout_secs: None,
             control_socket: None,
+            instructions: None,
+            wake_condition: None,
         };
         config.validate().unwrap();
         config.sender_id.clear();
@@ -785,5 +824,14 @@ unknown_field = 1
         config.sender_id = "doubao".into();
         config.argv.clear();
         assert!(config.validate().unwrap_err().contains("argv"));
+        config.argv = vec!["agent".into()];
+        config.wake_condition = Some(WakeCondition {
+            contains_any: Vec::new(),
+        });
+        assert!(config.validate().unwrap_err().contains("wake_condition"));
+        config.wake_condition = Some(WakeCondition {
+            contains_any: vec![" ".into()],
+        });
+        assert!(config.validate().unwrap_err().contains("wake_condition"));
     }
 }

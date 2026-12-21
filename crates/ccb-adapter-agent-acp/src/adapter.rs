@@ -25,10 +25,54 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WakeCondition {
+    #[serde(default)]
+    pub contains_any: Vec<String>,
+}
+
+impl WakeCondition {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.contains_any.is_empty() {
+            return Err("wake_condition.contains_any must not be empty".into());
+        }
+        if self
+            .contains_any
+            .iter()
+            .any(|keyword| keyword.trim().is_empty())
+        {
+            return Err("wake_condition.contains_any must not contain empty keywords".into());
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, request: &DeliverRequest) -> bool {
+        let text = render_delivery(&request.content).to_lowercase();
+        self.contains_any
+            .iter()
+            .map(|keyword| keyword.trim().to_lowercase())
+            .filter(|keyword| !keyword.is_empty())
+            .any(|keyword| text.contains(&keyword))
+    }
+
+    pub fn describe(&self) -> String {
+        self.contains_any
+            .iter()
+            .map(|keyword| format!("`{}`", keyword.trim()))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentAdapterConfig {
     pub room_id: String,
     pub sender_id: String,
+    pub room_name: Option<String>,
+    pub sender_name: Option<String>,
+    pub instructions: Option<String>,
+    pub wake_condition: Option<WakeCondition>,
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub envs: Vec<(String, String)>,
@@ -48,6 +92,10 @@ impl AgentAdapterConfig {
         Self {
             room_id: room_id.into(),
             sender_id: sender_id.into(),
+            room_name: None,
+            sender_name: None,
+            instructions: None,
+            wake_condition: None,
             argv,
             cwd: None,
             envs: Vec::new(),
@@ -92,6 +140,66 @@ pub fn render_delivery_request(request: &DeliverRequest) -> String {
     );
     let sender = display_side(request.sender_name.as_deref(), &request.speaker);
     format!("[{room}/{sender}] {content}")
+}
+
+/// 构造投给 ACP Agent 的完整 prompt：身份、工具使用说明、当前 MergedRoom 与本次消息。
+pub fn render_agent_prompt(request: &DeliverRequest, config: &AgentAdapterConfig) -> String {
+    let content = render_delivery(&request.content);
+    if content.is_empty() {
+        return content;
+    }
+    let room = display_side(
+        request.origin_room_name.as_deref(),
+        request.origin_room_id.as_str(),
+    );
+    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
+    let agent_name = config
+        .sender_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&config.sender_id);
+    let room_display = config
+        .room_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| format!("（{name}）"))
+        .unwrap_or_default();
+    let merged_rooms = if request.merged_room_ids.is_empty() {
+        "无（当前投递不属于任何 MergedRoom，ccb:send 不会广播）".to_string()
+    } else {
+        request
+            .merged_room_ids
+            .iter()
+            .map(|id| format!("`{}`", id.as_str()))
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let wake = match &config.wake_condition {
+        Some(condition) => format!(
+            "消息内容包含任意关键词之一才会主动唤醒你：{}；未唤醒的消息仍可通过 `ccb:query_messages` 主动拉取",
+            condition.describe()
+        ),
+        None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
+    };
+    let room_id = config.room_id.as_str();
+    let sender_id = config.sender_id.as_str();
+    let mut prompt = format!(
+        "你是 CCB（ChatChatBridge）中负责聊天和自然语言任务处理的 Agent「{agent_name}」，虚拟房间是 `{room_id}`{room_display}。\n\n你的工作方式：\n- 你的普通输出不会发送到聊天平台；要发言必须调用 `ccb:send` 工具，参数只有 `content`，例如 `{{\"content\":{{\"text\":\"回复内容\"}}}}`。消息会按当前房间所属的 MergedRoom 广播给其他房间，不会回投到你自己的房间。\n- 如果当前工具列表没有 `ccb:send`，先调用 `tool_search` 搜索 `ccb:send`，再通过 `execute_defer_tool` 调用。\n- 需要查看聊天上下文或主动拉取未投递给你的消息时，调用只读工具 `ccb:query_messages`，传入 `merged_room_id`（当前为 {merged_rooms}），可选 `filter`、`limit`、`order`、`before_seq`/`after_seq`、`include_deliveries`。被唤醒条件跳过（skipped）的消息仍在集合历史中，可以用它主动拉取；查询不会发送消息。\n- 工具调用使用当前绑定的房间 `{room_id}` 与发送者 `{sender_id}`，无需自行伪造身份。\n- 唤醒规则：{wake}。\n"
+    );
+    if let Some(extra) = config
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        prompt.push_str("\n补充说明：\n");
+        prompt.push_str(extra);
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("\n当前投递：\n[{room}/{sender}] {content}"));
+    prompt
 }
 
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
@@ -336,7 +444,7 @@ impl WorkerState {
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
-        let text = render_delivery_request(request);
+        let text = render_agent_prompt(request, &self.config);
         if text.is_empty() {
             return Ok("empty".into());
         }
@@ -812,6 +920,7 @@ pub struct AcpAgentAdapter {
     tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
     control_timeout: Duration,
+    wake_condition: Option<WakeCondition>,
 }
 
 /// 可在进程内共享的控制句柄；与 `AcpAgentAdapter` 共用同一个 worker 队列。
@@ -850,6 +959,7 @@ impl AcpAgentAdapter {
             + config.session_timeout
             + config.prompt_timeout
             + Duration::from_secs(1);
+        let wake_condition = config.wake_condition.clone();
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
         let join = std::thread::spawn(move || worker(config, store, rx, worker_tx, log, update));
@@ -857,11 +967,23 @@ impl AcpAgentAdapter {
             tx: Some(tx),
             join: Some(join),
             control_timeout,
+            wake_condition,
         }
     }
 
     /// 把一条 Delivery 推给 agent；入队成功即视为已交给适配器。
+    /// 不满足唤醒条件时直接返回 `Skipped`，不创建会话也不调用 ACP。
     pub fn push(&self, request: DeliverRequest) -> DeliverOutcome {
+        if let Some(condition) = &self.wake_condition
+            && !condition.matches(&request)
+        {
+            return DeliverOutcome::Skipped {
+                reason: format!(
+                    "wake condition not matched (contains_any: {})",
+                    condition.describe()
+                ),
+            };
+        }
         let native_id = request.message_id.to_string();
         let Some(tx) = &self.tx else {
             return DeliverOutcome::Failed {
@@ -991,4 +1113,78 @@ fn worker(
         }
     }
     state.drop_connection();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
+    use serde_json::json;
+
+    fn request(text: &str) -> DeliverRequest {
+        DeliverRequest {
+            message_id: MessageId::new("m1"),
+            target_room_id: RoomId::new("agent:doubao/prod-1"),
+            origin_room_id: RoomId::new("qq:group/200000000003"),
+            speaker: "100000000001".into(),
+            content: json!({"text": text}),
+            origin_room_name: Some("测试群".into()),
+            origin_room_avatar: None,
+            sender_name: Some("用户".into()),
+            sender_avatar: None,
+            merged_room_ids: vec![MergedRoomId::new("prod-verify")],
+        }
+    }
+
+    #[test]
+    fn wake_condition_matches_case_insensitive_and_chinese() {
+        let condition = WakeCondition {
+            contains_any: vec!["doubao".into(), "豆包".into()],
+        };
+        condition.validate().unwrap();
+        assert!(condition.matches(&request("hey DOUBAO")));
+        assert!(condition.matches(&request("@豆包，说话")));
+        assert!(!condition.matches(&request("普通消息")));
+        assert!(
+            WakeCondition {
+                contains_any: vec![" ".into()]
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(WakeCondition::default().validate().is_err());
+    }
+
+    #[test]
+    fn render_agent_prompt_includes_identity_tools_and_context() {
+        let mut config = AgentAdapterConfig::with_default_timeouts(
+            "agent:doubao/prod-1",
+            "doubao",
+            vec!["agent".into()],
+        );
+        config.room_name = Some("豆包生产房间".into());
+        config.sender_name = Some("豆包".into());
+        config.instructions = Some("你是聊天与自然语言任务处理 Agent。".into());
+        config.wake_condition = Some(WakeCondition {
+            contains_any: vec!["doubao".into(), "豆包".into()],
+        });
+        let prompt = render_agent_prompt(&request("@doubao 帮我总结"), &config);
+        for expected in [
+            "聊天和自然语言任务处理",
+            "豆包生产房间",
+            "ccb:send",
+            "ccb:query_messages",
+            "prod-verify",
+            "doubao",
+            "豆包",
+            "skipped",
+            "你是聊天与自然语言任务处理 Agent。",
+            "[测试群(qq:group/200000000003)/用户(100000000001)] @doubao 帮我总结",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "missing {expected:?} in {prompt}"
+            );
+        }
+    }
 }
