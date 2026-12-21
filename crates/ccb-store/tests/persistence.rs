@@ -417,3 +417,53 @@ fn profile_snapshots_and_avatar_blobs_survive_reopen() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn adapter_config_roundtrips_and_filters_by_adapter() {
+    let path = temp_db_path("adapter-config");
+    let connections = vec![
+        ccb_proto::room::AdapterConnectionConfig {
+            id: "qq-main".into(),
+            adapter_id: "qq".into(),
+            settings: json!({"account": "qq", "url": "ws://127.0.0.1:3001"}),
+        },
+        ccb_proto::room::AdapterConnectionConfig {
+            id: "discord-main".into(),
+            adapter_id: "discord".into(),
+            settings: json!({"bot_token": "placeholder"}),
+        },
+    ];
+    let rooms = vec![
+        ccb_proto::room::AdapterRoomConfig {
+            room_id: "qq:group/1".into(),
+            adapter_id: "qq".into(),
+            connection_id: "qq-main".into(),
+            settings: json!({}),
+        },
+        ccb_proto::room::AdapterRoomConfig {
+            room_id: "discord:channel/1".into(),
+            adapter_id: "discord".into(),
+            connection_id: "discord-main".into(),
+            settings: json!({"webhook_url": "https://example.test/hook"}),
+        },
+    ];
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.replace_adapter_config(&connections, &rooms).unwrap();
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    let mut sorted_connections = connections.clone();
+    sorted_connections.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut sorted_rooms = rooms.clone();
+    sorted_rooms.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+    assert_eq!(
+        store.list_adapter_connections().unwrap(),
+        sorted_connections
+    );
+    assert_eq!(store.list_adapter_rooms().unwrap(), sorted_rooms);
+    let (loaded_connections, loaded_rooms) =
+        ccb_store::load_adapter_config(&path, "discord").unwrap();
+    assert_eq!(loaded_connections, vec![connections[1].clone()]);
+    assert_eq!(loaded_rooms, vec![rooms[1].clone()]);
+    let _ = std::fs::remove_file(&path);
+}

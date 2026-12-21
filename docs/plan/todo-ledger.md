@@ -1,6 +1,6 @@
 # CCB 待办台账
 
-更新：2026-12-20
+更新：2026-12-21
 
 状态说明：`pending` 可排期 / `hold` 需求或设计未明确，先不做 / `drop` 不再做 / `done` 已完成。
 所有标为 `未实现` 的条目都只是提案或待办，不是当前已有行为。
@@ -17,7 +17,7 @@
 | T6 | done | ACP 会话配置在线管理 | 适配器自有 SQLite 保存期望 `session_mode` / `config_options`；配置 `control_socket` 后提供 Unix socket JSON 行控制接口与同二进制 `--control` 客户端，支持 `get` / `set_mode` / `set_config`，在线校验并应用到当前会话，失败显式报错不改持久化期望值。跟踪 `session/update` 的 `current_mode_update` / `config_option_update`，偏离期望时自动重设；重设失败断开连接并在下次投递显式恢复/报错。控制请求与投递共用 worker 串行执行。 |
 | T7 | done | 投递可靠性加固 | 已完成：`Sent` 的 `native_id` 非空且同房间唯一校验；`adapter_wire` 新增 `delivery_update`，ACP 适配器后台失败异步回报并更新 core 投递状态；`Unknown` 迟到确认可纠正（含 `Unknown→Sent` 测试）；内置工具 `ccb:retry_delivery` 仅允许把 `Unknown` 显式重新入队为 `Pending`（走权限判定与审计）；外部适配器崩溃重启后退避重连，重启窗口内 pending 投递在重启后恢复，写入后退出/断开/超时记为 `Unknown` 不自动重试。 |
 | T8 | pending | 发送者资料快照、头像去重与 `/get_avatar` | 已实现：房间/发送者资料快照（`room_snapshots`/`sender_snapshots`）、头像按 SHA-256 去重（`avatar_blobs`）；OneBot 从 `get_group_info`/`get_group_member_info`/qlogo 上报，ACP 由 `room_name`/`sender_name` 提供；跨房间投递按消息对应历史快照渲染 `[房间名(id)/发送者名(id)]`，缺失时该侧为 `(id)`。**未实现**：`/get_avatar` 查询历史投递来源资料。不采用 hook 插件方案。 |
-| T9 | pending | Discord 适配器呈现示例 | 已实现示例 `ccb-adapter-discord`：仅出站 Webhook，逐条消息映射 `username`（发送者展示名/ID 回退）与 `avatar_url`（按 `--avatar-url-template` 和 `sender_avatar` 快照生成），`content` 用 `[房间/sender] 内容`，带 `?wait=true` 以返回消息 `id` 为 `native_id`，区分可重试/不可重试失败与 `unknown`；单元测试与本地 mock HTTP 进程测试通过。真实 Discord Webhook 验证待补。 |
+| T9 | pending | Discord 适配器 | 已实现 `ccb-adapter-discord`：出站走频道 Webhook（逐条消息 `username`、`avatar_url`、剧透归属、`?wait=true` 取 `native_id`、可重试/不可重试失败与 `unknown`）；入站用 Bot Token 连 Gateway WebSocket（`GUILD_MESSAGES` + `MESSAGE_CONTENT`），只上报已注册房间的文本消息，过滤 Bot/Webhook/空消息，REST 读取频道名/guild 图标与作者头像昵称。连接与房间配置由网关写入 `adapter_connections`/`adapter_rooms`（`settings` 对网关不透明），一个 Discord 适配器可维护多个频道房间、每房间独立 Webhook；OneBot 也支持从同两张表读取连接与房间，未登记时回落启动参数/环境变量。单元、mock WebSocket/HTTP 与真实 Discord 出站链路已通过；真实人类账号入站消息待人工发一条验证。 |
 | T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
 | T11 | done | 跳过投递状态与适配器投递策略 | 新增终态 `DeliverOutcome::Skipped` / `DeliveryStatus::Skipped`（`skip_reason`）并跨 proto/core/store/gateway 与 `delivery_update` 持久化；core 保留规范消息、投影与投递记录且不自动重试。OneBot 适配器新增自有 SQLite 策略库与 `--state-db` / `--set-policy` / `--get-policy` 管理入口；`mention_all_only` 仅放行含规范 `@全体` 段的消息，其余在发送前回报 `Skipped`。 |
 | T12 | done | Agent 历史消息查询工具 `ccb:query_messages` | 新增只读内置工具（Neutral / Class A / 权限字符 `r`），按调用者房间的 MergedRoom 成员资格查询投影历史；支持递归 `and`/`or`/`not` 与 `eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`in`/`contains` 过滤、`seq` 游标分页、可选投递详情（含 `skipped`）；core 定义独立查询 AST 与限制（深度 8、节点 64、`in` 32、`contains` 256、limit 1–100），SQLite 以固定字段参数化编译执行，Memory/SQLite 语义一致；跳过投递的消息仍可查询。 |
@@ -38,4 +38,5 @@
 - `ccb:query_messages` 已由 core 查询语义（嵌套 `and`/`or`/`not`、字段/范围/`in`/子串、游标分页、权限范围与校验上限）、store 的 SQLite/Memory 一致性及重开持久化、extension 权限字符 `r` 与 strict 放行/拒绝、以及网关 MCP `tools/list`/`tools/call` 调用测试覆盖；跳过投递消息可携带 `Skipped` 投递详情被查到（2026-12-20）。
 - `ccb:send` 已收敛为按源房间正常广播：core 按源房间所属 MergedRoom 投影、投递成员并集并排除源房间，extension 拒绝旧目标参数，网关 MCP 描述符仅暴露 `content`，ACP 假 Agent 与 OneBot 端到端链路测试均通过（2026-12-20）。
 - 真实链路跨房间展示资料（T8 已实现部分）已通过：标准测试 mergedroom（两个私聊、两个群聊与 `agent:doubao/room-1`）中，测试账号私聊入站广播到其余三个 QQ 房间，Agent 调 `ccb:send` 回复广播到四个 QQ 房间且来源房不回投；前缀形如 `[qq:private/<id>/<昵称>(<id>)]`、`[豆包房间(agent:doubao/room-1)/豆包(doubao)]`；DB 中五个房间快照、发送者快照、3 条按内容 SHA-256 去重的头像 blob、投影 `seq=1/2` 与 8 条 `sent` 投递均核对通过（2026-12-21）。
+- 真实 Discord 出站链路已通过（2026-12-21）：标准 mergedroom 加 `discord:channel/<id>` 房间，配置来自数据库 `adapter_connections`/`adapter_rooms`；测试账号 QQ 私聊入站 → 豆包 ACP `ccb:send` → QQ 四房间与 Discord 频道 Webhook 全部 `sent`，Webhook 读回内容/作者昵称/归属剧透与数据库一致；Bot Gateway 以 `MESSAGE_CONTENT` intent 连上并记录 `gateway ready as ccb`，频道快照名读回为 `ccb-test`。
 - 真实链路 `ccb:query_messages` 已通过：测试账号 OneBot 入站含唯一标记的消息 → `ccb-gateway` 投影并投递给真实 ACP Agent → Agent 经 MCP 调用 `ccb:query_messages`（`content.text contains` 过滤、`include_deliveries=true`，返回对应 `seq`、`speaker`、`origin_room_id` 与 `sent` 投递详情）→ 经 `ccb:send` 回复 → 桥接账号在真实群内发出 `QUERY-RESULT`；`strict.allowlist = ["s", "r"]` 下审计记录 `allow`，核心 DB 中投影 `seq=1/2`、两条投递均为 `sent`（2026-12-20）。

@@ -9,6 +9,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
 ccb-proto = { path = "../ccb-proto" }
+ccb-store = { path = "../ccb-store" }
 ureq = "3.5"
 
 [[bin]]

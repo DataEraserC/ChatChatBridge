@@ -90,7 +90,10 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 | `flush_interval_ms` | outbox 定时 flush 间隔，默认 `1000` |
 | `database_path` | CCB 核心状态 SQLite 路径，默认 `state/ccb.sqlite3` |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
+| `config_mode` | `managed`（默认）每次启动用配置覆盖数据库拓扑与适配器配置；`mutable` 首次启动写入数据库，之后以数据库为准 |
 | `[[rooms]]` | 平台房间登记：`id`（如 `qq:group/<group-id>`）、`adapter_id`（与适配器进程的 `adapter_id` 一致）、可选 `capabilities` |
+| `[[adapter_connections]]` | 适配器连接配置：`id`、`adapter_id`、`settings`（对网关不透明的 JSON，由适配器自己解释，如 token/ws 地址） |
+| `[[adapter_rooms]]` | 适配器房间配置：`room_id`、`adapter_id`、`connection_id`、`settings`（不透明 JSON，如 Webhook URL）；网关是唯一写者，适配器只读加载 |
 | `[[merged_rooms]]` | 广播域：`id` 与成员房间列表 `rooms`；成员可以混平台房间与 Agent 房间 |
 | `[[adapters]]` | 外部适配器子进程：`adapter_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`deliver_timeout_secs`（默认 10） |
 | `[[plugins]]` | 外部插件子进程：`plugin_id`、`command`、可选 `args`、`env`、`cwd`、`startup_timeout_secs`（默认 5）、`request_timeout_secs`（默认 5） |
@@ -205,6 +208,9 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   以及头像选项 `--avatar-size <40|100|140|640>`（默认 `640`）、`--avatar-ttl-secs <秒>`
   （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、`--no-avatars`（禁用头像），
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
+  若该适配器在 `[[adapter_connections]]` 中登记了连接（`settings.account`、`settings.url`、
+  可选 `settings.token`），则从 `[[adapter_rooms]]` 读取房间清单并忽略 `--rooms`/`--account`/
+  `--url`/`CCB_ONEBOT_TOKEN`；未登记时使用上述启动参数与环境变量。
   它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
   群房间名称通过 SnowLuma 的 `get_group_info`（失败时尝试 `get_group_info_ex`）读取
   `group_name`，私聊房间名保持缺失并回退显示房间 ID，私聊房间头像使用对方 QQ 的个人头像；
@@ -230,11 +236,19 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
 - ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
   一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
-- Discord 出站呈现示例适配器：`ccb-adapter-discord` 为示例级实现，只通过频道 Webhook
-  发送出站消息，不读取频道消息、不持久化状态。接受 `--adapter-id <id>`（默认 `discord`）、
-  `--rooms <room1,room2>`、`--avatar-url-template <模板>`、`--timeout-ms <毫秒>`（默认 10000）；
-  Webhook URL 只从环境变量 `CCB_DISCORD_WEBHOOK_URL` 读取（不要写进参数、仓库或日志）。
-  它把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
+- Discord 适配器：`ccb-adapter-discord` 出站走频道 Webhook，入站用 Bot Token 连 Discord
+  Gateway WebSocket（`GUILD_MESSAGES` + `MESSAGE_CONTENT` intent）。网关启动适配器时通过
+  `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 让它只读加载数据库里的 `adapter_connections`
+  （`settings.bot_token`、可选 `settings.avatar_url_template`、`settings.timeout_ms`）与
+  `adapter_rooms`（每房间 `settings.webhook_url`，可映射到不同频道 Webhook），因此一个适配器
+  可同时维护多个频道房间；只有该 `adapter_id` 在 `[[adapter_connections]]` 中登记时网关才注入
+  这两个环境变量，未登记时适配器回落到启动参数/环境变量。`room_id` 形如
+  `discord:channel/<channel_id>`。独立运行/测试时仍可用
+  `--adapter-id <id>`、`--rooms <room1,room2>`、`--avatar-url-template <模板>`、
+  `--timeout-ms <毫秒>`（默认 10000），以及环境变量 `CCB_DISCORD_WEBHOOK_URL`（单 Webhook
+  应用于所有 `--rooms`）和 `CCB_DISCORD_BOT_TOKEN`（启用入站）。真实 token/Webhook URL
+  不要写进参数、仓库或日志。
+  出站把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
   字符与 `@#:\`` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde` 时回退 `speaker`
   ID，截断到 Discord 的 80 字符上限，因此每条消息可独立昵称）；`content` 为 `内容
   ||[房间名(room_id)/发送者名(sender_id)]||`，来源归属放在末尾并用剧透隐藏（内部 `|` 替换为
@@ -242,8 +256,13 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `avatar_url`（模板占位符 `{sender_id}`、`{avatar_hash}`、
   `{avatar_media_type}`，实际使用时需指向可公网访问的头像地址）。发送请求带 `?wait=true`，
   返回消息 `id` 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试
-  `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）。示例只支持文本/提及段内容；
-  房间需同时在 `[[rooms]]` 与 mergedroom 中登记，参考 `deploy/gateway.example.toml` 的注释示例。
+  `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间没有配置 Webhook
+  时返回 `Skipped`。示例只支持文本/提及段内容；房间需同时在 `[[rooms]]` 与 mergedroom 中登记，
+  参考 `deploy/gateway.example.toml` 的注释示例。
+  入站只上报已注册房间的 `MESSAGE_CREATE` 文本消息，忽略 Bot/Webhook 自身消息、空内容与未注册
+  频道；启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者资料缓存头像并上报发送者
+  昵称（`global_name` 优先，其次 `username`）。需要 Bot 在 Developer Portal 开启
+  `MESSAGE_CONTENT` intent 并已加入目标 guild。
 
 ### 配置 `[[plugins]]`
 

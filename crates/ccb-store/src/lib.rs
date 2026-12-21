@@ -10,7 +10,9 @@ use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, 
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
 use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
-use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
+use ccb_proto::room::{
+    AdapterConnectionConfig, AdapterRoomConfig, MergedRoom, MergedRoomMembership, Room,
+};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -129,6 +131,17 @@ impl SqliteStore {
                  sender_id TEXT NOT NULL,
                  snapshot_id TEXT NOT NULL,
                  PRIMARY KEY (room_id, sender_id)
+             );
+             CREATE TABLE IF NOT EXISTS adapter_connections (
+                 id TEXT PRIMARY KEY,
+                 adapter_id TEXT NOT NULL,
+                 settings TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS adapter_rooms (
+                 room_id TEXT PRIMARY KEY,
+                 adapter_id TEXT NOT NULL,
+                 connection_id TEXT NOT NULL REFERENCES adapter_connections(id),
+                 settings TEXT NOT NULL
              );",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
@@ -163,6 +176,108 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 全量替换适配器连接与房间配置（网关是唯一写者）。
+    pub fn replace_adapter_config(
+        &mut self,
+        connections: &[AdapterConnectionConfig],
+        rooms: &[AdapterRoomConfig],
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError("sqlite store poisoned".into()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| db_error("begin adapter config transaction", error))?;
+        tx.execute("DELETE FROM adapter_rooms", [])
+            .map_err(|error| db_error("clear adapter_rooms", error))?;
+        tx.execute("DELETE FROM adapter_connections", [])
+            .map_err(|error| db_error("clear adapter_connections", error))?;
+        for connection in connections {
+            let settings = to_json("adapter connection settings", &connection.settings)?;
+            tx.execute(
+                "INSERT INTO adapter_connections(id, adapter_id, settings) VALUES (?1, ?2, ?3)",
+                params![connection.id, connection.adapter_id, settings],
+            )
+            .map_err(|error| db_error("insert adapter connection", error))?;
+        }
+        for room in rooms {
+            let settings = to_json("adapter room settings", &room.settings)?;
+            tx.execute(
+                "INSERT INTO adapter_rooms(room_id, adapter_id, connection_id, settings)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![room.room_id, room.adapter_id, room.connection_id, settings],
+            )
+            .map_err(|error| db_error("insert adapter room", error))?;
+        }
+        tx.commit()
+            .map_err(|error| db_error("commit adapter config transaction", error))
+    }
+
+    pub fn list_adapter_connections(&self) -> Result<Vec<AdapterConnectionConfig>, StoreError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare("SELECT id, adapter_id, settings FROM adapter_connections ORDER BY id")
+            .map_err(|error| db_error("prepare adapter connections", error))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| db_error("query adapter connections", error))?;
+        let mut connections = Vec::new();
+        for row in rows {
+            let (id, adapter_id, settings) =
+                row.map_err(|error| db_error("read adapter connection", error))?;
+            let settings: serde_json::Value = serde_json::from_str(&settings).map_err(|error| {
+                StoreError(format!("decode adapter connection settings: {error}"))
+            })?;
+            connections.push(AdapterConnectionConfig {
+                id,
+                adapter_id,
+                settings,
+            });
+        }
+        Ok(connections)
+    }
+
+    pub fn list_adapter_rooms(&self) -> Result<Vec<AdapterRoomConfig>, StoreError> {
+        let conn = self.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT room_id, adapter_id, connection_id, settings
+                 FROM adapter_rooms ORDER BY room_id",
+            )
+            .map_err(|error| db_error("prepare adapter rooms", error))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|error| db_error("query adapter rooms", error))?;
+        let mut rooms = Vec::new();
+        for row in rows {
+            let (room_id, adapter_id, connection_id, settings) =
+                row.map_err(|error| db_error("read adapter room", error))?;
+            let settings: serde_json::Value = serde_json::from_str(&settings)
+                .map_err(|error| StoreError(format!("decode adapter room settings: {error}")))?;
+            rooms.push(AdapterRoomConfig {
+                room_id,
+                adapter_id,
+                connection_id,
+                settings,
+            });
+        }
+        Ok(rooms)
+    }
+
     /// 清空房间与合并房间拓扑（保留历史消息、投影与投递记录），供 managed 模式启动全量重同步。
     pub fn clear_topology(&mut self) -> Result<(), StoreError> {
         let mut conn = self
@@ -181,6 +296,78 @@ impl SqliteStore {
         tx.commit()
             .map_err(|error| db_error("commit clear topology transaction", error))
     }
+}
+
+/// 适配器进程只读加载自己的连接与房间配置；不初始化 schema，不写库。
+pub fn load_adapter_config(
+    path: impl AsRef<Path>,
+    adapter_id: &str,
+) -> Result<(Vec<AdapterConnectionConfig>, Vec<AdapterRoomConfig>), StoreError> {
+    let conn =
+        Connection::open_with_flags(path.as_ref(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| {
+                StoreError(format!(
+                    "open adapter config database {}: {error}",
+                    path.as_ref().display()
+                ))
+            })?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| db_error("set busy timeout", error))?;
+    let mut connection_statement = conn
+        .prepare("SELECT id, adapter_id, settings FROM adapter_connections WHERE adapter_id = ?1 ORDER BY id")
+        .map_err(|error| db_error("prepare adapter connections", error))?;
+    let connections = connection_statement
+        .query_map([adapter_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| db_error("query adapter connections", error))?
+        .map(|row| {
+            let (id, adapter_id, settings) =
+                row.map_err(|error| db_error("read adapter connection", error))?;
+            let settings: serde_json::Value = serde_json::from_str(&settings).map_err(|error| {
+                StoreError(format!("decode adapter connection settings: {error}"))
+            })?;
+            Ok(AdapterConnectionConfig {
+                id,
+                adapter_id,
+                settings,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let mut room_statement = conn
+        .prepare(
+            "SELECT room_id, adapter_id, connection_id, settings
+             FROM adapter_rooms WHERE adapter_id = ?1 ORDER BY room_id",
+        )
+        .map_err(|error| db_error("prepare adapter rooms", error))?;
+    let rooms = room_statement
+        .query_map([adapter_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|error| db_error("query adapter rooms", error))?
+        .map(|row| {
+            let (room_id, adapter_id, connection_id, settings) =
+                row.map_err(|error| db_error("read adapter room", error))?;
+            let settings: serde_json::Value = serde_json::from_str(&settings)
+                .map_err(|error| StoreError(format!("decode adapter room settings: {error}")))?;
+            Ok(AdapterRoomConfig {
+                room_id,
+                adapter_id,
+                connection_id,
+                settings,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    Ok((connections, rooms))
 }
 
 fn to_json<T: Serialize>(context: &str, value: &T) -> Result<String, StoreError> {

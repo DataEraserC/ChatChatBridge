@@ -32,6 +32,27 @@ impl Room {
     }
 }
 
+/// 适配器连接配置：`settings` 对网关不透明，语义由适配器自己解释。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterConnectionConfig {
+    pub id: String,
+    pub adapter_id: String,
+    #[serde(default)]
+    pub settings: Value,
+}
+
+/// 适配器房间配置：`room_id → connection_id`，`settings` 同样由适配器解释。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterRoomConfig {
+    pub room_id: String,
+    pub adapter_id: String,
+    pub connection_id: String,
+    #[serde(default)]
+    pub settings: Value,
+}
+
 /// 逻辑合并房间；与 `Room` 多对多。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

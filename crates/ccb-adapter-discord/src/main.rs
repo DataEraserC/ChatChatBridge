@@ -1,31 +1,43 @@
-//! Discord Webhook 示例适配器（仅出站）：演示每条消息可独立设置昵称与头像。
+//! Discord 适配器：Webhook 出站呈现，Bot Token 走 Gateway 入站。
 //!
 //! 网关投递的 `DeliverRequest` 只带逻辑来源与资料快照，本适配器负责把它映射为
 //! Discord Webhook 的 `username` / `avatar_url` / `content`，core 不需要平台分支。
-//! 示例不读取频道消息、不持久化状态；Webhook URL 只从环境变量读取。
+//! 房间与连接配置来自网关写入的 SQLite 表（`adapter_connections` / `adapter_rooms`），
+//! 或本地参数/环境变量（独立运行与测试用）。
 
+mod gateway;
+
+use base64::Engine as _;
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
-use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, PortError};
+use ccb_proto::profile::{AvatarData, SenderProfile};
 use ccb_proto::room::Room;
+use gateway::GatewayEvent;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 const WEBHOOK_URL_ENV: &str = "CCB_DISCORD_WEBHOOK_URL";
+const BOT_TOKEN_ENV: &str = "CCB_DISCORD_BOT_TOKEN";
 const CONTENT_LIMIT: usize = 2000;
 const USERNAME_LIMIT: usize = 80;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_AVATAR_BYTES: u64 = 512 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DISCORD_API: &str = "https://discord.com/api/v10";
 
 #[derive(Debug, Clone)]
 struct Config {
     adapter_id: String,
     rooms: Vec<String>,
+    webhooks: BTreeMap<String, String>,
     avatar_url_template: Option<String>,
-    webhook_url: String,
     timeout: Duration,
+    bot_token: Option<String>,
 }
 
 impl Config {
@@ -33,7 +45,10 @@ impl Config {
         args: impl IntoIterator<Item = String>,
         webhook_url: impl FnOnce() -> Option<String>,
     ) -> Result<Self, String> {
-        let mut adapter_id = "discord".to_string();
+        let mut adapter_id = std::env::var("CCB_ADAPTER_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "discord".to_string());
         let mut rooms: Option<Vec<String>> = None;
         let mut avatar_url_template = None;
         let mut timeout_ms = DEFAULT_TIMEOUT_MS;
@@ -78,17 +93,97 @@ impl Config {
             .map(|url| url.trim().to_string())
             .filter(|url| !url.is_empty())
             .ok_or_else(|| format!("{WEBHOOK_URL_ENV} is required"))?;
-        if !webhook_url.starts_with("https://") && !webhook_url.starts_with("http://") {
-            return Err(format!("{WEBHOOK_URL_ENV} must be an http or https URL"));
-        }
+        validate_webhook_url(&webhook_url, WEBHOOK_URL_ENV)?;
+        let webhooks = rooms
+            .iter()
+            .map(|room| (room.clone(), webhook_url.clone()))
+            .collect();
+        let bot_token = std::env::var(BOT_TOKEN_ENV)
+            .ok()
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty());
         Ok(Self {
             adapter_id,
             rooms,
+            webhooks,
             avatar_url_template,
-            webhook_url,
             timeout: Duration::from_millis(timeout_ms),
+            bot_token,
         })
     }
+
+    /// 从网关维护的适配器配置表加载：一个 bot 连接 + 多个频道房间（每房间 Webhook）。
+    fn from_db(adapter_id: &str, db_path: &str) -> Result<Self, String> {
+        let (connections, adapter_rooms) = ccb_store::load_adapter_config(db_path, adapter_id)
+            .map_err(|error| format!("load adapter config: {error}"))?;
+        if connections.len() != 1 {
+            return Err(format!(
+                "discord adapter {adapter_id} requires exactly one adapter connection, found {}",
+                connections.len()
+            ));
+        }
+        let connection = &connections[0];
+        let text_field = |key: &str| {
+            connection
+                .settings
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let bot_token = text_field("bot_token");
+        let avatar_url_template = text_field("avatar_url_template");
+        let timeout_ms = connection
+            .settings
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS);
+        if timeout_ms == 0 {
+            return Err("connection settings.timeout_ms must be greater than zero".into());
+        }
+        let mut rooms = Vec::new();
+        let mut webhooks = BTreeMap::new();
+        for room in &adapter_rooms {
+            if room.connection_id != connection.id {
+                return Err(format!(
+                    "room {} is bound to connection {}, expected {}",
+                    room.room_id, room.connection_id, connection.id
+                ));
+            }
+            let webhook_url = room
+                .settings
+                .get("webhook_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("room {} settings.webhook_url is required", room.room_id))?
+                .to_string();
+            validate_webhook_url(&webhook_url, "room settings.webhook_url")?;
+            rooms.push(room.room_id.clone());
+            webhooks.insert(room.room_id.clone(), webhook_url);
+        }
+        if rooms.is_empty() {
+            return Err(format!(
+                "discord adapter {adapter_id} has no rooms in adapter_rooms"
+            ));
+        }
+        Ok(Self {
+            adapter_id: adapter_id.to_string(),
+            rooms,
+            webhooks,
+            avatar_url_template,
+            timeout: Duration::from_millis(timeout_ms),
+            bot_token,
+        })
+    }
+}
+
+fn validate_webhook_url(url: &str, field: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("{field} must be an http or https URL"));
+    }
+    Ok(())
 }
 
 fn send(out: &mut impl Write, message: &AdapterToHost) -> Result<(), String> {
@@ -107,9 +202,20 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let config = Config::parse(std::env::args().skip(1), || {
-        std::env::var(WEBHOOK_URL_ENV).ok()
-    })?;
+    let config = if let Some(db_path) = std::env::var("CCB_ADAPTER_CONFIG_DB")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+    {
+        let adapter_id = std::env::var("CCB_ADAPTER_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "discord".to_string());
+        Config::from_db(&adapter_id, &db_path)?
+    } else {
+        Config::parse(std::env::args().skip(1), || {
+            std::env::var(WEBHOOK_URL_ENV).ok()
+        })?
+    };
     let adapter_id = AdapterId::new(config.adapter_id.clone());
     let rooms = config
         .rooms
@@ -123,9 +229,7 @@ fn run() -> Result<(), String> {
             .build(),
     );
 
-    let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     send(
         &mut writer,
@@ -138,40 +242,287 @@ fn run() -> Result<(), String> {
         },
     )?;
 
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| format!("read host message: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let message: HostToAdapter = serde_json::from_str(trimmed)
-            .map_err(|error| format!("decode host message: {error}"))?;
-        match message {
-            HostToAdapter::Deliver {
-                request_id,
-                request,
-            } => {
-                let result = match deliver(&agent, &config, request) {
-                    Ok(outcome) => WireResult::Ok { value: outcome },
-                    Err(error) => WireResult::Err { error },
-                };
+    let (host_tx, host_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ccb-discord-stdin".into())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut reader = BufReader::new(stdin.lock());
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let message = serde_json::from_str::<HostToAdapter>(trimmed)
+                            .map_err(|error| format!("decode host message {trimmed}: {error}"));
+                        if host_tx.send(message).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = host_tx.send(Err(format!("read host message: {error}")));
+                        break;
+                    }
+                }
+            }
+            let _ = host_tx.send(Err("host closed stdin".into()));
+        })
+        .map_err(|error| format!("spawn stdin reader: {error}"))?;
+
+    let (gateway_tx, gateway_rx) = mpsc::channel();
+    let gateway_thread = config
+        .bot_token
+        .clone()
+        .map(|token| gateway::spawn(token, gateway_tx.clone()));
+    let mut inbound = config
+        .bot_token
+        .clone()
+        .map(|token| Inbound::new(agent.clone(), token, config.rooms.iter().cloned().collect()));
+    if let Some(inbound) = inbound.as_ref() {
+        for room in &config.rooms {
+            if let Some((name, avatar)) = inbound.room_profile(room) {
                 send(
                     &mut writer,
-                    &AdapterToHost::DeliverResult { request_id, result },
+                    &AdapterToHost::UpdateRoom {
+                        room_id: RoomId::new(room.clone()),
+                        name,
+                        avatar,
+                    },
                 )?;
             }
-            HostToAdapter::IngestResult { .. } => {}
-            HostToAdapter::Shutdown => break,
         }
     }
+
+    let mut ingest_seq = 0u64;
+    loop {
+        match host_rx.try_recv() {
+            Ok(Ok(message)) => match message {
+                HostToAdapter::Deliver {
+                    request_id,
+                    request,
+                } => {
+                    let result = match deliver(&agent, &config, request) {
+                        Ok(outcome) => WireResult::Ok { value: outcome },
+                        Err(error) => WireResult::Err { error },
+                    };
+                    send(
+                        &mut writer,
+                        &AdapterToHost::DeliverResult { request_id, result },
+                    )?;
+                }
+                HostToAdapter::IngestResult { .. } => {}
+                HostToAdapter::Shutdown => break,
+            },
+            Ok(Err(error)) => {
+                if error == "host closed stdin" {
+                    break;
+                }
+                return Err(error);
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        loop {
+            match gateway_rx.try_recv() {
+                Ok(GatewayEvent::Message(data)) => {
+                    if let Some(envelope) = inbound.as_mut().and_then(|state| state.message(&data))
+                    {
+                        ingest_seq += 1;
+                        send(
+                            &mut writer,
+                            &AdapterToHost::Ingest {
+                                request_id: ingest_seq,
+                                envelope,
+                            },
+                        )?;
+                    }
+                }
+                Ok(GatewayEvent::Log(message)) => {
+                    send(&mut writer, &AdapterToHost::Log { message })?;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(gateway_tx);
+    if let Some((thread, stop)) = gateway_thread {
+        let _ = stop.send(true);
+        let _ = thread.join();
+    }
     Ok(())
+}
+
+/// 入站消息处理：Bot Token 的 REST 查询（频道资料、发送者头像）与过滤规则。
+struct Inbound {
+    agent: ureq::Agent,
+    token: String,
+    rooms: BTreeSet<String>,
+    avatars: HashMap<String, Option<AvatarData>>,
+}
+
+impl Inbound {
+    fn new(agent: ureq::Agent, token: String, rooms: BTreeSet<String>) -> Self {
+        Self {
+            agent,
+            token,
+            rooms,
+            avatars: HashMap::new(),
+        }
+    }
+
+    fn api_get(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{DISCORD_API}{path}");
+        let mut response = self
+            .agent
+            .get(&url)
+            .header("Authorization", &format!("Bot {}", self.token))
+            .header("User-Agent", "DiscordBot (ccb, 0.1)")
+            .call()
+            .map_err(|error| format!("discord API {path}: {error}"))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("discord API {path} HTTP {status}"));
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_string()
+            .map_err(|error| format!("discord API {path} body: {error}"))?;
+        serde_json::from_str(&body).map_err(|error| format!("discord API {path} JSON: {error}"))
+    }
+
+    fn fetch_avatar(&self, url: &str) -> Option<AvatarData> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("User-Agent", "DiscordBot (ccb, 0.1)")
+            .call()
+            .ok()?;
+        if !(200..300).contains(&response.status().as_u16()) {
+            return None;
+        }
+        let media_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("image/png")
+            .to_string();
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_AVATAR_BYTES)
+            .read_to_vec()
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(AvatarData {
+            media_type,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
+
+    fn room_profile(&self, room: &str) -> Option<(Option<String>, Option<AvatarData>)> {
+        let channel_id = room.strip_prefix("discord:channel/")?;
+        let channel = self.api_get(&format!("/channels/{channel_id}")).ok()?;
+        let name = channel
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let avatar = channel
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .and_then(|guild_id| self.api_get(&format!("/guilds/{guild_id}")).ok())
+            .and_then(|guild| {
+                let icon = guild.get("icon").and_then(Value::as_str)?;
+                let guild_id = guild.get("id").and_then(Value::as_str)?;
+                self.fetch_avatar(&format!(
+                    "https://cdn.discordapp.com/icons/{guild_id}/{icon}.png?size=64"
+                ))
+            });
+        Some((name, avatar))
+    }
+
+    fn sender_avatar(&mut self, author_id: &str, avatar_hash: Option<&str>) -> Option<AvatarData> {
+        let key = format!("{author_id}:{}", avatar_hash.unwrap_or("-"));
+        if let Some(cached) = self.avatars.get(&key) {
+            return cached.clone();
+        }
+        let url = match avatar_hash {
+            Some(hash) => {
+                format!("https://cdn.discordapp.com/avatars/{author_id}/{hash}.png?size=64")
+            }
+            None => {
+                let index = author_id
+                    .parse::<u64>()
+                    .map(|id| (id >> 22) % 6)
+                    .unwrap_or(0);
+                format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
+            }
+        };
+        let avatar = self.fetch_avatar(&url);
+        self.avatars.insert(key, avatar.clone());
+        avatar
+    }
+
+    fn message(&mut self, data: &Value) -> Option<InboundEnvelope> {
+        if data.get("webhook_id").and_then(Value::as_str).is_some() {
+            return None;
+        }
+        let author = data.get("author")?;
+        if author.get("bot").and_then(Value::as_bool).unwrap_or(false) {
+            return None;
+        }
+        let channel_id = data.get("channel_id")?.as_str()?;
+        let room_id = format!("discord:channel/{channel_id}");
+        if !self.rooms.contains(&room_id) {
+            return None;
+        }
+        let author_id = author.get("id")?.as_str()?;
+        let message_id = data.get("id")?.as_str()?;
+        let content = data
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if content.is_empty() {
+            return None;
+        }
+        let display_name = author
+            .get("global_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| author.get("username").and_then(Value::as_str))
+            .map(str::to_string);
+        let avatar = self.sender_avatar(author_id, author.get("avatar").and_then(Value::as_str));
+        Some(InboundEnvelope {
+            room_id: RoomId::new(room_id),
+            sender_id: ccb_proto::ids::SenderId::new(author_id),
+            native_message_id: message_id.to_string(),
+            content: json!({"text": content}),
+            reply_to_native_id: data
+                .pointer("/message_reference/message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            origin_bridge_id: None,
+            sender_profile: Some(SenderProfile {
+                nickname: display_name,
+                card: None,
+                avatar,
+            }),
+        })
+    }
 }
 
 /// 把逻辑投递请求映射为 Discord Webhook JSON；示例只接受文本/提及段。
@@ -374,7 +725,15 @@ fn deliver(
         message: format!("encode discord webhook payload: {error}"),
         retryable: false,
     })?;
-    let url = with_wait_param(&config.webhook_url);
+    let Some(webhook_url) = config.webhooks.get(request.target_room_id.as_str()) else {
+        return Ok(DeliverOutcome::Skipped {
+            reason: format!(
+                "room {} is not configured with a discord webhook",
+                request.target_room_id.as_str()
+            ),
+        });
+    };
+    let url = with_wait_param(webhook_url);
     let response = agent
         .post(&url)
         .header("Content-Type", "application/json")
@@ -622,6 +981,106 @@ mod tests {
         assert_eq!(config.adapter_id, "discord");
         assert_eq!(config.rooms, ["discord:channel/1", "discord:channel/2"]);
         assert_eq!(config.timeout, Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn config_loads_connections_and_rooms_from_database() {
+        let path = std::env::temp_dir().join(format!(
+            "ccb-discord-config-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connections = vec![ccb_proto::room::AdapterConnectionConfig {
+            id: "discord-main".into(),
+            adapter_id: "discord".into(),
+            settings: json!({
+                "bot_token": "placeholder",
+                "avatar_url_template": "https://cdn.example/{avatar_hash}"
+            }),
+        }];
+        let rooms = vec![
+            ccb_proto::room::AdapterRoomConfig {
+                room_id: "discord:channel/1".into(),
+                adapter_id: "discord".into(),
+                connection_id: "discord-main".into(),
+                settings: json!({"webhook_url": "https://example.test/hook-1"}),
+            },
+            ccb_proto::room::AdapterRoomConfig {
+                room_id: "discord:channel/2".into(),
+                adapter_id: "discord".into(),
+                connection_id: "discord-main".into(),
+                settings: json!({"webhook_url": "https://example.test/hook-2"}),
+            },
+        ];
+        {
+            let mut store = ccb_store::SqliteStore::open(&path).unwrap();
+            store.replace_adapter_config(&connections, &rooms).unwrap();
+        }
+        let config = Config::from_db("discord", path.to_str().unwrap()).unwrap();
+        assert_eq!(config.rooms, ["discord:channel/1", "discord:channel/2"]);
+        assert_eq!(
+            config.webhooks["discord:channel/2"],
+            "https://example.test/hook-2"
+        );
+        assert_eq!(config.bot_token.as_deref(), Some("placeholder"));
+        assert_eq!(
+            config.avatar_url_template.as_deref(),
+            Some("https://cdn.example/{avatar_hash}")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn inbound_filters_bots_webhooks_and_unregistered_rooms() {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(10)))
+                .build(),
+        );
+        let mut inbound = Inbound::new(
+            agent,
+            "placeholder".into(),
+            BTreeSet::from(["discord:channel/1".to_string()]),
+        );
+        inbound.avatars.insert("42:hash".into(), None);
+        let message = json!({
+            "id": "m1",
+            "channel_id": "1",
+            "content": " hello ",
+            "author": {
+                "id": "42",
+                "username": "alice",
+                "global_name": "Alice",
+                "avatar": "hash",
+                "bot": false
+            }
+        });
+        let envelope = inbound.message(&message).unwrap();
+        assert_eq!(envelope.room_id.as_str(), "discord:channel/1");
+        assert_eq!(envelope.sender_id.as_str(), "42");
+        assert_eq!(envelope.content, json!({"text": "hello"}));
+        let profile = envelope.sender_profile.unwrap();
+        assert_eq!(profile.nickname.as_deref(), Some("Alice"));
+        assert!(profile.avatar.is_none());
+
+        let mut bot = message.clone();
+        bot["author"]["bot"] = json!(true);
+        assert!(inbound.message(&bot).is_none());
+
+        let mut webhook = message.clone();
+        webhook["webhook_id"] = json!("999");
+        assert!(inbound.message(&webhook).is_none());
+
+        let mut other_channel = message.clone();
+        other_channel["channel_id"] = json!("2");
+        assert!(inbound.message(&other_channel).is_none());
+
+        let mut empty = message.clone();
+        empty["content"] = json!("  ");
+        assert!(inbound.message(&empty).is_none());
     }
 
     #[test]

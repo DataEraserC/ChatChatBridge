@@ -29,7 +29,7 @@ use ccb_proto::message::DeliveryKey;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
 use ccb_proto::profile::RoomProfile;
-use ccb_proto::room::{MergedRoom, Room, SenderRef};
+use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig, MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,10 @@ pub struct GatewayConfig {
     pub config_mode: ConfigMode,
     #[serde(default)]
     pub rooms: Vec<RoomConfig>,
+    #[serde(default)]
+    pub adapter_connections: Vec<AdapterConnectionConfig>,
+    #[serde(default)]
+    pub adapter_rooms: Vec<AdapterRoomConfig>,
     #[serde(default)]
     pub merged_rooms: Vec<MergedRoomConfig>,
     #[serde(default)]
@@ -95,6 +99,8 @@ impl Default for GatewayConfig {
             bridge_id: default_bridge_id(),
             config_mode: ConfigMode::default(),
             rooms: Vec::new(),
+            adapter_connections: Vec::new(),
+            adapter_rooms: Vec::new(),
             merged_rooms: Vec::new(),
             adapters: Vec::new(),
             plugins: Vec::new(),
@@ -227,6 +233,9 @@ fn resolve_runtime_configs(
             store
                 .clear_topology()
                 .map_err(|error| format!("clear topology in managed mode: {error}"))?;
+            store
+                .replace_adapter_config(&config.adapter_connections, &config.adapter_rooms)
+                .map_err(|error| format!("persist adapter config: {error}"))?;
             let gateway_json = serde_json::to_string(config)
                 .map_err(|error| format!("serialize gateway config: {error}"))?;
             let permission_json = serde_json::to_string(&bootstrap.permission)
@@ -240,10 +249,11 @@ fn resolve_runtime_configs(
             Ok((config.clone(), bootstrap.clone(), true))
         }
         ConfigMode::Mutable => {
-            let (effective_config, apply_topology) = match store
+            let (mut effective_config, apply_topology) = match store
                 .get_runtime_config("gateway")
-                .map_err(|error| format!("load gateway config: {error}"))?
-            {
+                .map_err(|error| {
+                format!("load gateway config: {error}")
+            })? {
                 Some(raw) => {
                     let mut stored: GatewayConfig = serde_json::from_str(&raw)
                         .map_err(|error| format!("decode stored gateway config: {error}"))?;
@@ -260,6 +270,23 @@ fn resolve_runtime_configs(
                     (config.clone(), true)
                 }
             };
+            let stored_connections = store
+                .list_adapter_connections()
+                .map_err(|error| format!("load adapter connections: {error}"))?;
+            let stored_rooms = store
+                .list_adapter_rooms()
+                .map_err(|error| format!("load adapter rooms: {error}"))?;
+            if stored_connections.is_empty() && stored_rooms.is_empty() {
+                store
+                    .replace_adapter_config(
+                        &effective_config.adapter_connections,
+                        &effective_config.adapter_rooms,
+                    )
+                    .map_err(|error| format!("persist adapter config: {error}"))?;
+            } else {
+                effective_config.adapter_connections = stored_connections;
+                effective_config.adapter_rooms = stored_rooms;
+            }
             let effective_bootstrap = match store
                 .get_runtime_config("permission")
                 .map_err(|error| format!("load permission config: {error}"))?
@@ -287,12 +314,50 @@ fn resolve_runtime_configs(
     }
 }
 
+fn validate_adapter_config(config: &GatewayConfig) -> Result<(), String> {
+    let mut connections = BTreeMap::new();
+    for connection in &config.adapter_connections {
+        if connection.id.trim().is_empty() || connection.adapter_id.trim().is_empty() {
+            return Err("adapter connection id and adapter_id must not be empty".into());
+        }
+        if connections
+            .insert(connection.id.as_str(), connection.adapter_id.as_str())
+            .is_some()
+        {
+            return Err(format!("duplicate adapter connection id {}", connection.id));
+        }
+    }
+    let mut rooms = BTreeMap::new();
+    for room in &config.adapter_rooms {
+        if room.room_id.trim().is_empty() {
+            return Err("adapter room room_id must not be empty".into());
+        }
+        let Some(connection_adapter) = connections.get(room.connection_id.as_str()) else {
+            return Err(format!(
+                "adapter room {} references unknown connection {}",
+                room.room_id, room.connection_id
+            ));
+        };
+        if *connection_adapter != room.adapter_id {
+            return Err(format!(
+                "adapter room {} adapter_id {} does not match connection {} adapter_id {}",
+                room.room_id, room.adapter_id, room.connection_id, connection_adapter
+            ));
+        }
+        if rooms.insert(room.room_id.as_str(), ()).is_some() {
+            return Err(format!("duplicate adapter room {}", room.room_id));
+        }
+    }
+    Ok(())
+}
+
 impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let mut store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
         let (config, bootstrap, apply_topology) =
             resolve_runtime_configs(&mut store, &config, bootstrap)?;
+        validate_adapter_config(&config)?;
         let bootstrap = &bootstrap;
         let state_store: Arc<dyn ApprovalAuditStore> = Arc::new(store.clone());
         let mut bridge = Bridge::new(config.bridge_id.clone(), store);
@@ -351,9 +416,18 @@ impl Gateway {
                 Duration::from_secs(adapter_config.startup_timeout_secs.unwrap_or(5));
             let deliver_timeout =
                 Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(10));
+            let mut adapter_env = host_env.clone();
+            if config
+                .adapter_connections
+                .iter()
+                .any(|connection| connection.adapter_id == adapter_config.adapter_id)
+            {
+                adapter_env.push(("CCB_ADAPTER_CONFIG_DB".into(), config.database_path.clone()));
+                adapter_env.push(("CCB_ADAPTER_ID".into(), adapter_config.adapter_id.clone()));
+            }
             let mut started = ExternalAdapter::start(
                 adapter_config,
-                &host_env,
+                &adapter_env,
                 startup_timeout,
                 deliver_timeout,
             )?;
@@ -1519,6 +1593,30 @@ rooms = ["P1", "P2"]
 
         gateway.shutdown();
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn adapter_config_validation_rejects_bad_references() {
+        let mut config = GatewayConfig::default();
+        config.adapter_connections.push(AdapterConnectionConfig {
+            id: "c1".into(),
+            adapter_id: "discord".into(),
+            settings: serde_json::json!({}),
+        });
+        assert!(validate_adapter_config(&config).is_ok());
+        config.adapter_rooms.push(AdapterRoomConfig {
+            room_id: "discord:channel/1".into(),
+            adapter_id: "discord".into(),
+            connection_id: "missing".into(),
+            settings: serde_json::json!({}),
+        });
+        assert!(validate_adapter_config(&config).is_err());
+        config.adapter_rooms[0].connection_id = "c1".into();
+        config.adapter_rooms[0].adapter_id = "qq".into();
+        assert!(validate_adapter_config(&config).is_err());
+        config.adapter_rooms[0].adapter_id = "discord".into();
+        config.adapter_rooms.push(config.adapter_rooms[0].clone());
+        assert!(validate_adapter_config(&config).is_err());
     }
 
     #[test]

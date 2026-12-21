@@ -6,8 +6,13 @@ license.workspace = true
 
 [dependencies]
 ccb-proto = { path = "../ccb-proto" }
+ccb-store = { path = "../ccb-store" }
 serde_json.workspace = true
 ureq = "3.5"
+base64 = "0.22"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 
 [[bin]]
 name = "ccb-adapter-discord"

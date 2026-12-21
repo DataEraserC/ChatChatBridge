@@ -3,6 +3,8 @@
 # ACP Agent 自己读独立配置（见 deploy/agent-acp.example.toml），不写进本文件。
 
 bridge_id = "bridge-1"
+# managed：每次启动用本文件覆盖数据库拓扑与适配器配置；mutable：首次写入后以数据库为准。
+config_mode = "managed"
 poll_interval_ms = 50
 flush_interval_ms = 1000
 database_path = "state/ccb.sqlite3"
@@ -40,17 +42,23 @@ args = ["--config", "/opt/ccb/agent-acp.toml"]
 startup_timeout_secs = 5
 deliver_timeout_secs = 10
 
-# Discord 出站呈现示例（Webhook，仅出站）。房间需同时登记到 [[rooms]] 与 mergedroom。
-# Webhook URL 只放本地环境变量，不要提交真实值。
+# Discord 适配器：Webhook 出站 + Bot Token 入站，一个连接可维护多个频道房间。
+# 房间需同时登记到 [[rooms]] 与 mergedroom。token 与 Webhook URL 只放本地 600 配置，
+# 不要提交真实值；配置由网关写入数据库，适配器只读加载。
+[[adapter_connections]]
+id = "discord-main"
+adapter_id = "discord"
+settings = { bot_token = "<bot-token>", avatar_url_template = "https://cdn.example/{avatar_hash}" }
+
+[[adapter_rooms]]
+room_id = "discord:channel/<channel-id>"
+adapter_id = "discord"
+connection_id = "discord-main"
+settings = { webhook_url = "<channel-webhook-url>" }
+
 # [[adapters]]
 # adapter_id = "discord"
 # command = "/opt/ccb/ccb-adapter-discord"
-# args = [
-#   "--adapter-id", "discord",
-#   "--rooms", "discord:channel/<channel-id>",
-#   "--avatar-url-template", "https://cdn.example/<avatar_hash>"
-# ]
-# env = { CCB_DISCORD_WEBHOOK_URL = "<webhook-url>" }
 # startup_timeout_secs = 5
 # deliver_timeout_secs = 15
 

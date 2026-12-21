@@ -37,7 +37,10 @@ impl Config {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut adapter_id = "qq".to_string();
+        let mut adapter_id = std::env::var("CCB_ADAPTER_ID")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "qq".to_string());
         let mut account = "qq".to_string();
         let mut url: Option<String> = None;
         let mut rooms = Vec::new();
@@ -89,9 +92,6 @@ impl Config {
         if adapter_id.is_empty() {
             return Err("--adapter-id must not be empty".into());
         }
-        if account.is_empty() {
-            return Err("--account must not be empty".into());
-        }
         if state_db
             .as_deref()
             .is_some_and(|path| path.trim().is_empty())
@@ -99,10 +99,60 @@ impl Config {
             return Err("--state-db must not be empty".into());
         }
         avatar.validate()?;
-        let url = url.ok_or_else(|| "missing --url".to_string())?;
-        let token = std::env::var("CCB_ONEBOT_TOKEN")
+        let mut token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty());
+        if let Some(config_db) = std::env::var("CCB_ADAPTER_CONFIG_DB")
+            .ok()
+            .filter(|path| !path.trim().is_empty())
+        {
+            let (connections, adapter_rooms) =
+                ccb_store::load_adapter_config(&config_db, &adapter_id)
+                    .map_err(|error| format!("load adapter config: {error}"))?;
+            if connections.len() != 1 {
+                return Err(format!(
+                    "onebot adapter {adapter_id} requires exactly one adapter connection, found {}",
+                    connections.len()
+                ));
+            }
+            let connection = &connections[0];
+            let field = |key: &str| {
+                connection
+                    .settings
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            account = field("account").ok_or_else(|| {
+                format!(
+                    "adapter connection {} settings.account is required",
+                    connection.id
+                )
+            })?;
+            url = field("url");
+            if let Some(db_token) = field("token") {
+                token = Some(db_token);
+            }
+            rooms = adapter_rooms
+                .iter()
+                .filter(|room| room.connection_id == connection.id)
+                .map(|room| room.room_id.clone())
+                .collect();
+            if adapter_rooms
+                .iter()
+                .any(|room| room.connection_id != connection.id)
+            {
+                return Err(format!(
+                    "onebot adapter {adapter_id} has rooms bound to another connection"
+                ));
+            }
+        }
+        if account.is_empty() {
+            return Err("account must not be empty".into());
+        }
+        let url = url.ok_or_else(|| "missing --url".to_string())?;
         Ok(Self {
             adapter_id,
             account,
