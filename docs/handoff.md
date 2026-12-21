@@ -90,6 +90,9 @@
 - 插件声明 `/approve`、`/reject`、Agent 知票号并回传、插件权限判定与动作执行已通过真实链路。
 - `Skipped` 投递状态与 OneBot `mention_all_only` 策略已通过单元、适配器进程与完整网关链路。
 - `ccb:send` 收敛为源房间广播已通过单元、网关 MCP 描述符、假 ACP Agent 与 OneBot 端到端测试。
+- 2026-12-21 真实链路跨房间展示资料已验证（标准测试 mergedroom，见 §6）：两个私聊、两个群聊与 `agent:doubao/room-1` 同属一个 mergedroom。
+  - 测试账号向桥接账号发私聊消息：入站广播到其余两个群和另一个私聊，来源前缀形如 `[qq:private/<id>/<昵称>(<id>)]`；Agent 调用 `ccb:send` 回复后广播到全部四个 QQ 房间，前缀 `[豆包房间(agent:doubao/room-1)/豆包(doubao)]` 且正文保留入站来源前缀；来源房不回投。
+  - 数据库核对：五个房间及其快照（群有名称与头像、私聊无名有头像、Agent 房间有配置名称）、发送者快照、3 条按 SHA-256 去重的头像 blob（两群共用默认群头像）、投影 `seq=1/2`、8 条投递全部 `sent`。
 - 2026-12-20 真实链路 `ccb:query_messages` 已通过：
   1. 测试账号 OneBot 在共同群发含唯一标记的消息；
   2. 网关投影到 MergedRoom 并投递给真实 ACP Agent；
@@ -106,11 +109,16 @@
   podman --remote --url unix:///run/user/1000/podman/podman.sock start snowluma
   podman --remote --url unix:///run/user/1000/podman/podman.sock exec snowluma supervisorctl status
   ```
-- 容器内有 `qq`、`qq-extra-1`、`snowluma` 服务；两个账号配置位于容器内：
-  - `/app/data/config/onebot_100000000003.json`：桥接账号，宿主 HTTP/WS 端口 `53000`/`53001`。
-  - `/app/data/config/onebot_100000000002.json`：测试发送账号，宿主 HTTP/WS 端口 `53020`/`53021`。
-- 共同测试群：`200000000001`（`dsh1`，3 人）。
+- 容器内有 `qq`、`qq-extra-1`、`snowluma` 服务；两个账号配置位于容器内 `/app/data/config/onebot_<QQ>.json`：
+  - 桥接账号：宿主 HTTP/WS 端口 `53000`/`53001`。
+  - 测试发送账号：宿主 HTTP/WS 端口 `53020`/`53021`。
+- 具体测试群/私聊房间 ID 与账号 QQ 号只记在本地临时配置，不写入仓库。
 - 真实 ACP Agent 启动命令：`multi-instance doubao-cli 1 doubao acp serve`。
+- **标准真实链路测试 mergedroom**，以后真实链路测试默认用它：
+  - 成员：两个私聊房间、两个群聊房间（以上 QQ 房间由本地临时配置指定）与 `agent:doubao/room-1`。
+  - OneBot 适配器 `--rooms` 四个 QQ 房间；ACP 适配器配置 `room_name = "豆包房间"`、`sender_name = "豆包"`、`sender_id = "doubao"`。
+  - 从测试账号向桥接账号发私聊（或群内）触发，消息应广播到其余房间，`ccb:send` 回复广播到四个 QQ 房间；来源房不回投。
+  - 豆包的 `ccb:send` 是延迟工具，测试提示词需允许/指导先用 `tool_search` 搜索再用 `execute_defer_tool` 调用，否则 Agent 会声称没有该工具。
 - 真实测试临时配置放在 `/tmp/ccb-...`（目录 `700`、配置文件 `600`），运行后立即删除。**不要把 token 写入仓库、文档、日志或提交。**
 
 ### 真实链路测试要点
