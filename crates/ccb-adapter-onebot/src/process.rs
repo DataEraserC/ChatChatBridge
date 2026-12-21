@@ -3,7 +3,7 @@
 
 use crate::avatar::{AvatarCache, AvatarConfig, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
-use crate::event::{parse_event, send_action_for_room};
+use crate::event::{ParsedMessage, parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::error::ErrorCode;
@@ -12,7 +12,7 @@ use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use ccb_proto::profile::{AvatarData, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
@@ -247,6 +247,10 @@ pub fn run(config: Config) -> Result<(), String> {
             Ok(Room::new(RoomId::new(room_id), adapter_id.clone()))
         })
         .collect::<Result<_, String>>()?;
+    let registered_rooms: BTreeSet<String> = rooms
+        .iter()
+        .map(|room| room.id.as_str().to_string())
+        .collect();
 
     let policy_store = match &config.state_db {
         Some(path) => Some(DeliveryPolicyStore::open(path)?),
@@ -344,46 +348,17 @@ pub fn run(config: Config) -> Result<(), String> {
         if !events.is_empty() {
             for event in events {
                 match parse_event(&event, &config.account) {
-                    Ok(Some(mut parsed)) => {
-                        refresh_room_profile(
+                    Ok(Some(parsed)) => {
+                        ingest_event_if_registered(
+                            &registered_rooms,
+                            parsed,
                             &mut link,
-                            &parsed.envelope.room_id,
                             &config.avatar,
                             &mut avatar_cache,
                             &mut room_trackers,
+                            &mut ingest_seq,
                             &mut writer,
                         )?;
-                        let sender_id = parsed.envelope.sender_id.as_str().to_string();
-                        let mut profile = parsed.envelope.sender_profile.take().unwrap_or_default();
-                        if profile.nickname.is_none() && profile.card.is_none() {
-                            if let Some(fetched) = fetch_sender_profile(
-                                &mut link,
-                                &parsed.envelope.room_id,
-                                &sender_id,
-                            ) {
-                                profile.nickname = fetched.nickname;
-                                profile.card = fetched.card;
-                            }
-                        }
-                        if config.avatar.enabled {
-                            profile.avatar =
-                                avatar_cache.get(&AvatarTarget::User(sender_id.clone()));
-                        }
-                        if profile.nickname.is_some()
-                            || profile.card.is_some()
-                            || profile.avatar.is_some()
-                        {
-                            parsed.envelope.sender_profile = Some(profile);
-                        }
-                        ingest_seq += 1;
-                        send(
-                            &mut writer,
-                            &AdapterToHost::Ingest {
-                                request_id: ingest_seq,
-                                envelope: parsed.envelope,
-                            },
-                        )
-                        .map_err(|error| format!("send ingest: {error}"))?;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -429,6 +404,54 @@ fn room_target(room_id: &RoomId) -> Option<(&str, &str)> {
     let (_, rest) = raw.split_once(':')?;
     let (kind, id) = rest.split_once('/')?;
     (!id.is_empty()).then_some((kind, id))
+}
+
+/// 只处理已注册房间的事件；未注册房间既不上报房间资料，也不发 `Ingest`。
+#[allow(clippy::too_many_arguments)]
+fn ingest_event_if_registered(
+    registered_rooms: &BTreeSet<String>,
+    mut parsed: ParsedMessage,
+    link: &mut Link,
+    avatar_config: &AvatarConfig,
+    avatar_cache: &mut AvatarCache,
+    room_trackers: &mut BTreeMap<String, RoomTracker>,
+    ingest_seq: &mut u64,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    if !registered_rooms.contains(parsed.envelope.room_id.as_str()) {
+        return Ok(());
+    }
+    refresh_room_profile(
+        link,
+        &parsed.envelope.room_id,
+        avatar_config,
+        avatar_cache,
+        room_trackers,
+        writer,
+    )?;
+    let sender_id = parsed.envelope.sender_id.as_str().to_string();
+    let mut profile = parsed.envelope.sender_profile.take().unwrap_or_default();
+    if profile.nickname.is_none() && profile.card.is_none() {
+        if let Some(fetched) = fetch_sender_profile(link, &parsed.envelope.room_id, &sender_id) {
+            profile.nickname = fetched.nickname;
+            profile.card = fetched.card;
+        }
+    }
+    if avatar_config.enabled {
+        profile.avatar = avatar_cache.get(&AvatarTarget::User(sender_id.clone()));
+    }
+    if profile.nickname.is_some() || profile.card.is_some() || profile.avatar.is_some() {
+        parsed.envelope.sender_profile = Some(profile);
+    }
+    *ingest_seq += 1;
+    send(
+        writer,
+        &AdapterToHost::Ingest {
+            request_id: *ingest_seq,
+            envelope: parsed.envelope,
+        },
+    )
+    .map_err(|error| format!("send ingest: {error}"))
 }
 
 fn refresh_room_profile(
@@ -857,6 +880,75 @@ mod tests {
             }
             other => panic!("expected update room, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unregistered_room_event_is_ignored() {
+        use crate::avatar::{AvatarCache, AvatarFetcher, FetchResult};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct NoFetch {
+            calls: Rc<RefCell<Vec<String>>>,
+        }
+        impl AvatarFetcher for NoFetch {
+            fn fetch(
+                &mut self,
+                url: &str,
+                _etag: Option<&str>,
+                _last_modified: Option<&str>,
+            ) -> FetchResult {
+                self.calls.borrow_mut().push(url.to_string());
+                FetchResult::Failed
+            }
+        }
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let avatar_config = AvatarConfig::default();
+        let mut cache = AvatarCache::with_fetcher(
+            avatar_config.clone(),
+            Box::new(NoFetch {
+                calls: calls.clone(),
+            }),
+        );
+        let mut link = Link {
+            url: "ws://127.0.0.1:1/".into(),
+            token: None,
+            timeout: Duration::from_secs(1),
+            policy: None,
+            client: None,
+            next_connect: Instant::now(),
+            last_connect_log: Instant::now(),
+        };
+        let event = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 2,
+            "user_id": 42,
+            "self_id": 999,
+            "message_id": 1001,
+            "sender": {"nickname": "Alice", "card": ""},
+            "message": [{"type": "text", "data": {"text": "hi"}}]
+        });
+        let parsed = parse_event(&event, "qq").unwrap().unwrap();
+        let registered = BTreeSet::from(["qq:group/1".to_string()]);
+        let mut trackers = BTreeMap::new();
+        let mut writer = Vec::new();
+        let mut ingest_seq = 0;
+        ingest_event_if_registered(
+            &registered,
+            parsed,
+            &mut link,
+            &avatar_config,
+            &mut cache,
+            &mut trackers,
+            &mut ingest_seq,
+            &mut writer,
+        )
+        .unwrap();
+        assert_eq!(ingest_seq, 0);
+        assert!(calls.borrow().is_empty());
+        assert!(writer.is_empty());
     }
 
     #[test]
