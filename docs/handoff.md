@@ -4,15 +4,15 @@
 
 ## 1. 当前仓库状态
 
-- 主工作仓库：`/home/nixos/Documents/code/ChatChatBridge`，分支 `main`；远程 `origin = https://github.com/DataEraserC/ChatChatBridge`（私有仓库，已推送至 `b6166f4`）。
-- 最近提交：
-  - `b6166f4 refactor(onebot): 文件中继配置下放到连接级`
-  - `1c3e876 fix(delivery): OneBot 容器文件投递新增 HTTP 文件中继`（`ccb-adapter-onebot` 文件中继、真实 QQ/Discord 验证与文档）
-  - `eb33b0c fix(delivery): 文件投递、独立来源归属与 ACP 断线重连`（含 `ccb-proto`/`ccb-extension`/ACP/OneBot/Discord/网关测试/prompt/文档）
-  - `0e28fb4 feat(content): 统一跨平台消息内容模型并支持图片投递`（含 `ccb_proto::content`、OneBot/ACP/Discord 适配与文档）
-  - `c992916 refactor(acp): 将 Agent prompt 模板外置为运行时文件`
-  - `90ea3f5 feat(acp): 支持唤醒条件与 Agent 身份工具说明`
-  - `e63a315 feat(config): 支持配置变量表与可选加密引用`
+- 主工作仓库：`/home/nixos/Documents/code/ChatChatBridge`，分支 `main`；远程 `origin = https://github.com/DataEraserC/ChatChatBridge`（公开仓库）。历史中的真实 QQ 号、群号、Discord/消息 ID 与会话 UUID 已统一替换为 12 位/18 位等合成占位值，并通过删除重建远程仓库清除了旧历史缓存。
+- 最近提交主题：
+  - `refactor(onebot): 文件中继配置下放到连接级`（`ccb-adapter-onebot` 文件中继按连接配置与单测/集成测试）
+  - `fix(delivery): OneBot 容器文件投递新增 HTTP 文件中继`（真实 QQ/Discord 验证与文档）
+  - `fix(delivery): 文件投递、独立来源归属与 ACP 断线重连`（含 `ccb-proto`/`ccb-extension`/ACP/OneBot/Discord/网关测试/prompt/文档）
+  - `feat(content): 统一跨平台消息内容模型并支持图片投递`（含 `ccb_proto::content`、OneBot/ACP/Discord 适配与文档）
+  - `refactor(acp): 将 Agent prompt 模板外置为运行时文件`
+  - `feat(acp): 支持唤醒条件与 Agent 身份工具说明`
+  - `feat(config): 支持配置变量表与可选加密引用`
 - 工作区应保持干净；未跟踪目录 `.codeartsdoer/`、`.security/` 保留原状，不提交。
 - 当前验证命令：`cargo test --offline --workspace`；若 shell 继承了生产 `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` / `CCB_GATEWAY_MCP_*` / `CCB_CONFIG_KEY_FILE` 等变量，需先 `env -u <这些变量>` 清掉，否则 ACP 进程测试会读取生产配置库。提交前只对改动 Rust 文件运行 `rustfmt --edition 2024 <file>`，不要运行 `cargo fmt --all`。
 - 旧 ACB checkout `/home/nixos/Documents/code/AgentChatBridge` 不要改动。
