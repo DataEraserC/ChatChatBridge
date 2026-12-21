@@ -204,6 +204,23 @@ impl ChildIo {
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
+        Self::from_child(child)
+    }
+
+    fn spawn_with_config_db(db: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-onebot"))
+            .arg("--no-avatars")
+            .env("CCB_ADAPTER_CONFIG_DB", db)
+            .env("CCB_ADAPTER_ID", "qq-test")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        Self::from_child(child)
+    }
+
+    fn from_child(mut child: Child) -> Self {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -653,4 +670,174 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
     assert!(status.success());
     server.join().unwrap();
     let _ = std::fs::remove_file(&state_db);
+}
+
+#[test]
+fn database_config_runs_multiple_connections_and_routes_deliveries() {
+    use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig};
+    use std::collections::BTreeSet;
+
+    fn spawn_server(
+        token: &'static str,
+        group_id: u64,
+        text: &'static str,
+    ) -> (String, mpsc::Receiver<Value>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+        let (action_tx, action_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {token}")),
+                "{request}"
+            );
+            let key = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap();
+            let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            server_send_text(
+                &mut stream,
+                &json!({
+                    "post_type": "message",
+                    "message_type": "group",
+                    "group_id": group_id,
+                    "user_id": 456,
+                    "self_id": 999,
+                    "message_id": group_id * 10,
+                    "message": [{"type": "text", "data": {"text": text}}]
+                })
+                .to_string(),
+            );
+            while let Some(text) = try_server_read_text(&mut stream) {
+                let action: Value = serde_json::from_str(&text).unwrap();
+                let reply = reply_action(&action, &format!("{group_id}001"));
+                server_send_text(&mut stream, &reply.to_string());
+                if action["action"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("send_"))
+                {
+                    let _ = action_tx.send(action);
+                }
+            }
+        });
+        (url, action_rx, handle)
+    }
+
+    let db_path = temp_state_db("multi-connection");
+    let (url_one, action_rx_one, server_one) = spawn_server("token-one", 1, "from one");
+    let (url_two, action_rx_two, server_two) = spawn_server("token-two", 2, "from two");
+    let connections = vec![
+        AdapterConnectionConfig {
+            id: "a-one".into(),
+            adapter_id: "qq-test".into(),
+            settings: json!({"account": "qq", "url": url_one, "token": "token-one"}),
+        },
+        AdapterConnectionConfig {
+            id: "b-two".into(),
+            adapter_id: "qq-test".into(),
+            settings: json!({"account": "qq2", "url": url_two, "token": "token-two"}),
+        },
+    ];
+    let rooms = vec![
+        AdapterRoomConfig {
+            room_id: "qq:group/1".into(),
+            adapter_id: "qq-test".into(),
+            connection_id: "a-one".into(),
+            settings: json!({}),
+        },
+        AdapterRoomConfig {
+            room_id: "qq2:group/2".into(),
+            adapter_id: "qq-test".into(),
+            connection_id: "b-two".into(),
+            settings: json!({}),
+        },
+    ];
+    {
+        let mut store = ccb_store::SqliteStore::open(&db_path).unwrap();
+        store.replace_adapter_config(&connections, &rooms).unwrap();
+    }
+
+    let mut io = ChildIo::spawn_with_config_db(&db_path);
+    match io.recv() {
+        AdapterToHost::Register { rooms, .. } => {
+            let ids = rooms
+                .iter()
+                .map(|room| room.id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["qq:group/1", "qq2:group/2"]);
+        }
+        other => panic!("expected register, got {other:?}"),
+    }
+    let mut ingested = BTreeSet::new();
+    while ingested.len() < 2 {
+        match io.recv() {
+            AdapterToHost::Ingest { envelope, .. } => {
+                ingested.insert(envelope.room_id.as_str().to_string());
+            }
+            AdapterToHost::UpdateRoom { .. } | AdapterToHost::Log { .. } => {}
+            other => panic!("expected room update or ingest, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        ingested,
+        BTreeSet::from(["qq:group/1".into(), "qq2:group/2".into()])
+    );
+
+    for (request_id, room_id) in [(20, "qq:group/1"), (21, "qq2:group/2")] {
+        io.send(&HostToAdapter::Deliver {
+            request_id,
+            request: DeliverRequest {
+                message_id: MessageId::new(format!("m{request_id}")),
+                target_room_id: RoomId::new(room_id),
+                origin_room_id: RoomId::new("qq:group/9"),
+                speaker: "u1".into(),
+                content: json!({"text": format!("hello {room_id}")}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+        });
+    }
+    let mut delivered = BTreeSet::new();
+    while delivered.len() < 2 {
+        match io.recv() {
+            AdapterToHost::DeliverResult { request_id, result } => {
+                assert!(matches!(result, WireResult::Ok { .. }), "{result:?}");
+                delivered.insert(request_id);
+            }
+            AdapterToHost::Log { .. } => {}
+            other => panic!("expected deliver result, got {other:?}"),
+        }
+    }
+    assert_eq!(delivered, BTreeSet::from([20, 21]));
+
+    let action_one = action_rx_one.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action_one["action"], "send_group_msg");
+    assert_eq!(action_one["params"]["group_id"], "1");
+    let action_two = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action_two["action"], "send_group_msg");
+    assert_eq!(action_two["params"]["group_id"], "2");
+
+    io.send(&HostToAdapter::Shutdown);
+    let status = io.child.wait().unwrap();
+    assert!(status.success());
+    drop(io);
+    server_one.join().unwrap();
+    server_two.join().unwrap();
+    let _ = std::fs::remove_file(&db_path);
 }

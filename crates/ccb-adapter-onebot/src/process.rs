@@ -19,13 +19,19 @@ use std::time::{Duration, Instant};
 
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Debug, Clone)]
-pub struct Config {
-    pub adapter_id: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionConfig {
+    pub id: String,
     pub account: String,
     pub url: String,
     pub token: Option<String>,
     pub rooms: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub adapter_id: String,
+    pub connections: Vec<ConnectionConfig>,
     pub state_db: Option<String>,
     pub send_timeout: Duration,
     pub avatar: AvatarConfig,
@@ -99,71 +105,137 @@ impl Config {
             return Err("--state-db must not be empty".into());
         }
         avatar.validate()?;
-        let mut token = std::env::var("CCB_ONEBOT_TOKEN")
+        let default_token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty());
-        if let Some(config_db) = std::env::var("CCB_ADAPTER_CONFIG_DB")
+        let connections = if let Some(config_db) = std::env::var("CCB_ADAPTER_CONFIG_DB")
             .ok()
             .filter(|path| !path.trim().is_empty())
         {
-            let (connections, adapter_rooms) =
-                ccb_store::load_adapter_config(&config_db, &adapter_id)
-                    .map_err(|error| format!("load adapter config: {error}"))?;
-            if connections.len() != 1 {
-                return Err(format!(
-                    "onebot adapter {adapter_id} requires exactly one adapter connection, found {}",
-                    connections.len()
-                ));
+            load_db_connections(&config_db, &adapter_id, default_token)?
+        } else {
+            if account.is_empty() {
+                return Err("account must not be empty".into());
             }
-            let connection = &connections[0];
-            let field = |key: &str| {
-                connection
-                    .settings
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-            };
-            account = field("account").ok_or_else(|| {
-                format!(
-                    "adapter connection {} settings.account is required",
-                    connection.id
-                )
-            })?;
-            url = field("url");
-            if let Some(db_token) = field("token") {
-                token = Some(db_token);
-            }
-            rooms = adapter_rooms
-                .iter()
-                .filter(|room| room.connection_id == connection.id)
-                .map(|room| room.room_id.clone())
-                .collect();
-            if adapter_rooms
-                .iter()
-                .any(|room| room.connection_id != connection.id)
-            {
-                return Err(format!(
-                    "onebot adapter {adapter_id} has rooms bound to another connection"
-                ));
-            }
-        }
-        if account.is_empty() {
-            return Err("account must not be empty".into());
-        }
-        let url = url.ok_or_else(|| "missing --url".to_string())?;
+            let url = url.ok_or_else(|| "missing --url".to_string())?;
+            vec![ConnectionConfig {
+                id: "default".into(),
+                account,
+                url,
+                token: default_token,
+                rooms,
+            }]
+        };
+        validate_connections(&connections)?;
         Ok(Self {
             adapter_id,
-            account,
-            url,
-            token,
-            rooms,
+            connections,
             state_db,
             send_timeout: Duration::from_millis(send_timeout_ms.max(1)),
             avatar,
         })
     }
+}
+
+fn load_db_connections(
+    config_db: &str,
+    adapter_id: &str,
+    default_token: Option<String>,
+) -> Result<Vec<ConnectionConfig>, String> {
+    let (db_connections, adapter_rooms) = ccb_store::load_adapter_config(config_db, adapter_id)
+        .map_err(|error| format!("load adapter config: {error}"))?;
+    if db_connections.is_empty() {
+        return Err(format!(
+            "onebot adapter {adapter_id} requires at least one adapter connection"
+        ));
+    }
+    let connection_ids: BTreeSet<String> = db_connections
+        .iter()
+        .map(|connection| connection.id.clone())
+        .collect();
+    for room in &adapter_rooms {
+        if !connection_ids.contains(&room.connection_id) {
+            return Err(format!(
+                "room {} references unknown connection {}",
+                room.room_id, room.connection_id
+            ));
+        }
+    }
+    let mut connections = Vec::new();
+    for connection in &db_connections {
+        let field = |key: &str| {
+            connection
+                .settings
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let account = field("account").ok_or_else(|| {
+            format!(
+                "adapter connection {} settings.account is required",
+                connection.id
+            )
+        })?;
+        let url = field("url").ok_or_else(|| {
+            format!(
+                "adapter connection {} settings.url is required",
+                connection.id
+            )
+        })?;
+        let token = field("token").or_else(|| default_token.clone());
+        let rooms = adapter_rooms
+            .iter()
+            .filter(|room| room.connection_id == connection.id)
+            .map(|room| room.room_id.clone())
+            .collect();
+        connections.push(ConnectionConfig {
+            id: connection.id.clone(),
+            account,
+            url,
+            token,
+            rooms,
+        });
+    }
+    Ok(connections)
+}
+
+fn validate_connections(connections: &[ConnectionConfig]) -> Result<(), String> {
+    if connections.is_empty() {
+        return Err("at least one onebot connection is required".into());
+    }
+    let mut seen = BTreeSet::new();
+    for connection in connections {
+        if connection.id.trim().is_empty() {
+            return Err("connection id must not be empty".into());
+        }
+        if connection.account.trim().is_empty() {
+            return Err(format!(
+                "connection {} account must not be empty",
+                connection.id
+            ));
+        }
+        if connection.url.trim().is_empty() {
+            return Err(format!(
+                "connection {} url must not be empty",
+                connection.id
+            ));
+        }
+        for room in &connection.rooms {
+            let room_id = room.trim();
+            if !room_id.starts_with(&format!("{}:", connection.account)) {
+                return Err(format!(
+                    "room {room_id} does not match account prefix {}:",
+                    connection.account
+                ));
+            }
+            if !seen.insert(room_id.to_string()) {
+                return Err(format!("duplicate room {room_id} across connections"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -281,31 +353,51 @@ fn validate_room_id(room_id: &str) -> Result<(), String> {
         .map_err(|error| format!("invalid room_id {room_id:?}: {error}"))
 }
 
-pub fn run(config: Config) -> Result<(), String> {
-    let adapter_id = AdapterId::new(config.adapter_id.clone());
-    let rooms: Vec<Room> = config
-        .rooms
-        .iter()
-        .map(|room| {
-            let room_id = room.trim();
-            if !room_id.starts_with(&format!("{}:", config.account)) {
-                return Err(format!(
-                    "room {room_id} does not match account prefix {}:",
-                    config.account
-                ));
-            }
-            Ok(Room::new(RoomId::new(room_id), adapter_id.clone()))
-        })
-        .collect::<Result<_, String>>()?;
-    let registered_rooms: BTreeSet<String> = rooms
-        .iter()
-        .map(|room| room.id.as_str().to_string())
-        .collect();
+struct ConnectionRuntime {
+    account: String,
+    rooms: Vec<Room>,
+    registered_rooms: BTreeSet<String>,
+    link: Link,
+    room_trackers: BTreeMap<String, RoomTracker>,
+}
 
+pub fn run(config: Config) -> Result<(), String> {
+    validate_connections(&config.connections)?;
+    let adapter_id = AdapterId::new(config.adapter_id.clone());
     let policy_store = match &config.state_db {
         Some(path) => Some(DeliveryPolicyStore::open(path)?),
         None => None,
     };
+    let mut connections = Vec::new();
+    let mut room_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_rooms = Vec::new();
+    for connection in &config.connections {
+        let mut rooms = Vec::new();
+        let mut registered_rooms = BTreeSet::new();
+        for room in &connection.rooms {
+            let room_id = room.trim();
+            let built = Room::new(RoomId::new(room_id), adapter_id.clone());
+            room_index.insert(room_id.to_string(), connections.len());
+            registered_rooms.insert(room_id.to_string());
+            all_rooms.push(built.clone());
+            rooms.push(built);
+        }
+        connections.push(ConnectionRuntime {
+            account: connection.account.clone(),
+            rooms,
+            registered_rooms,
+            link: Link {
+                url: connection.url.clone(),
+                token: connection.token.clone(),
+                timeout: config.send_timeout,
+                policy: policy_store.clone(),
+                client: None,
+                next_connect: Instant::now(),
+                last_connect_log: Instant::now() - Duration::from_secs(10),
+            },
+            room_trackers: BTreeMap::new(),
+        });
+    }
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -313,8 +405,8 @@ pub fn run(config: Config) -> Result<(), String> {
         &mut writer,
         &AdapterToHost::Register {
             version: ADAPTER_WIRE_VERSION,
-            adapter_id: adapter_id.clone(),
-            rooms: rooms.clone(),
+            adapter_id,
+            rooms: all_rooms,
             senders: Vec::new(),
             room_profiles: Vec::new(),
         },
@@ -352,22 +444,19 @@ pub fn run(config: Config) -> Result<(), String> {
         })
         .map_err(|error| format!("spawn stdin reader: {error}"))?;
 
-    let mut link = Link {
-        url: config.url,
-        token: config.token,
-        timeout: config.send_timeout,
-        policy: policy_store,
-        client: None,
-        next_connect: Instant::now(),
-        last_connect_log: Instant::now() - Duration::from_secs(10),
-    };
     let mut ingest_seq = 0u64;
+    let mut ingest_accounts: BTreeMap<u64, String> = BTreeMap::new();
     let mut avatar_cache = AvatarCache::new(config.avatar.clone());
-    let mut room_trackers: BTreeMap<String, RoomTracker> = BTreeMap::new();
     loop {
         match host_rx.try_recv() {
             Ok(Ok(message)) => {
-                match handle_host_message(message, &mut writer, &config.account, &mut link)? {
+                match handle_host_message(
+                    message,
+                    &mut writer,
+                    &mut connections,
+                    &room_index,
+                    &mut ingest_accounts,
+                )? {
                     HostAction::Continue => {}
                     HostAction::Shutdown => break,
                 }
@@ -382,33 +471,38 @@ pub fn run(config: Config) -> Result<(), String> {
             Err(TryRecvError::Empty) => {}
         }
 
-        let events = link.poll(Duration::from_millis(10));
-        if link.is_connected() {
-            for room in &rooms {
-                refresh_room_profile(
-                    &mut link,
-                    &room.id,
-                    &config.avatar,
-                    &mut avatar_cache,
-                    &mut room_trackers,
-                    &mut writer,
-                )?;
+        for connection in &mut connections {
+            let events = connection.link.poll(Duration::from_millis(10));
+            if connection.link.is_connected() {
+                for room in &connection.rooms {
+                    refresh_room_profile(
+                        &mut connection.link,
+                        &room.id,
+                        &config.avatar,
+                        &mut avatar_cache,
+                        &mut connection.room_trackers,
+                        &mut writer,
+                    )?;
+                }
             }
-        }
-        if !events.is_empty() {
+            if events.is_empty() {
+                continue;
+            }
             for event in events {
-                match parse_event(&event, &config.account) {
+                match parse_event(&event, &connection.account) {
                     Ok(Some(parsed)) => {
-                        ingest_event_if_registered(
-                            &registered_rooms,
+                        if ingest_event_if_registered(
+                            &connection.registered_rooms,
                             parsed,
-                            &mut link,
+                            &mut connection.link,
                             &config.avatar,
                             &mut avatar_cache,
-                            &mut room_trackers,
+                            &mut connection.room_trackers,
                             &mut ingest_seq,
                             &mut writer,
-                        )?;
+                        )? {
+                            ingest_accounts.insert(ingest_seq, connection.account.clone());
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -467,9 +561,9 @@ fn ingest_event_if_registered(
     room_trackers: &mut BTreeMap<String, RoomTracker>,
     ingest_seq: &mut u64,
     writer: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !registered_rooms.contains(parsed.envelope.room_id.as_str()) {
-        return Ok(());
+        return Ok(false);
     }
     refresh_room_profile(
         link,
@@ -501,7 +595,8 @@ fn ingest_event_if_registered(
             envelope: parsed.envelope,
         },
     )
-    .map_err(|error| format!("send ingest: {error}"))
+    .map_err(|error| format!("send ingest: {error}"))?;
+    Ok(true)
 }
 
 fn refresh_room_profile(
@@ -634,15 +729,26 @@ enum HostAction {
 fn handle_host_message(
     message: HostToAdapter,
     writer: &mut impl Write,
-    account: &str,
-    link: &mut Link,
+    connections: &mut [ConnectionRuntime],
+    room_index: &BTreeMap<String, usize>,
+    ingest_accounts: &mut BTreeMap<u64, String>,
 ) -> Result<HostAction, String> {
     match message {
         HostToAdapter::Deliver {
             request_id,
             request,
         } => {
-            let result = link.deliver(request);
+            let result = match room_index.get(request.target_room_id.as_str()) {
+                Some(&index) => connections[index].link.deliver(request),
+                None => Err(PortError {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!(
+                        "room {} is not registered by this onebot adapter",
+                        request.target_room_id.as_str()
+                    ),
+                    retryable: false,
+                }),
+            };
             let result = match result {
                 Ok(outcome) => WireResult::Ok { value: outcome },
                 Err(error) => WireResult::Err { error },
@@ -653,11 +759,15 @@ fn handle_host_message(
         }
         HostToAdapter::IngestResult { request_id, result } => {
             if let WireResult::Err { error } = result {
+                let account = ingest_accounts
+                    .remove(&request_id)
+                    .map(|account| format!(" for account {account}"))
+                    .unwrap_or_default();
                 let _ = send(
                     writer,
                     &AdapterToHost::Log {
                         message: format!(
-                            "ingest {request_id} failed for account {account}: {:?} {}",
+                            "ingest {request_id} failed{account}: {:?} {}",
                             error.code, error.message
                         ),
                     },
@@ -813,9 +923,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.adapter_id, "qq2");
-        assert_eq!(config.account, "qq2");
-        assert_eq!(config.url, "ws://127.0.0.1:53021/");
-        assert_eq!(config.rooms, ["qq2:group/1", "qq2:private/2"]);
+        let connection = &config.connections[0];
+        assert_eq!(connection.account, "qq2");
+        assert_eq!(connection.url, "ws://127.0.0.1:53021/");
+        assert_eq!(connection.rooms, ["qq2:group/1", "qq2:private/2"]);
         assert_eq!(config.state_db.as_deref(), Some("state/onebot.sqlite3"));
         assert_eq!(config.send_timeout, Duration::from_millis(2500));
         assert!(Config::parse(["--adapter-id", "qq"]).is_err());
@@ -985,20 +1096,91 @@ mod tests {
         let mut trackers = BTreeMap::new();
         let mut writer = Vec::new();
         let mut ingest_seq = 0;
-        ingest_event_if_registered(
-            &registered,
-            parsed,
-            &mut link,
-            &avatar_config,
-            &mut cache,
-            &mut trackers,
-            &mut ingest_seq,
-            &mut writer,
-        )
-        .unwrap();
+        assert!(
+            !ingest_event_if_registered(
+                &registered,
+                parsed,
+                &mut link,
+                &avatar_config,
+                &mut cache,
+                &mut trackers,
+                &mut ingest_seq,
+                &mut writer,
+            )
+            .unwrap()
+        );
         assert_eq!(ingest_seq, 0);
         assert!(calls.borrow().is_empty());
         assert!(writer.is_empty());
+    }
+
+    #[test]
+    fn loads_multiple_connections_and_rooms_from_database() {
+        use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig};
+        let path = std::env::temp_dir().join(format!(
+            "ccb-onebot-multi-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connections = vec![
+            AdapterConnectionConfig {
+                id: "qq-main".into(),
+                adapter_id: "qq".into(),
+                settings: json!({"account": "qq", "url": "ws://127.0.0.1:53001/"}),
+            },
+            AdapterConnectionConfig {
+                id: "qq-two".into(),
+                adapter_id: "qq".into(),
+                settings: json!({
+                    "account": "qq2",
+                    "url": "ws://127.0.0.1:53021/",
+                    "token": "placeholder"
+                }),
+            },
+        ];
+        let rooms = vec![
+            AdapterRoomConfig {
+                room_id: "qq:group/1".into(),
+                adapter_id: "qq".into(),
+                connection_id: "qq-main".into(),
+                settings: json!({}),
+            },
+            AdapterRoomConfig {
+                room_id: "qq2:private/2".into(),
+                adapter_id: "qq".into(),
+                connection_id: "qq-two".into(),
+                settings: json!({}),
+            },
+        ];
+        {
+            let mut store = ccb_store::SqliteStore::open(&path).unwrap();
+            store.replace_adapter_config(&connections, &rooms).unwrap();
+        }
+        let loaded =
+            load_db_connections(path.to_str().unwrap(), "qq", Some("default".into())).unwrap();
+        assert_eq!(loaded.len(), 2);
+        let main = loaded.iter().find(|c| c.id == "qq-main").unwrap();
+        assert_eq!(main.account, "qq");
+        assert_eq!(main.rooms, ["qq:group/1"]);
+        assert_eq!(main.token.as_deref(), Some("default"));
+        let two = loaded.iter().find(|c| c.id == "qq-two").unwrap();
+        assert_eq!(two.account, "qq2");
+        assert_eq!(two.rooms, ["qq2:private/2"]);
+        assert_eq!(two.token.as_deref(), Some("placeholder"));
+        assert!(
+            validate_connections(&[
+                loaded[0].clone(),
+                ConnectionConfig {
+                    rooms: vec!["qq:group/1".into()],
+                    ..loaded[1].clone()
+                }
+            ])
+            .is_err()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

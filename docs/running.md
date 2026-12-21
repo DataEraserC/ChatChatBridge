@@ -209,8 +209,11 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、`--no-avatars`（禁用头像），
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
   若该适配器在 `[[adapter_connections]]` 中登记了连接（`settings.account`、`settings.url`、
-  可选 `settings.token`），则从 `[[adapter_rooms]]` 读取房间清单并忽略 `--rooms`/`--account`/
-  `--url`/`CCB_ONEBOT_TOKEN`；未登记时使用上述启动参数与环境变量。
+  可选 `settings.token`），则从 `[[adapter_rooms]]` 读取各连接绑定的房间清单并忽略
+  `--rooms`/`--account`/`--url`/`CCB_ONEBOT_TOKEN`；未登记时使用上述启动参数与环境变量。
+  数据库模式支持一个适配器进程同时维护多条 OneBot 连接（每个连接一条独立正向 WS，
+  按 `adapter_rooms.connection_id` 把目标房间路由到对应连接，事件按连接的 `account`
+  前缀解析），适合桥接多个 OneBot 账号；房间不能跨连接重复。
   它注册的房间必须使用 `<account>:` 前缀，例如 `qq:group/<group-id>`。
   群房间名称通过 SnowLuma 的 `get_group_info`（失败时尝试 `get_group_info_ex`）读取
   `group_name`，私聊房间名保持缺失并回退显示房间 ID，私聊房间头像使用对方 QQ 的个人头像；
