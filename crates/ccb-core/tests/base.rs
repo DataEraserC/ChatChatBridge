@@ -135,6 +135,53 @@ fn overlapping_merged_rooms_deliver_once_per_target_room() {
 }
 
 #[test]
+fn flush_requests_list_shared_merged_rooms_per_delivery() {
+    // M1 {P1, P2}, M2 {P1, P2, P3}：P2 这次投递同属 M1、M2；P3 只属 M2。
+    let mut bridge = bridge_with(&["P1", "P2", "P3"]);
+    for (m, rooms) in [("M1", &["P1", "P2"][..]), ("M2", &["P1", "P2", "P3"][..])] {
+        bridge.register_merged_room(merged(m));
+        for r in rooms.iter().copied() {
+            bridge
+                .link_room(MergedRoomId::new(m), RoomId::new(r))
+                .unwrap();
+        }
+    }
+    accepted_id(bridge.ingest(envelope("P1", "n1", "hi")).unwrap());
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: "native-1".into(),
+            })
+        })
+        .unwrap();
+    let mut shared: Vec<(String, Vec<String>)> = seen
+        .borrow()
+        .iter()
+        .map(|request| {
+            (
+                request.target_room_id.as_str().to_string(),
+                request
+                    .merged_room_ids
+                    .iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect(),
+            )
+        })
+        .collect();
+    shared.sort();
+    assert_eq!(
+        shared,
+        vec![
+            ("P2".to_string(), vec!["M1".to_string(), "M2".to_string()]),
+            ("P3".to_string(), vec!["M2".to_string()]),
+        ]
+    );
+}
+
+#[test]
 fn send_from_room_broadcasts_from_source_memberships_and_excludes_source() {
     // M1 {P1, P2}, M2 {P1, P3}; L 不属于任何 MergedRoom。
     let mut bridge = bridge_with(&["P1", "P2", "P3", "L"]);

@@ -279,6 +279,7 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
                 origin_room_avatar: None,
                 sender_name: None,
                 sender_avatar: None,
+                merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
         )
@@ -292,7 +293,7 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
     let action = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "[qq:group/1/u1] hello group"}}])
+        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)] hello group"}}])
     );
 }
 
@@ -313,6 +314,7 @@ fn pushed_event_is_queued_and_readable() {
                 origin_room_avatar: None,
                 sender_name: None,
                 sender_avatar: None,
+                merged_room_ids: Vec::new(),
             },
             Duration::from_secs(2),
         )
@@ -346,12 +348,13 @@ fn render_delivery_attributes_source_without_losing_segments() {
         origin_room_avatar: None,
         sender_name: None,
         sender_avatar: None,
+        merged_room_ids: Vec::new(),
     };
     assert_eq!(
         render_delivery(&request).unwrap(),
         vec![
             json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[qq:group/1/u1] hi"}}),
+            json!({"type": "text", "data": {"text": "[(qq:group/1)/(u1)] hi"}}),
         ]
     );
 
@@ -376,7 +379,7 @@ fn render_delivery_attributes_source_without_losing_segments() {
         render_delivery(&room_only).unwrap(),
         vec![
             json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/u1] hi"}}),
+            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/(u1)] hi"}}),
         ]
     );
     let sender_only = DeliverRequest {
@@ -387,7 +390,33 @@ fn render_delivery_attributes_source_without_losing_segments() {
         render_delivery(&sender_only).unwrap(),
         vec![
             json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[qq:group/1/小明(u1)] hi"}}),
+            json!({"type": "text", "data": {"text": "[(qq:group/1)/小明(u1)] hi"}}),
+        ]
+    );
+
+    let merged = DeliverRequest {
+        merged_room_ids: vec![
+            ccb_proto::ids::MergedRoomId::new("M1"),
+            ccb_proto::ids::MergedRoomId::new("M2"),
+        ],
+        ..named.clone()
+    };
+    assert_eq!(
+        render_delivery(&merged).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)]@M1,M2 hi"}}),
+        ]
+    );
+    let single_merged = DeliverRequest {
+        merged_room_ids: vec![ccb_proto::ids::MergedRoomId::new("M1")],
+        ..named
+    };
+    assert_eq!(
+        render_delivery(&single_merged).unwrap(),
+        vec![
+            json!({"type": "reply", "data": {"id": "9"}}),
+            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hi"}}),
         ]
     );
 
@@ -398,7 +427,7 @@ fn render_delivery_attributes_source_without_losing_segments() {
     assert_eq!(
         render_delivery(&image_only).unwrap(),
         vec![
-            json!({"type": "text", "data": {"text": "[qq:group/1/u1] "}}),
+            json!({"type": "text", "data": {"text": "[(qq:group/1)/(u1)] "}}),
             json!({"type": "image", "data": {"file": "http://x/y.png"}}),
         ]
     );

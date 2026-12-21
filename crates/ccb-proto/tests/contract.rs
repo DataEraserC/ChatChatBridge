@@ -111,12 +111,28 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         origin_room_avatar: None,
         sender_name: None,
         sender_avatar: None,
+        merged_room_ids: Vec::new(),
     };
     let request_json = serde_json::to_value(&request).unwrap();
     assert_eq!(request_json["content"], json!({"text": "/status"}));
     assert_eq!(request_json["origin_room_id"], "qq:1");
     assert_eq!(request_json["speaker"], "u1");
     assert!(request_json.get("rendered_content").is_none());
+    assert!(request_json.get("merged_room_ids").is_none());
+
+    let shared = DeliverRequest {
+        merged_room_ids: vec![
+            ccb_proto::ids::MergedRoomId::new("M1"),
+            ccb_proto::ids::MergedRoomId::new("M2"),
+        ],
+        ..request
+    };
+    let shared_json = serde_json::to_value(&shared).unwrap();
+    assert_eq!(shared_json["merged_room_ids"], json!(["M1", "M2"]));
+    assert_eq!(
+        serde_json::from_value::<DeliverRequest>(shared_json).unwrap(),
+        shared
+    );
 }
 
 #[test]

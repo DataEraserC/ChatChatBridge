@@ -187,6 +187,7 @@ fn ports_are_usable_by_fake_implementations() {
         origin_room_avatar: None,
         sender_name: None,
         sender_avatar: None,
+        merged_room_ids: Vec::new(),
     };
     assert_eq!(
         adapter.push(req.clone()).unwrap(),

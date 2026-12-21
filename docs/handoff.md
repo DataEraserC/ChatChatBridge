@@ -91,7 +91,7 @@
 - `Skipped` 投递状态与 OneBot `mention_all_only` 策略已通过单元、适配器进程与完整网关链路。
 - `ccb:send` 收敛为源房间广播已通过单元、网关 MCP 描述符、假 ACP Agent 与 OneBot 端到端测试。
 - 2026-12-21 真实链路跨房间展示资料已验证（标准测试 mergedroom，见 §6）：两个私聊、两个群聊与 `agent:doubao/room-1` 同属一个 mergedroom。
-  - 测试账号向桥接账号发私聊消息：入站广播到其余两个群和另一个私聊，来源前缀形如 `[qq:private/<id>/<昵称>(<id>)]`；Agent 调用 `ccb:send` 回复后广播到全部四个 QQ 房间，前缀 `[豆包房间(agent:doubao/room-1)/豆包(doubao)]` 且正文保留入站来源前缀；来源房不回投。
+  - 测试账号向桥接账号发私聊消息：入站广播到其余两个群和另一个私聊，来源前缀形如 `[qq:private/<id>/<昵称>(<id>)]`；Agent 调用 `ccb:send` 回复后广播到全部四个 QQ 房间，前缀 `[豆包房间(agent:doubao/room-1)/豆包(doubao)]` 且正文保留入站来源前缀；来源房不回投。房间名缺失时该侧显示为 `(id)`。
   - 数据库核对：五个房间及其快照（群有名称与头像、私聊无名有头像、Agent 房间有配置名称）、发送者快照、3 条按 SHA-256 去重的头像 blob（两群共用默认群头像）、投影 `seq=1/2`、8 条投递全部 `sent`。
 - 2026-12-20 真实链路 `ccb:query_messages` 已通过：
   1. 测试账号 OneBot 在共同群发含唯一标记的消息；

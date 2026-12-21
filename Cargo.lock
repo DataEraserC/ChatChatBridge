@@ -63,6 +63,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-adapter-discord"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "ccb-adapter-fixture"
 version = "0.1.0"
 dependencies = [

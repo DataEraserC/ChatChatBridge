@@ -40,6 +40,20 @@ args = ["--config", "/opt/ccb/agent-acp.toml"]
 startup_timeout_secs = 5
 deliver_timeout_secs = 10
 
+# Discord 出站呈现示例（Webhook，仅出站）。房间需同时登记到 [[rooms]] 与 mergedroom。
+# Webhook URL 只放本地环境变量，不要提交真实值。
+# [[adapters]]
+# adapter_id = "discord"
+# command = "/opt/ccb/ccb-adapter-discord"
+# args = [
+#   "--adapter-id", "discord",
+#   "--rooms", "discord:channel/<channel-id>",
+#   "--avatar-url-template", "https://cdn.example/<avatar_hash>"
+# ]
+# env = { CCB_DISCORD_WEBHOOK_URL = "<webhook-url>" }
+# startup_timeout_secs = 5
+# deliver_timeout_secs = 15
+
 # 外部插件进程（独立分发，不需要重编译 ccb-gateway）。
 # [[plugins]]
 # plugin_id = "official.permission"

@@ -46,8 +46,9 @@
 `update_room` 中上报房间展示名/头像与发送者昵称/群名片/头像；core 将名称与头像按内容去重
 保存为快照，消息引用对应快照 ID，投递时携带该消息对应的历史快照（`origin_room_name`、
 `sender_name`、`origin_room_avatar`、`sender_avatar`），不按时间反查最新资料。适配器按
-`[房间名(room_id)/发送者名(sender_id)] 内容` 呈现来源归属；名称缺失时该侧只显示完整 ID，
-不出现空括号。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
+`[房间名(room_id)/发送者名(sender_id)] 内容` 呈现来源归属；名称缺失时该侧只显示 `(完整 ID)`，
+不出现空括号。一次投递同时属于多个 MergedRoom 时（来源房间与目标房间共同属于多个）在归属后
+追加 `@M1,M2`（按 ID 排序），只属于一个时不显示。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
 重新编译 `ccb-gateway`。
 
 核心状态（房间、消息、投影、投递）以及审批快照、审计日志持久化在 `database_path`
@@ -229,6 +230,20 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
 - ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
   一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
+- Discord 出站呈现示例适配器：`ccb-adapter-discord` 为示例级实现，只通过频道 Webhook
+  发送出站消息，不读取频道消息、不持久化状态。接受 `--adapter-id <id>`（默认 `discord`）、
+  `--rooms <room1,room2>`、`--avatar-url-template <模板>`、`--timeout-ms <毫秒>`（默认 10000）；
+  Webhook URL 只从环境变量 `CCB_DISCORD_WEBHOOK_URL` 读取（不要写进参数、仓库或日志）。
+  它把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
+  字符与 `@#:\`` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde` 时回退 `speaker`
+  ID，截断到 Discord 的 80 字符上限，因此每条消息可独立昵称）；`content` 为 `内容
+  ||[房间名(room_id)/发送者名(sender_id)]||`，来源归属放在末尾并用剧透隐藏（内部 `|` 替换为
+  全角 `｜`；多个共同 MergedRoom 时归属后加 `@M1,M2`），总长截断到 2000 字符且不截断归属；配置模板且消息带 `sender_avatar` 快照时补充
+  `avatar_url`（模板占位符 `{sender_id}`、`{avatar_hash}`、
+  `{avatar_media_type}`，实际使用时需指向可公网访问的头像地址）。发送请求带 `?wait=true`，
+  返回消息 `id` 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试
+  `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）。示例只支持文本/提及段内容；
+  房间需同时在 `[[rooms]]` 与 mergedroom 中登记，参考 `deploy/gateway.example.toml` 的注释示例。
 
 ### 配置 `[[plugins]]`
 
@@ -260,8 +275,8 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 | `adapter_id` | 必须与网关 `[[adapters]]` 中该项的 `adapter_id` 一致 |
 | `room_id` | 提供给 CCB/MergedRoom 的稳定虚拟房间号，如 `agent:doubao/room-1` |
 | `sender_id` | 该 Agent 通过 MCP 调工具时使用的 sender 身份 |
-| `room_name` | 可选，虚拟房间展示名；缺失时投递来源显示房间 ID |
-| `sender_name` | 可选，Agent 发送者展示名；缺失时投递来源显示 sender ID |
+| `room_name` | 可选，虚拟房间展示名；缺失时投递来源显示 `(房间 ID)` |
+| `sender_name` | 可选，Agent 发送者展示名；缺失时投递来源显示 `(sender ID)` |
 | `argv` | 启动 ACP Agent 的命令与参数，例如 `multi-instance doubao-cli 1 ... acp serve` |
 | `cwd` | 可选，ACP Agent 工作目录 |
 | `env` | 可选，传给 ACP Agent 子进程的环境变量表 |

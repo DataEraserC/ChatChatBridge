@@ -217,7 +217,10 @@ pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
         request.origin_room_id.as_str(),
     );
     let sender = display_side(request.sender_name.as_deref(), &request.speaker);
-    let attribution = format!("[{room}/{sender}] ");
+    let attribution = format!(
+        "[{room}/{sender}]{} ",
+        merged_suffix(&request.merged_room_ids)
+    );
     if let Some(segment) = segments
         .iter_mut()
         .find(|segment| segment.get("type").and_then(Value::as_str) == Some("text"))
@@ -238,8 +241,17 @@ pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
 fn display_side(name: Option<&str>, id: &str) -> String {
     match name.map(str::trim).filter(|value| !value.is_empty()) {
         Some(name) => format!("{name}({id})"),
-        None => id.to_string(),
+        None => format!("({id})"),
     }
+}
+
+/// 同一次投递属于多个 MergedRoom 时追加 `@M1,M2`；唯一时不显示。
+fn merged_suffix(ids: &[ccb_proto::ids::MergedRoomId]) -> String {
+    if ids.len() < 2 {
+        return String::new();
+    }
+    let names: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
+    format!("@{}", names.join(","))
 }
 
 fn neutral_segment_to_onebot(segment: &Value) -> Result<Value, String> {

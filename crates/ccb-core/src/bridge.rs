@@ -583,6 +583,12 @@ impl<R: Repository> Bridge<R> {
                 .sender_snapshot_id
                 .as_ref()
                 .and_then(|id| self.repo.get_sender_snapshot(id));
+            let origin_memberships = self.repo.memberships_for_room(&message.origin_room_id);
+            let target_memberships = self.repo.memberships_for_room(&delivery.target_room_id);
+            let merged_room_ids: Vec<MergedRoomId> = origin_memberships
+                .intersection(&target_memberships)
+                .cloned()
+                .collect();
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
                 target_room_id: delivery.target_room_id.clone(),
@@ -595,6 +601,7 @@ impl<R: Repository> Bridge<R> {
                     .as_ref()
                     .and_then(|s| s.display_name().map(str::to_string)),
                 sender_avatar: sender_snapshot.as_ref().and_then(|s| s.avatar.clone()),
+                merged_room_ids,
             };
             report.attempted += 1;
 

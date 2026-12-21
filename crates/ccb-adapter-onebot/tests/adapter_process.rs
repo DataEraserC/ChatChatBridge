@@ -371,6 +371,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             origin_room_avatar: None,
             sender_name: Some("小明".into()),
             sender_avatar: None,
+            merged_room_ids: Vec::new(),
         },
     });
     let result = io.recv();
@@ -581,6 +582,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             origin_room_avatar: None,
             sender_name: None,
             sender_avatar: None,
+            merged_room_ids: Vec::new(),
         },
     });
     match io.recv() {
@@ -617,6 +619,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             origin_room_avatar: None,
             sender_name: None,
             sender_avatar: None,
+            merged_room_ids: Vec::new(),
         },
     });
     match io.recv() {
@@ -641,7 +644,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
         action["params"]["message"],
         json!([
             {"type": "at", "data": {"qq": "all"}},
-            {"type": "text", "data": {"text": "[qq:group/1/u1]  notice"}}
+            {"type": "text", "data": {"text": "[(qq:group/1)/(u1)]  notice"}}
         ])
     );
 

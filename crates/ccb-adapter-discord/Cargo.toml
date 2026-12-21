@@ -1,0 +1,14 @@
+[package]
+name = "ccb-adapter-discord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde_json.workspace = true
+ureq = "3.5"
+
+[[bin]]
+name = "ccb-adapter-discord"
+path = "src/main.rs"
