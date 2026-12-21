@@ -4,8 +4,9 @@
 
 ## 1. 当前仓库状态
 
-- 主工作仓库：`/home/nixos/Documents/code/ChatChatBridge`，分支 `main`。
-- 最近提交（均未 push）：
+- 主工作仓库：`/home/nixos/Documents/code/ChatChatBridge`，分支 `main`；远程 `origin = https://github.com/DataEraserC/ChatChatBridge`（私有仓库，已推送至 `b6166f4`）。
+- 最近提交：
+  - `b6166f4 refactor(onebot): 文件中继配置下放到连接级`
   - `1c3e876 fix(delivery): OneBot 容器文件投递新增 HTTP 文件中继`（`ccb-adapter-onebot` 文件中继、真实 QQ/Discord 验证与文档）
   - `eb33b0c fix(delivery): 文件投递、独立来源归属与 ACP 断线重连`（含 `ccb-proto`/`ccb-extension`/ACP/OneBot/Discord/网关测试/prompt/文档）
   - `0e28fb4 feat(content): 统一跨平台消息内容模型并支持图片投递`（含 `ccb_proto::content`、OneBot/ACP/Discord 适配与文档）
@@ -15,7 +16,7 @@
 - 工作区应保持干净；未跟踪目录 `.codeartsdoer/`、`.security/` 保留原状，不提交。
 - 当前验证命令：`cargo test --offline --workspace`；若 shell 继承了生产 `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` / `CCB_GATEWAY_MCP_*` / `CCB_CONFIG_KEY_FILE` 等变量，需先 `env -u <这些变量>` 清掉，否则 ACP 进程测试会读取生产配置库。提交前只对改动 Rust 文件运行 `rustfmt --edition 2024 <file>`，不要运行 `cargo fmt --all`。
 - 旧 ACB checkout `/home/nixos/Documents/code/AgentChatBridge` 不要改动。
-- 未 push；不要提交真实 `gateway.toml`、`bootstrap.toml`、`config.key`、SQLite 状态或任何 token/webhook。
+- 未 push 的提交可 `GIT_CONFIG_GLOBAL=/dev/null git -c credential.helper='!gh auth git-credential' push -u origin main`（全局 git config 把 GitHub HTTPS 重写成不可用 SSH）；不要提交真实 `gateway.toml`、`bootstrap.toml`、`config.key`、SQLite 状态或任何 token/webhook。
 
 ## 2. 已实现的核心能力
 
@@ -58,6 +59,7 @@
 - 当前项目**不由 Nix 构建/打包**：`~/nix-config` 只生成 systemd 用户服务，运行本地 `target/release` 二进制。
 - nix-config 仓库 `/home/nixos/nix-config`（分支 `replay/upstream-2026-11-22`）已提交 `69d9f0b8 feat(ccb): 新增 CCB 本地仓库开机自启服务`；模块 `modules/nixos/base/downstream/ai/ccb/default.nix`，`hosts/idols-ai/downstream.nix` 启用，`preservation-downstream.nix` 已同步到 3 个 host；`just build-host ai-gnome-wayland` 已通过，用户已执行 `just gnome-wayland`。
 - systemd 用户服务：`ccb-gateway.service`，`wantedBy = default.target`（用户 linger 已启用），当前 `active (running)`；最新 release 已于 2026-12-22 05:05:00 重启生效（包含连接级文件中继），Discord Gateway 已就绪。`qq-main` 在 `adapter_connections.settings.file_relay_base = "http://host.containers.internal:3131"` 启用中继；OneBot 适配器仅以进程级共享服务端参数 `--file-relay-listen 0.0.0.0:3131 --file-relay-dir /home/nixos/.local/state/ccb/relay` 启动（无 `--file-relay-base`），文件服务按需监听 `0.0.0.0:3131`，`runtime_config(key='gateway')` 已同步上述连接级配置。
+  - 两个豆包 ACP 连接（`doubao-prod-main`、`doubao-test-main`）的 `argv` 均追加 `--model person-deepseek-v4-1-flash-261017`；因 `session/load` 会恢复会话原模型，两个 `session_db_path` 的 `acp_agent_sessions.config_options` 也持久化为 `{"model":"person-deepseek-v4-1-flash-261017"}`。已验证 `doubao-test` 触发后日志出现 `acp session config model=person-deepseek-v4-1-flash-261017`，`doubao-prod` 下次 `session/load` 时应用同一配置。
   - 非登录 shell 查询需：`XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user status ccb-gateway`
   - 日志：`journalctl --user -u ccb-gateway`。
 - 持久目录（首次 preservation 会隐藏切换前创建的同名 home 文件，后续配置写入当前挂载目录）：
