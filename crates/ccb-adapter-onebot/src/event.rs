@@ -148,6 +148,44 @@ pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
                     }));
                 }
             }
+            "file" => {
+                let url = data
+                    .get("url")
+                    .or_else(|| data.get("file"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if ccb_proto::content::validate_media_url(url).is_ok() {
+                    let mut segment = json!({"type": "file", "url": url});
+                    if let Some(name) = data
+                        .get("name")
+                        .or_else(|| data.get("file_name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                    {
+                        segment["name"] = json!(name);
+                    }
+                    if let Some(size) =
+                        data.get("file_size")
+                            .or_else(|| data.get("size"))
+                            .and_then(|value| {
+                                value
+                                    .as_u64()
+                                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                            })
+                    {
+                        segment["size"] = json!(size);
+                    }
+                    segments.push(segment);
+                } else {
+                    segments.push(json!({
+                        "type": "opaque",
+                        "platform": "qq",
+                        "payload": {"type": kind, "data": data.clone()}
+                    }));
+                }
+            }
             other => {
                 segments.push(json!({"type": "opaque", "platform": "qq", "payload": {"type": other, "data": data}}));
             }
@@ -198,10 +236,29 @@ fn unescape_cq(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// CCB 规范内容 → OneBot 消息段数组。
-pub fn content_to_onebot(content: &Value) -> Result<Vec<Value>, String> {
+/// 规范内容解析结果：可内联进 `send_*_msg` 的非文件段，以及需要 OneBot 文件上传接口单独发送的文件段。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOneBotContent {
+    pub segments: Vec<Value>,
+    pub files: Vec<ccb_proto::content::FileSegment>,
+}
+
+/// CCB 规范内容 → OneBot 非文件消息段 + 文件段。
+///
+/// 文件段不混在正文消息里：OneBot 协议要求文件通过 `upload_group_file`/`upload_private_file`
+/// 单独发送，适配器会先发正文/其他段，再逐个上传文件。
+pub fn content_to_onebot(content: &Value) -> Result<ParsedOneBotContent, String> {
+    use ccb_proto::content::ContentSegment;
     let parsed = ccb_proto::content::parse_content(content)?;
-    Ok(parsed.segments.iter().map(segment_to_onebot).collect())
+    let mut segments = Vec::new();
+    let mut files = Vec::new();
+    for segment in &parsed.segments {
+        match segment {
+            ContentSegment::File(file) => files.push(file.clone()),
+            other => segments.push(segment_to_onebot(other)),
+        }
+    }
+    Ok(ParsedOneBotContent { segments, files })
 }
 
 fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
@@ -221,58 +278,21 @@ fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
         {
             payload.clone()
         }
+        // 文件段由调用方单独上传；这里仅作为兜底占位。
+        ContentSegment::File(file) => {
+            json!({"type": "text", "data": {"text": format!("[文件: {}]", file.display_name())}})
+        }
         // 其他平台的 opaque 段与未知段：降级为文本占位，不让整条投递失败。
         other => json!({"type": "text", "data": {"text": other.placeholder_text()}}),
     }
 }
 
-/// CCB 投递 → OneBot 消息段：在内容前加上逻辑来源归属。
-pub fn render_delivery(request: &DeliverRequest) -> Result<Vec<Value>, String> {
-    let mut segments = content_to_onebot(&request.content)?;
-    let room = display_side(
-        request.origin_room_name.as_deref(),
-        request.origin_room_id.as_str(),
-    );
-    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
-    let attribution = format!(
-        "[{room}/{sender}]{} ",
-        merged_suffix(&request.merged_room_ids)
-    );
-    if let Some(segment) = segments
-        .iter_mut()
-        .find(|segment| segment.get("type").and_then(Value::as_str) == Some("text"))
-        && let Some(data) = segment.get_mut("data").and_then(Value::as_object_mut)
-    {
-        let text = data
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        data.insert("text".into(), Value::String(format!("{attribution}{text}")));
-        return Ok(segments);
-    }
-    segments.insert(0, json!({"type": "text", "data": {"text": attribution}}));
-    Ok(segments)
+/// 投递来源归属文本，由适配器作为独立消息发送。
+pub fn attribution_text(request: &DeliverRequest) -> String {
+    ccb_proto::port::attribution_text(request)
 }
 
-fn display_side(name: Option<&str>, id: &str) -> String {
-    match name.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(name) => format!("{name}({id})"),
-        None => format!("({id})"),
-    }
-}
-
-/// 同一次投递属于多个 MergedRoom 时追加 `@M1,M2`；唯一时不显示。
-fn merged_suffix(ids: &[ccb_proto::ids::MergedRoomId]) -> String {
-    if ids.len() < 2 {
-        return String::new();
-    }
-    let names: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
-    format!("@{}", names.join(","))
-}
-
-/// 房间编号 → OneBot 发送动作与目标参数。
-pub fn send_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), String> {
+fn split_room(room_id: &RoomId) -> Result<(&str, &str), String> {
     let raw = room_id.as_str();
     let (_, rest) = raw
         .split_once(':')
@@ -283,9 +303,25 @@ pub fn send_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), S
     if id.is_empty() {
         return Err(format!("room {raw} missing target id"));
     }
+    Ok((kind, id))
+}
+
+/// 房间编号 → OneBot 发送动作与目标参数。
+pub fn send_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), String> {
+    let (kind, id) = split_room(room_id)?;
     match kind {
         "group" => Ok(("send_group_msg", json!({"group_id": id}))),
         "private" => Ok(("send_private_msg", json!({"user_id": id}))),
+        other => Err(format!("unsupported room kind {other}")),
+    }
+}
+
+/// 房间编号 → OneBot 文件上传动作与目标参数。
+pub fn upload_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), String> {
+    let (kind, id) = split_room(room_id)?;
+    match kind {
+        "group" => Ok(("upload_group_file", json!({"group_id": id}))),
+        "private" => Ok(("upload_private_file", json!({"user_id": id}))),
         other => Err(format!("unsupported room kind {other}")),
     }
 }

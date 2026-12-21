@@ -170,22 +170,22 @@ fn discord_process_posts_per_message_presentation() {
     let port = listener.local_addr().unwrap().port();
     let (requests_tx, requests_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        for index in 0..3 {
+        for index in 0..6 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let (headers, body) = read_request(&mut stream);
             requests_tx.send((headers, body)).unwrap();
-            match index {
-                0 => write_response(&mut stream, "200 OK", &json!({"id": "d-msg-1"}).to_string()),
-                1 => write_response(&mut stream, "200 OK", &json!({"id": "d-msg-2"}).to_string()),
-                _ => write_response(
-                    &mut stream,
-                    "429 Too Many Requests",
-                    &json!({"message": "rate limited"}).to_string(),
-                ),
-            }
+            let (status, response) = match index {
+                0 => ("200 OK", json!({"id": "d-attr-1"})),
+                1 => ("200 OK", json!({"id": "d-msg-1"})),
+                2 => ("200 OK", json!({"id": "d-attr-2"})),
+                3 => ("200 OK", json!({"id": "d-msg-2"})),
+                4 => ("200 OK", json!({"id": "d-attr-3"})),
+                _ => ("429 Too Many Requests", json!({"message": "rate limited"})),
+            };
+            write_response(&mut stream, status, &response.to_string());
         }
     });
 
@@ -293,7 +293,7 @@ fn discord_process_posts_per_message_presentation() {
     .unwrap();
     assert!(child.wait().unwrap().success());
 
-    let captured: Vec<(String, Value)> = (0..3).map(|_| requests_rx.recv().unwrap()).collect();
+    let captured: Vec<(String, Value)> = (0..6).map(|_| requests_rx.recv().unwrap()).collect();
     for (headers, _) in &captured {
         let request_line = headers.lines().next().unwrap();
         assert!(
@@ -303,19 +303,27 @@ fn discord_process_posts_per_message_presentation() {
     }
     let bodies: Vec<&Value> = captured.iter().map(|(_, body)| body).collect();
     assert_eq!(bodies[0]["username"], "Alice");
-    assert_eq!(bodies[1]["username"], "Bob");
-    assert_eq!(bodies[2]["username"], "Carol");
-    assert_eq!(bodies[0]["avatar_url"], "https://cdn.example/hash-a");
-    assert_eq!(bodies[1]["avatar_url"], "https://cdn.example/hash-b");
-    assert_eq!(bodies[2]["avatar_url"], "https://cdn.example/hash-c");
-    assert_eq!(
-        bodies[0]["content"],
-        "hello\n||[Room(qq:group/9)/Alice(1001)]||"
-    );
-    assert_eq!(
-        bodies[1]["content"],
-        "hello\n||[Room(qq:group/9)/Bob(1002)]||"
-    );
+    assert_eq!(bodies[0]["content"], "||[Room(qq:group/9)/Alice(1001)]||");
+    assert_eq!(bodies[1]["username"], "Alice");
+    assert_eq!(bodies[1]["content"], "hello");
+    assert_eq!(bodies[2]["username"], "Bob");
+    assert_eq!(bodies[2]["content"], "||[Room(qq:group/9)/Bob(1002)]||");
+    assert_eq!(bodies[3]["username"], "Bob");
+    assert_eq!(bodies[3]["content"], "hello");
+    assert_eq!(bodies[4]["username"], "Carol");
+    assert_eq!(bodies[4]["content"], "||[Room(qq:group/9)/Carol(1003)]||");
+    assert_eq!(bodies[5]["username"], "Carol");
+    assert_eq!(bodies[5]["content"], "hello");
+    for (index, hash) in ["hash-a", "hash-b", "hash-c"].into_iter().enumerate() {
+        assert_eq!(
+            bodies[index * 2]["avatar_url"],
+            format!("https://cdn.example/{hash}")
+        );
+        assert_eq!(
+            bodies[index * 2 + 1]["avatar_url"],
+            format!("https://cdn.example/{hash}")
+        );
+    }
     server.join().unwrap();
 }
 
@@ -324,13 +332,21 @@ fn discord_process_uses_public_avatar_url_without_fetching_blob() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let (headers, body) = read_request(&mut stream);
-        write_response(&mut stream, "200 OK", &json!({"id": "d-pub"}).to_string());
-        (headers, body)
+        let mut captured = Vec::new();
+        for response_id in ["d-attr-pub", "d-pub"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, body) = read_request(&mut stream);
+            write_response(
+                &mut stream,
+                "200 OK",
+                &json!({"id": response_id}).to_string(),
+            );
+            captured.push((headers, body));
+        }
+        captured
     });
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
@@ -384,11 +400,19 @@ fn discord_process_uses_public_avatar_url_without_fetching_blob() {
     )
     .unwrap();
     assert!(child.wait().unwrap().success());
-    let (_headers, body) = server.join().unwrap();
+    let captured = server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    for (_headers, body) in &captured {
+        assert_eq!(
+            body["avatar_url"],
+            "https://q1.qlogo.cn/g?b=qq&nk=1001&s=640"
+        );
+    }
     assert_eq!(
-        body["avatar_url"],
-        "https://q1.qlogo.cn/g?b=qq&nk=1001&s=640"
+        captured[0].1["content"],
+        "||[Room(qq:group/9)/Alice(1001)]||"
     );
+    assert_eq!(captured[1].1["content"], "hello");
 }
 
 #[test]
@@ -405,24 +429,40 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
     let server_one = std::thread::spawn({
         move || {
             let listener = TcpListener::bind(("127.0.0.1", port_one)).unwrap();
+            let mut captured = Vec::new();
+            for response_id in ["d-attr-1", "d-1"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let (headers, body) = read_request(&mut stream);
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"id": response_id}).to_string(),
+                );
+                captured.push((headers, body));
+            }
+            captured
+        }
+    });
+    let server_two = std::thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", port_two)).unwrap();
+        let mut captured = Vec::new();
+        for response_id in ["d-attr-2", "d-2"] {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let (headers, body) = read_request(&mut stream);
-            write_response(&mut stream, "200 OK", &json!({"id": "d-1"}).to_string());
-            (headers, body)
+            write_response(
+                &mut stream,
+                "200 OK",
+                &json!({"id": response_id}).to_string(),
+            );
+            captured.push((headers, body));
         }
-    });
-    let server_two = std::thread::spawn(move || {
-        let listener = TcpListener::bind(("127.0.0.1", port_two)).unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let (headers, body) = read_request(&mut stream);
-        write_response(&mut stream, "200 OK", &json!({"id": "d-2"}).to_string());
-        (headers, body)
+        captured
     });
 
     let db_path = std::env::temp_dir().join(format!(
@@ -585,24 +625,32 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
     .unwrap();
     assert!(child.wait().unwrap().success());
 
-    let (headers_one, body_one) = server_one.join().unwrap();
-    assert!(
-        headers_one
-            .lines()
-            .next()
-            .unwrap()
-            .starts_with("POST /api/webhooks/1/token?wait=true HTTP/1.1")
-    );
-    assert_eq!(body_one["username"], "Alice");
-    let (headers_two, body_two) = server_two.join().unwrap();
-    assert!(
-        headers_two
-            .lines()
-            .next()
-            .unwrap()
-            .starts_with("POST /api/webhooks/2/token?wait=true HTTP/1.1")
-    );
-    assert_eq!(body_two["username"], "Bob");
+    let captured_one = server_one.join().unwrap();
+    assert_eq!(captured_one.len(), 2);
+    for (headers_one, _) in &captured_one {
+        assert!(
+            headers_one
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with("POST /api/webhooks/1/token?wait=true HTTP/1.1")
+        );
+    }
+    assert_eq!(captured_one[1].1["username"], "Alice");
+    assert_eq!(captured_one[1].1["content"], "hello");
+    let captured_two = server_two.join().unwrap();
+    assert_eq!(captured_two.len(), 2);
+    for (headers_two, _) in &captured_two {
+        assert!(
+            headers_two
+                .lines()
+                .next()
+                .unwrap()
+                .starts_with("POST /api/webhooks/2/token?wait=true HTTP/1.1")
+        );
+    }
+    assert_eq!(captured_two[1].1["username"], "Bob");
+    assert_eq!(captured_two[1].1["content"], "hello");
     let _ = std::fs::remove_file(&db_path);
 }
 
@@ -621,11 +669,15 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     let r2_port = r2_listener.local_addr().unwrap().port();
     let webhook_server = serve_requests(
         webhook_listener,
-        4,
+        8,
         vec![
+            ("200 OK", r#"{"id":"a-1"}"#),
             ("200 OK", r#"{"id":"d-1"}"#),
+            ("200 OK", r#"{"id":"a-2"}"#),
             ("200 OK", r#"{"id":"d-2"}"#),
+            ("200 OK", r#"{"id":"a-3"}"#),
             ("200 OK", r#"{"id":"d-3"}"#),
+            ("200 OK", r#"{"id":"a-4"}"#),
             ("200 OK", r#"{"id":"d-4"}"#),
         ],
     );
@@ -720,22 +772,41 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     assert!(child.wait().unwrap().success());
 
     let webhooks = webhook_server.join().unwrap();
-    assert_eq!(webhooks.len(), 4);
+    assert_eq!(webhooks.len(), 8);
     let bodies: Vec<Value> = webhooks
         .iter()
         .map(|(_, body)| serde_json::from_slice(body).unwrap())
         .collect();
+    for pair in 0..4 {
+        let attr = &bodies[pair * 2];
+        let body = &bodies[pair * 2 + 1];
+        assert!(attr["content"].as_str().unwrap().starts_with("||"));
+        assert_eq!(body["content"], "hello");
+    }
     assert_eq!(
         bodies[0]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-a"
     );
-    assert!(bodies[1].get("avatar_url").is_none());
     assert_eq!(
-        bodies[2]["avatar_url"],
+        bodies[1]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-a"
+    );
+    assert!(bodies[2].get("avatar_url").is_none());
+    assert!(bodies[3].get("avatar_url").is_none());
+    assert_eq!(
+        bodies[4]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-b"
     );
     assert_eq!(
-        bodies[3]["avatar_url"],
+        bodies[5]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-b"
+    );
+    assert_eq!(
+        bodies[6]["avatar_url"],
+        "https://cdn.example.test/media/avatars/hash-a"
+    );
+    assert_eq!(
+        bodies[7]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-a"
     );
 
@@ -794,13 +865,21 @@ fn discord_process_downloads_images_and_uploads_multipart_attachments() {
         headers
     });
     let webhook_server = std::thread::spawn(move || {
-        let (mut stream, _) = webhook_listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let (headers, body) = read_raw_request(&mut stream);
-        write_response(&mut stream, "200 OK", &json!({"id": "d-img-1"}).to_string());
-        (headers, body)
+        let mut captured = Vec::new();
+        for response_id in ["d-attr-img", "d-img-1"] {
+            let (mut stream, _) = webhook_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, body) = read_raw_request(&mut stream);
+            write_response(
+                &mut stream,
+                "200 OK",
+                &json!({"id": response_id}).to_string(),
+            );
+            captured.push((headers, body));
+        }
+        captured
     });
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
@@ -863,13 +942,21 @@ fn discord_process_downloads_images_and_uploads_multipart_attachments() {
         image_headers.starts_with("GET /cat.png HTTP/1.1"),
         "unexpected image request: {image_headers}"
     );
-    let (headers, body) = webhook_server.join().unwrap();
-    let content_type = header_value(&headers, "content-type").unwrap_or_default();
+    let captured = webhook_server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        header_value(&captured[0].0, "content-type"),
+        Some("application/json")
+    );
+    let attr: Value = serde_json::from_slice(&captured[0].1).unwrap();
+    assert_eq!(attr["content"], "||[Room(qq:group/9)/Alice(1001)]||");
+    let (headers, body) = &captured[1];
+    let content_type = header_value(headers, "content-type").unwrap_or_default();
     assert!(
         content_type.starts_with("multipart/form-data; boundary="),
         "unexpected content-type: {content_type}"
     );
-    let text = String::from_utf8_lossy(&body);
+    let text = String::from_utf8_lossy(body);
     assert!(text.contains("Content-Disposition: form-data; name=\"payload_json\""));
     assert!(text.contains("\"attachments\":[{\"filename\":\"cat.png\",\"id\":0}]"));
     assert!(!text.contains("\"embeds\""));
@@ -877,8 +964,115 @@ fn discord_process_downloads_images_and_uploads_multipart_attachments() {
         text.contains("Content-Disposition: form-data; name=\"files[0]\"; filename=\"cat.png\"")
     );
     assert!(text.contains("Content-Type: image/png"));
-    assert!(text.contains("\"content\":\"看图\\n||[Room(qq:group/9)/Alice(1001)]||\""));
+    assert!(text.contains("\"content\":\"看图\""));
+    assert!(!text.contains("||[Room"));
     assert!(body.windows(png.len()).any(|window| window == png));
+}
+
+#[test]
+fn discord_process_uploads_local_file_with_text_in_one_message() {
+    let payload: &[u8] = b"ccb file delivery test\n";
+    let file_path = std::env::temp_dir().join(format!(
+        "ccb-discord-process-file-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&file_path, payload).unwrap();
+    let webhook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let webhook_port = webhook_listener.local_addr().unwrap().port();
+    let webhook_server = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        for response_id in ["d-attr-file", "d-file-1"] {
+            let (mut stream, _) = webhook_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, body) = read_raw_request(&mut stream);
+            write_response(
+                &mut stream,
+                "200 OK",
+                &json!({"id": response_id}).to_string(),
+            );
+            captured.push((headers, body));
+        }
+        captured
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
+        .args([
+            "--adapter-id",
+            "discord",
+            "--rooms",
+            "discord:channel/1",
+            "--timeout-ms",
+            "5000",
+        ])
+        .env(
+            "CCB_DISCORD_WEBHOOK_URL",
+            format!("http://127.0.0.1:{webhook_port}/api/webhooks/1/dummy-token"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let register: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(register, AdapterToHost::Register { .. }));
+
+    let mut req = request("m-file", "Alice", "1001", "hash-a");
+    req.sender_avatar = None;
+    req.content = json!({
+        "segments": [
+            {"type": "text", "text": "文件来了"},
+            {
+                "type": "file",
+                "path": file_path.to_str().unwrap(),
+                "name": "ccb_test.txt",
+                "mime": "text/plain"
+            }
+        ]
+    });
+    let (fetches, outcome) = deliver_with_avatar(&mut stdin, &mut stdout, 1, req, None);
+    assert_eq!(fetches, 0);
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "d-file-1".into()
+        }
+    );
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Shutdown).unwrap()
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_file(&file_path);
+
+    let captured = webhook_server.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    let attr: Value = serde_json::from_slice(&captured[0].1).unwrap();
+    assert_eq!(attr["content"], "||[Room(qq:group/9)/Alice(1001)]||");
+    let (headers, body) = &captured[1];
+    let content_type = header_value(headers, "content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("multipart/form-data; boundary="),
+        "unexpected content-type: {content_type}"
+    );
+    let text = String::from_utf8_lossy(body);
+    assert!(text.contains("Content-Disposition: form-data; name=\"payload_json\""));
+    assert!(text.contains("\"attachments\":[{\"filename\":\"ccb_test.txt\",\"id\":0}]"));
+    assert!(
+        text.contains(
+            "Content-Disposition: form-data; name=\"files[0]\"; filename=\"ccb_test.txt\""
+        )
+    );
+    assert!(text.contains("Content-Type: text/plain"));
+    assert!(text.contains("\"content\":\"文件来了\""));
+    assert!(body.windows(payload.len()).any(|window| window == payload));
 }
 
 #[test]
@@ -902,13 +1096,21 @@ fn discord_process_falls_back_to_embed_when_image_download_fails() {
         stream.write_all(response.as_bytes()).unwrap();
     });
     let webhook_server = std::thread::spawn(move || {
-        let (mut stream, _) = webhook_listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let (headers, body) = read_request(&mut stream);
-        write_response(&mut stream, "200 OK", &json!({"id": "d-img-2"}).to_string());
-        (headers, body)
+        let mut captured = Vec::new();
+        for response_id in ["d-attr-fallback", "d-img-2"] {
+            let (mut stream, _) = webhook_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (headers, body) = read_request(&mut stream);
+            write_response(
+                &mut stream,
+                "200 OK",
+                &json!({"id": response_id}).to_string(),
+            );
+            captured.push((headers, body));
+        }
+        captured
     });
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
@@ -957,12 +1159,18 @@ fn discord_process_falls_back_to_embed_when_image_download_fails() {
     assert!(child.wait().unwrap().success());
 
     image_server.join().unwrap();
-    let (headers, body) = webhook_server.join().unwrap();
+    let captured = webhook_server.join().unwrap();
+    assert_eq!(captured.len(), 2);
     assert_eq!(
-        header_value(&headers, "content-type"),
+        captured[0].1["content"],
+        "||[Room(qq:group/9)/Alice(1001)]||"
+    );
+    let (headers, body) = &captured[1];
+    assert_eq!(
+        header_value(headers, "content-type"),
         Some("application/json")
     );
     assert_eq!(body["embeds"], json!([{"image": {"url": image_url}}]));
     assert!(body.get("attachments").is_none());
-    assert_eq!(body["content"], "||[Room(qq:group/9)/Alice(1001)]||");
+    assert!(body.get("content").is_none());
 }

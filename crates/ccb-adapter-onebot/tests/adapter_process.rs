@@ -407,12 +407,19 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
         other => panic!("expected deliver result, got {other:?}"),
     }
 
+    let attribution = server_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(attribution["action"], "send_group_msg");
+    assert_eq!(attribution["params"]["group_id"], "123");
+    assert_eq!(
+        attribution["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)]"}}])
+    );
     let action = server_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(action["action"], "send_group_msg");
     assert_eq!(action["params"]["group_id"], "123");
     assert_eq!(
         action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hello group"}}])
+        json!([{"type": "text", "data": {"text": "hello group"}}])
     );
 
     io.send(&HostToAdapter::Shutdown);
@@ -654,6 +661,13 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
         other => panic!("expected deliver result, got {other:?}"),
     }
 
+    let attribution = action_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(attribution["action"], "send_group_msg");
+    assert_eq!(attribution["params"]["group_id"], "123");
+    assert_eq!(
+        attribution["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)]"}}])
+    );
     let action = action_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(action["action"], "send_group_msg");
     assert_eq!(action["params"]["group_id"], "123");
@@ -661,7 +675,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
         action["params"]["message"],
         json!([
             {"type": "at", "data": {"qq": "all"}},
-            {"type": "text", "data": {"text": "[(qq:group/1)/(u1)]  notice"}}
+            {"type": "text", "data": {"text": " notice"}}
         ])
     );
 
@@ -829,9 +843,15 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
     let action_one = action_rx_one.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(action_one["action"], "send_group_msg");
     assert_eq!(action_one["params"]["group_id"], "1");
+    let body_one = action_rx_one.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(body_one["action"], "send_group_msg");
+    assert_eq!(body_one["params"]["group_id"], "1");
     let action_two = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(action_two["action"], "send_group_msg");
     assert_eq!(action_two["params"]["group_id"], "2");
+    let body_two = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(body_two["action"], "send_group_msg");
+    assert_eq!(body_two["params"]["group_id"], "2");
 
     let reloaded_rooms = vec![
         AdapterRoomConfig {
@@ -904,6 +924,9 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
     let action_reloaded = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(action_reloaded["action"], "send_group_msg");
     assert_eq!(action_reloaded["params"]["group_id"], "3");
+    let body_reloaded = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(body_reloaded["action"], "send_group_msg");
+    assert_eq!(body_reloaded["params"]["group_id"], "3");
 
     io.send(&HostToAdapter::Shutdown);
     let status = io.child.wait().unwrap();

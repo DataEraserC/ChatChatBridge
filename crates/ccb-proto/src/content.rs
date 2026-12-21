@@ -18,6 +18,9 @@
 //! - `quote`：`{"type":"quote","message_id":"<来源平台消息 ID>"}`
 //! - `image`：`{"type":"image","url":"https://...", ...}`；可选 `name`、`mime`、`width`、
 //!   `height`、`size` 描述媒体。
+//! - `file`：`{"type":"file","url":"https://...","name":"..."}` 或
+//!   `{"type":"file","path":"/abs/local/path","name":"..."}`；`url` 与 `path` 二选一，
+//!   可选 `name`、`mime`、`size`。`path` 是网关/适配器同机的本地绝对路径（Agent 本地文件）。
 //! - `opaque`：`{"type":"opaque","platform":"qq","payload":{...}}`，平台私有兜底数据。
 //!
 //! 未来新增的段类型对旧适配器是 `Unknown`：消费方必须占位降级，不能让整条投递失败。
@@ -84,6 +87,78 @@ impl ImageSegment {
     }
 }
 
+/// 规范 `file` 段的文件描述：`url` 与 `path` 二选一。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSegment {
+    pub url: Option<String>,
+    pub path: Option<String>,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+}
+
+impl FileSegment {
+    /// 文件来源（http(s) URL 或本地绝对路径）。
+    pub fn source(&self) -> &str {
+        self.url
+            .as_deref()
+            .or(self.path.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// 展示/上传用文件名：优先 `name`，否则取路径或 URL 末段。
+    pub fn display_name(&self) -> String {
+        if let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_string();
+        }
+        if let Some(path) = &self.path
+            && let Some(name) = std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+        {
+            return name.to_string();
+        }
+        if let Some(url) = &self.url {
+            let without_query = url.split(['?', '#']).next().unwrap_or(url);
+            if let Some(name) = without_query
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+            {
+                return name.to_string();
+            }
+        }
+        "file".into()
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        object.insert("type".into(), Value::String("file".into()));
+        if let Some(url) = &self.url {
+            object.insert("url".into(), Value::String(url.clone()));
+        }
+        if let Some(path) = &self.path {
+            object.insert("path".into(), Value::String(path.clone()));
+        }
+        if let Some(name) = &self.name {
+            object.insert("name".into(), Value::String(name.clone()));
+        }
+        if let Some(mime) = &self.mime {
+            object.insert("mime".into(), Value::String(mime.clone()));
+        }
+        if let Some(size) = self.size {
+            object.insert("size".into(), Value::from(size));
+        }
+        Value::Object(object)
+    }
+}
+
 /// 解析后的规范段；`Unknown` 保留原始数据以便纯文本占位与转发。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentSegment {
@@ -98,6 +173,7 @@ pub enum ContentSegment {
         message_id: String,
     },
     Image(ImageSegment),
+    File(FileSegment),
     Opaque {
         platform: String,
         payload: Value,
@@ -125,6 +201,9 @@ impl ContentSegment {
             }
             ContentSegment::Quote { message_id } => format!("[引用: {message_id}]"),
             ContentSegment::Image(image) => image_placeholder(image),
+            ContentSegment::File(file) => {
+                format!("[文件: {} {}]", file.display_name(), file.source())
+            }
         }
     }
 }
@@ -164,6 +243,14 @@ pub fn parse_content(content: &Value) -> Result<ParsedContent, String> {
             segments: vec![ContentSegment::Text { text: text.clone() }],
         }),
         Value::Object(object) => {
+            if let Some(key) = object
+                .keys()
+                .find(|key| !matches!(key.as_str(), "text" | "segments"))
+            {
+                return Err(format!(
+                    "unknown content field: {key}; use text/segments with canonical segment types"
+                ));
+            }
             let text = match object.get("text") {
                 Some(Value::String(text)) => text.clone(),
                 Some(_) => return Err("content.text must be a string".into()),
@@ -221,6 +308,7 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
             message_id: string_field("message_id"),
         },
         "image" => ContentSegment::Image(parse_image_segment(object)?),
+        "file" => ContentSegment::File(parse_file_segment(object)?),
         "opaque" => ContentSegment::Opaque {
             platform: string_field("platform"),
             payload: object.get("payload").cloned().unwrap_or(Value::Null),
@@ -260,6 +348,41 @@ fn parse_image_segment(object: &serde_json::Map<String, Value>) -> Result<ImageS
         mime: optional_string("mime"),
         width: dimension("width"),
         height: dimension("height"),
+        size: object.get("size").and_then(Value::as_u64),
+    })
+}
+
+fn parse_file_segment(object: &serde_json::Map<String, Value>) -> Result<FileSegment, String> {
+    let optional_string = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let url = optional_string("url");
+    let path = optional_string("path");
+    match (&url, &path) {
+        (Some(url), None) => validate_media_url(url)?,
+        (None, Some(path)) => {
+            if !path.starts_with('/') {
+                return Err("file segment path must be an absolute local path".into());
+            }
+            if path.chars().any(|ch| ch == '\0' || ch.is_control()) {
+                return Err("file segment path contains control characters".into());
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err("file segment must have either url or path, not both".into());
+        }
+        (None, None) => return Err("file segment requires url or path".into()),
+    }
+    Ok(FileSegment {
+        url,
+        path,
+        name: optional_string("name"),
+        mime: optional_string("mime"),
         size: object.get("size").and_then(Value::as_u64),
     })
 }
@@ -359,6 +482,50 @@ mod tests {
             parse_content(&json!({"segments": [{"type": "image", "url": "ftp://x"}]})).is_err()
         );
         assert!(parse_content(&json!({"segments": [{"type": "image", "url": "  "}]})).is_err());
+        // 未知顶层字段（例如误用的 files）必须显式报错，不能静默忽略。
+        assert!(parse_content(&json!({"text": "x", "files": ["/tmp/a.txt"]})).is_err());
+    }
+
+    #[test]
+    fn parses_file_segments_by_url_or_local_path() {
+        let parsed = parse_content(&json!({"segments": [
+            {"type": "file", "path": "/tmp/ccb_test.txt", "name": "ccb_test.txt", "mime": "text/plain", "size": 12},
+            {"type": "file", "url": "https://cdn.example/a/report.pdf?x=1"}
+        ]}))
+        .unwrap();
+        let ContentSegment::File(local) = &parsed.segments[0] else {
+            panic!("expected file segment");
+        };
+        assert_eq!(local.path.as_deref(), Some("/tmp/ccb_test.txt"));
+        assert_eq!(local.display_name(), "ccb_test.txt");
+        assert_eq!(local.size, Some(12));
+        let ContentSegment::File(remote) = &parsed.segments[1] else {
+            panic!("expected file segment");
+        };
+        assert_eq!(
+            remote.url.as_deref(),
+            Some("https://cdn.example/a/report.pdf?x=1")
+        );
+        assert_eq!(remote.display_name(), "report.pdf");
+        assert_eq!(
+            render_text(&json!({"segments": [{"type": "file", "path": "/tmp/a.txt"}]})),
+            "[文件: a.txt /tmp/a.txt]"
+        );
+
+        assert!(parse_content(&json!({"segments": [{"type": "file"}]})).is_err());
+        assert!(
+            parse_content(&json!({"segments": [{"type": "file", "path": "relative/a.txt"}]}))
+                .is_err()
+        );
+        assert!(
+            parse_content(
+                &json!({"segments": [{"type": "file", "path": "/tmp/a", "url": "https://x/a"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_content(&json!({"segments": [{"type": "file", "url": "ftp://x/a"}]})).is_err()
+        );
     }
 
     #[test]

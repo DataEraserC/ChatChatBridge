@@ -1,6 +1,7 @@
 use ccb_adapter_onebot::client::{OneBotClient, parse_deliver_response};
 use ccb_adapter_onebot::event::{
-    content_from_onebot, content_to_onebot, parse_event, render_delivery, send_action_for_room,
+    attribution_text, content_from_onebot, content_to_onebot, parse_event, send_action_for_room,
+    upload_action_for_room,
 };
 use ccb_adapter_onebot::ws::{base64_encode, sha1};
 use ccb_proto::ids::{MessageId, RoomId};
@@ -76,7 +77,55 @@ fn server_read_text(stream: &mut TcpStream) -> String {
     String::from_utf8(payload).unwrap()
 }
 
+fn server_read_text_opt(stream: &mut TcpStream) -> Option<String> {
+    let mut header = [0u8; 2];
+    stream.read_exact(&mut header).ok()?;
+    let masked = header[1] & 0x80 != 0;
+    let len = match header[1] & 0x7f {
+        126 => {
+            let mut b = [0u8; 2];
+            stream.read_exact(&mut b).ok()?;
+            u16::from_be_bytes(b) as usize
+        }
+        127 => {
+            let mut b = [0u8; 8];
+            stream.read_exact(&mut b).ok()?;
+            u64::from_be_bytes(b) as usize
+        }
+        n => n as usize,
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).ok()?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).ok()?;
+    if let Some(mask) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    String::from_utf8(payload).ok()
+}
+
+fn server_send_text_opt(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+    let payload = text.as_bytes();
+    let mut frame = vec![0x81];
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)
+}
+
 /// 起一个假 OneBot WS 服务端；返回 URL 与收到的请求头/动作参数通道。
+/// 持续处理多条动作（归属消息、正文、文件上传），直到客户端断开。
 struct FakeServer {
     url: String,
     headers: mpsc::Receiver<String>,
@@ -120,15 +169,20 @@ fn fake_server(respond: impl Fn(&Value) -> Value + Send + 'static) -> FakeServer
             })
             .to_string(),
         );
-        let text = server_read_text(&mut stream);
-        let value: Value = serde_json::from_str(&text).unwrap();
-        action_tx.send(value.clone()).unwrap();
-        let mut reply = respond(&value);
-        if let Some(echo) = value.get("echo") {
-            reply["echo"] = echo.clone();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        while let Some(text) = server_read_text_opt(&mut stream) {
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                break;
+            };
+            action_tx.send(value.clone()).unwrap();
+            let mut reply = respond(&value);
+            if let Some(echo) = value.get("echo") {
+                reply["echo"] = echo.clone();
+            }
+            if server_send_text_opt(&mut stream, &reply.to_string()).is_err() {
+                break;
+            }
         }
-        server_send_text(&mut stream, &reply.to_string());
-        std::thread::sleep(Duration::from_millis(200));
     });
     FakeServer {
         url: format!("ws://127.0.0.1:{port}/"),
@@ -227,17 +281,48 @@ fn content_conversion_roundtrip() {
         {"type": "image", "data": {"url": "http://x/y.png"}}
     ]));
     assert_eq!(reply, None);
-    let segments = content_to_onebot(&content).unwrap();
-    assert_eq!(segments[0], json!({"type": "text", "data": {"text": "a"}}));
+    let converted = content_to_onebot(&content).unwrap();
     assert_eq!(
-        segments[1],
-        json!({"type": "image", "data": {"file": "http://x/y.png"}})
+        converted.segments[0],
+        json!({"type": "text", "data": {"text": "a"}})
     );
     assert_eq!(
-        content_to_onebot(&json!({"text": "hi"})).unwrap(),
+        converted.segments[1],
+        json!({"type": "image", "data": {"file": "http://x/y.png"}})
+    );
+    assert!(converted.files.is_empty());
+    let text_only = content_to_onebot(&json!({"text": "hi"})).unwrap();
+    assert_eq!(
+        text_only.segments,
         vec![json!({"type": "text", "data": {"text": "hi"}})]
     );
     assert!(content_to_onebot(&json!({})).is_err());
+
+    // 规范 file 段拆出来交给上传接口，不混在正文段中。
+    let with_file = content_to_onebot(&json!({"segments": [
+        {"type": "text", "text": "看文件"},
+        {"type": "file", "path": "/tmp/ccb_test.txt", "name": "ccb_test.txt"}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        with_file.segments,
+        vec![json!({"type": "text", "data": {"text": "看文件"}})]
+    );
+    assert_eq!(with_file.files.len(), 1);
+    assert_eq!(
+        with_file.files[0].path.as_deref(),
+        Some("/tmp/ccb_test.txt")
+    );
+
+    let (inbound, _) = content_from_onebot(&json!([
+        {"type": "file", "data": {"url": "https://cdn.example/a.txt", "name": "a.txt", "file_size": "12"}},
+        {"type": "file", "data": {"file": "/local/path"}}
+    ]));
+    assert_eq!(
+        inbound["segments"][0],
+        json!({"type": "file", "url": "https://cdn.example/a.txt", "name": "a.txt", "size": 12})
+    );
+    assert_eq!(inbound["segments"][1]["type"], "opaque");
 }
 
 #[test]
@@ -248,7 +333,7 @@ fn non_http_image_and_foreign_segments_degrade_instead_of_failing() {
     assert_eq!(content["segments"][0]["type"], "opaque");
     assert_eq!(content["segments"][0]["platform"], "qq");
     assert_eq!(
-        content_to_onebot(&content).unwrap(),
+        content_to_onebot(&content).unwrap().segments,
         vec![json!({"type": "image", "data": {"file": "base64://abc"}})]
     );
 
@@ -258,7 +343,7 @@ fn non_http_image_and_foreign_segments_degrade_instead_of_failing() {
     ]}))
     .unwrap();
     assert_eq!(
-        degraded,
+        degraded.segments,
         vec![
             json!({"type": "text", "data": {"text": "[未知消息段: video]"}}),
             json!({"type": "text", "data": {"text": "[discord 消息段: sticker]"}}),
@@ -274,16 +359,25 @@ fn send_action_maps_room_ids() {
     let (action, params) = send_action_for_room(&RoomId::new("qq:private/42")).unwrap();
     assert_eq!(action, "send_private_msg");
     assert_eq!(params["user_id"], "42");
+    let (action, params) = upload_action_for_room(&RoomId::new("qq:group/123")).unwrap();
+    assert_eq!(action, "upload_group_file");
+    assert_eq!(params["group_id"], "123");
+    let (action, params) = upload_action_for_room(&RoomId::new("qq:private/42")).unwrap();
+    assert_eq!(action, "upload_private_file");
+    assert_eq!(params["user_id"], "42");
     assert!(send_action_for_room(&RoomId::new("bad")).is_err());
     assert!(send_action_for_room(&RoomId::new("qq:channel/1")).is_err());
+    assert!(upload_action_for_room(&RoomId::new("qq:channel/1")).is_err());
 }
 
 #[test]
-fn deliver_sends_onebot_action_and_returns_native_id() {
-    let server = fake_server(|action| {
+fn deliver_sends_attribution_and_body_as_separate_actions() {
+    let counter = std::sync::atomic::AtomicI64::new(9000);
+    let server = fake_server(move |action| {
         assert_eq!(action["action"], "send_group_msg");
         assert_eq!(action["params"]["group_id"], "123");
-        json!({"status": "ok", "retcode": 0, "data": {"message_id": 9001}})
+        let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
     });
     let mut client = OneBotClient::connect(&server.url, Some("secret-token")).unwrap();
     let headers = server.headers.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -316,10 +410,170 @@ fn deliver_sends_onebot_action_and_returns_native_id() {
             native_id: "9001".into()
         }
     );
-    let action = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(
-        action["params"]["message"],
-        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)] hello group"}}])
+        attribution["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)]"}}])
+    );
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "hello group"}}])
+    );
+}
+
+#[test]
+fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
+    let path = std::env::temp_dir().join(format!("ccb-onebot-test-{}.txt", std::process::id()));
+    std::fs::write(&path, b"CCB file send test").unwrap();
+    let counter = std::sync::atomic::AtomicI64::new(100);
+    let server = fake_server(move |action| match action["action"].as_str() {
+        Some("send_group_msg") => {
+            let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
+        }
+        Some("upload_group_file") => {
+            assert_eq!(action["params"]["group_id"], "123");
+            json!({"status": "ok", "retcode": 0, "data": null})
+        }
+        other => panic!("unexpected onebot action: {other:?}"),
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-file"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"segments": [
+                    {"type": "text", "text": "看文件 "},
+                    {"type": "file", "path": path.to_string_lossy(), "name": "ccb_test.txt"}
+                ]}),
+                origin_room_name: Some("来源群".into()),
+                origin_room_avatar: None,
+                sender_name: Some("小明".into()),
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "101".into()
+        }
+    );
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        attribution["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)]"}}])
+    );
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "看文件 "}}])
+    );
+    let upload = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(upload["action"], "upload_group_file");
+    assert_eq!(upload["params"]["group_id"], "123");
+    assert_eq!(upload["params"]["file"], path.to_string_lossy().as_ref());
+    assert_eq!(upload["params"]["name"], "ccb_test.txt");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn deliver_file_only_sends_attribution_and_upload() {
+    let path = std::env::temp_dir().join(format!(
+        "ccb-onebot-test-file-only-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&path, b"only file").unwrap();
+    let server = fake_server(move |action| match action["action"].as_str() {
+        Some("send_private_msg") => {
+            json!({"status": "ok", "retcode": 0, "data": {"message_id": 7}})
+        }
+        Some("upload_private_file") => {
+            assert_eq!(action["params"]["user_id"], "42");
+            json!({"status": "ok", "retcode": 0, "data": null})
+        }
+        other => panic!("unexpected onebot action: {other:?}"),
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-file-only"),
+                target_room_id: RoomId::new("qq:private/42"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"segments": [
+                    {"type": "file", "path": path.to_string_lossy(), "name": "only.txt"}
+                ]}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "7".into()
+        }
+    );
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        attribution["action"],
+        "send_group_msg".replace("group", "private")
+    );
+    let upload = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(upload["action"], "upload_private_file");
+    assert_eq!(upload["params"]["user_id"], "42");
+    assert_eq!(upload["params"]["name"], "only.txt");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn deliver_missing_file_fails_without_sending_anything() {
+    let server = fake_server(|_| json!({"status": "ok", "retcode": 0, "data": {"message_id": 1}}));
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-missing"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({"segments": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "file", "path": "/tmp/ccb-definitely-missing-file-xyz"}
+                ]}),
+                origin_room_name: None,
+                origin_room_avatar: None,
+                sender_name: None,
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        DeliverOutcome::Failed {
+            retryable: false,
+            ..
+        }
+    ));
+    assert!(
+        server
+            .actions
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
     );
 }
 
@@ -357,68 +611,38 @@ fn pushed_event_is_queued_and_readable() {
 }
 
 #[test]
-fn render_delivery_attributes_source_without_losing_segments() {
+fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
     let request = DeliverRequest {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:group/2"),
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
-        content: json!({
-            "text": "hi",
-            "segments": [
-                {"type": "quote", "message_id": "9"},
-                {"type": "text", "text": "hi"}
-            ]
-        }),
+        content: json!({"text": "hi"}),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
     };
-    assert_eq!(
-        render_delivery(&request).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[(qq:group/1)/(u1)] hi"}}),
-        ]
-    );
+    assert_eq!(attribution_text(&request), "[(qq:group/1)/(u1)]");
 
     let named = DeliverRequest {
         origin_room_name: Some("来源群".into()),
         sender_name: Some("小明".into()),
         ..request.clone()
     };
-    assert_eq!(
-        render_delivery(&named).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hi"}}),
-        ]
-    );
+    assert_eq!(attribution_text(&named), "[来源群(qq:group/1)/小明(u1)]");
 
     let room_only = DeliverRequest {
         origin_room_name: Some("来源群".into()),
         ..request.clone()
     };
-    assert_eq!(
-        render_delivery(&room_only).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/(u1)] hi"}}),
-        ]
-    );
+    assert_eq!(attribution_text(&room_only), "[来源群(qq:group/1)/(u1)]");
     let sender_only = DeliverRequest {
         sender_name: Some("小明".into()),
         ..request.clone()
     };
-    assert_eq!(
-        render_delivery(&sender_only).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[(qq:group/1)/小明(u1)] hi"}}),
-        ]
-    );
+    assert_eq!(attribution_text(&sender_only), "[(qq:group/1)/小明(u1)]");
 
     let merged = DeliverRequest {
         merged_room_ids: vec![
@@ -428,34 +652,26 @@ fn render_delivery_attributes_source_without_losing_segments() {
         ..named.clone()
     };
     assert_eq!(
-        render_delivery(&merged).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)]@M1,M2 hi"}}),
-        ]
+        attribution_text(&merged),
+        "[来源群(qq:group/1)/小明(u1)]@M1,M2"
     );
     let single_merged = DeliverRequest {
         merged_room_ids: vec![ccb_proto::ids::MergedRoomId::new("M1")],
         ..named
     };
     assert_eq!(
-        render_delivery(&single_merged).unwrap(),
-        vec![
-            json!({"type": "reply", "data": {"id": "9"}}),
-            json!({"type": "text", "data": {"text": "[来源群(qq:group/1)/小明(u1)] hi"}}),
-        ]
+        attribution_text(&single_merged),
+        "[来源群(qq:group/1)/小明(u1)]"
     );
 
-    let image_only = DeliverRequest {
-        content: json!({"segments": [{"type": "image", "url": "http://x/y.png"}]}),
-        ..request
-    };
+    // 来源归属不再拼进正文段。
+    let image_only = content_to_onebot(&json!({
+        "segments": [{"type": "image", "url": "http://x/y.png"}]
+    }))
+    .unwrap();
     assert_eq!(
-        render_delivery(&image_only).unwrap(),
-        vec![
-            json!({"type": "text", "data": {"text": "[(qq:group/1)/(u1)] "}}),
-            json!({"type": "image", "data": {"file": "http://x/y.png"}}),
-        ]
+        image_only.segments,
+        vec![json!({"type": "image", "data": {"file": "http://x/y.png"}})]
     );
 }
 

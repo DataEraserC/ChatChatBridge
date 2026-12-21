@@ -50,10 +50,14 @@
 消息引用对应快照 ID，投递时按该消息对应的历史快照组装请求（`origin_room_name`、
 `sender_name`），并把 `origin_room_avatar`、`sender_avatar` 展开为 `AvatarRepresentation`
 表示集合（`Blob { hash, media_type }` 或 `PublicUrl { url }`），不按时间反查最新资料，
-也不要求消费方理解来源平台。适配器按
-`[房间名(room_id)/发送者名(sender_id)] 内容` 呈现来源归属；名称缺失时该侧只显示 `(完整 ID)`，
-不出现空括号。一次投递同时属于多个 MergedRoom 时（来源房间与目标房间共同属于多个）在归属后
-追加 `@M1,M2`（按 ID 排序），只属于一个时不显示。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
+也不要求消费方理解来源平台。来源归属与消息本体分离：适配器先单独发送一条归属消息，再发送
+正文/附件消息，不把归属拼进正文。归属文本由 `ccb_proto::port::attribution_text` 统一生成：
+`[房间名(room_id)/发送者名(sender_id)]`，名称缺失时该侧只显示 `(完整 ID)`，
+不出现空括号；一次投递同时属于多个 MergedRoom 时（来源房间与目标房间共同属于多个）在归属后
+追加 `@M1,M2`（按 ID 排序），只属于一个时不显示。归属发送失败时不再发送正文/附件。
+平台差异只在适配器内部处理：Discord 给归属消息加 spoiler 遮罩，并支持把文字与附件放在同一条
+正文消息；OneBot 不支持文字与文件混发，拆成归属消息、正文消息与逐个文件上传动作。
+新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
 重新编译 `ccb-gateway`。
 
 所有适配器的连接与房间配置统一登记在网关配置的 `[[adapter_connections]]` /
@@ -139,7 +143,14 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `text` 用于 `content.text` 查询与纯文本消费者，`segments` 保持原顺序与结构语义。
 - 规范段：`text`、`at`（`target` / `all`）、`quote`（`message_id`）、
   `image`（`url`，可选 `name` / `mime` / `width` / `height` / `size`）、
+  `file`（`url` 与 `path` 二选一，可选 `name` / `mime` / `size`）、
   `opaque`（`platform` + `payload`，平台私有兜底）。
+- 内容对象只接受上述顶层字段（`text` / `segments`），未知顶层字段（例如旧误用的 `files`）
+  会解析失败；`ccb:send` 在调用工具时即校验内容，不合法直接返回参数错误。
+- 文件媒体契约：`file.url` 必须是 http(s) 地址；`file.path` 必须是适配器本机可读的绝对路径；
+  消费适配器必须自己读取或下载字节并以目标平台方式上传为附件（不能只把路径当文本发送），
+  上传失败或文件不可读时降级为链接/不可用占位，不影响整条投递结果；`name` 缺省时用文件名
+  或路径末段，`mime` 缺省时按二进制流处理。
 - 未来新增的段类型对旧适配器是未知段：消费方必须降级为占位文本
   （如 `[未知消息段: video]`），不能让整条投递失败；`opaque` 只在来源平台适配器还原，
   其他适配器同样占位降级（如 `[qq 消息段: face]`）。
@@ -155,9 +166,9 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 
 | 适配器 | 入站 | 出站 |
 | --- | --- | --- |
-| OneBot | `text` / `at` / `reply`→`quote` / `image`（仅 http(s) URL，否则 `opaque`）；其他段保留为 `opaque(qq)` | 规范段 → OneBot 消息段；`opaque(qq)` 原样还原，其他平台的 `opaque` 与未知段降级为文本占位 |
-| Discord | 文本 + `attachments` 中的图片附件 → `text` + `image` 段（非图片附件忽略） | 文本/提及/未知段占位进入 `content`；图片段最多 10 张，逐张下载后以 multipart `files[n]` 附件上传（单张 ≤ 8 MiB、合计 ≤ 24 MiB），下载失败或超限的保留为 `embeds[].image.url` 兜底 |
-| ACP Agent | — | `render_text` 作为投递正文，图片以 `[图片: url]` 告知 Agent |
+| OneBot | `text` / `at` / `reply`→`quote` / `image`（仅 http(s) URL，否则 `opaque`）；`file`（仅 http(s) URL，否则 `opaque(qq)`）；其他段保留为 `opaque(qq)` | 先发独立归属消息（普通文本）；再发正文消息（纯文字/提及，不含归属，也不混文件）；`file` 段逐个以 `upload_group_file` / `upload_private_file` 上传；`opaque(qq)` 原样还原，其他平台的 `opaque` 与未知段降级为文本占位 |
+| Discord | 文本 + `attachments`：图片 → `image` 段、非图片附件 → `file` 段；忽略无 http(s) URL 的附件 | 先发独立归属消息（`||...||` spoiler）；正文消息合并文字/提及与图片、文件附件（multipart `files[n]`，合计 ≤ 24 MiB、单文件 ≤ 8 MiB），图片下载失败回落 `embeds[].image.url`，文件不可读/下载失败回落正文链接占位 |
+| ACP Agent | — | `render_text` 作为投递正文，图片以 `[图片: url]` 告知 Agent，文件以 `[文件: 名称 来源]` 告知 Agent |
 
 ### 运行期热更新
 
@@ -313,6 +324,12 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   适配器进程。`mention_all_only` 只允许规范内容含 `@全体` 段
   （`{"type":"at","all":true}`，或 `target` 为 `all`）的消息；其余消息在建立连接/发送前
   直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
+  出站按平台能力拆分发送，统一先发独立归属文本消息：若有非文件段再发一条正文消息；
+  `file` 段逐个上传为文件消息（`upload_group_file` / `upload_private_file`，群聊/私聊按目标
+  房间类型选择）。文件先全部准备（本地路径校验可读，URL 用 30s 超时下载且 ≤ 50 MiB，
+  临时文件在投递结束后清理），任一文件准备失败则整次投递返回不可重试失败且不发送任何动作，
+  不会只发文字却报告成功。返回 `native_id` 优先取正文消息 ID，纯文件/纯归属时取对应动作 ID。
+  入站非图片附件若为 http(s) URL 映射为规范 `file` 段。
 - ACP Agent 适配器：`ccb-adapter-agent-acp` 优先读取网关注入的
   `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 对应数据库配置（每个 Agent 一条连接与一个
   房间）；未登记时回落独立运行 `--config <agent-acp.toml>`，模板见
@@ -350,26 +367,28 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `--avatar-preference blob` / 连接 `settings.avatar_preference = "blob"`。
   R2 侧需先创建 bucket、启用公共访问（Public Development URL 或自定义域绑定）并创建仅限
   该 bucket 的 Object Read & Write API token；这些值只放本地 600 配置文件或环境变量。
-  出站把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
-  字符与 `@#:\`` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde` 时回退 `speaker`
-  ID，截断到 Discord 的 80 字符上限，因此每条消息可独立昵称）；`content` 为 `内容
-  \n||[房间名(room_id)/发送者名(sender_id)]||`，来源归属另起一行放在末尾并用剧透隐藏（内部 `|` 替换为
-  全角 `｜`；多个共同 MergedRoom 时归属后加 `@M1,M2`），总长截断到 2000 字符且不截断归属；
+  出站把每次 `DeliverRequest` 拆成两条独立 Webhook 消息，均使用发送者展示名作为 `username`
+  （去掉控制/格式字符与 `@#:\` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde`
+  时回退 `speaker` ID，截断到 80 字符）并按偏好带 `avatar_url`：先发归属消息，`content`
+  仅为 `||[房间名(room_id)/发送者名(sender_id)]||`（内部 `|` 替换为全角 `｜`；多个共同
+  MergedRoom 时归属后加 `@M1,M2`）；再发正文消息，`content` 为去除了来源归属的正文/提及/
+  未知段占位（总长截断到 2000 字符，空正文不写 `content` 字段），文字与附件合并在同一条
+  Webhook 请求里。规范 `image` / `file` 段最多合计 10 个：适配器自行下载图片或读取/下载
+  文件字节后以 multipart `files[n]` 附件上传（`payload_json` 中登记 `attachments`；单文件
+  ≤ 8 MiB、合计 ≤ 24 MiB），图片失败或超限回落 `embeds[].image.url`，文件失败回落正文
+  `[文件: 名称](url)` 或 `[文件不可用: 名称]`。归属发送成功后再发正文，`native_id` 取正文
+  消息 ID（无正文时取归属消息 ID）；归属发送失败则直接返回失败且不发正文。
   头像按偏好消费 `sender_avatar` 表示集合：`public_url` 直接使用；`blob` 在配置模板时按
   占位符 `{sender_id}`、`{avatar_hash}`、`{avatar_media_type}` 生成 `avatar_url`（需指向
   可公网访问的头像地址），否则在启用 R2 时向网关 `FetchAvatar` 取字节并上传后补充
-  R2 的 `avatar_url`。发送请求带 `?wait=true`，
-  返回消息 `id` 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试
-  `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间没有配置 Webhook
-  时返回 `Skipped`。文本/提及段与未知段占位进入 `content`，规范 `image` 段最多 10 张：
-  适配器自行下载图片字节后以 Webhook multipart `files[n]` 附件上传（`payload_json` 中登记
-  `attachments`），下载失败或超过大小上限的图片回落到 `embeds[].image.url`；房间需同时在
-  `[[rooms]]` 与 mergedroom 中登记，参考 `deploy/gateway.example.toml` 的注释示例。
-  入站上报已注册房间的 `MESSAGE_CREATE` 文本消息与图片附件（映射为规范 `text`/`image` 段，
-  非图片附件忽略），忽略 Bot/Webhook 自身消息、无文本且无图片的内容与未注册
-  频道；启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者资料缓存头像并上报发送者
-  昵称（`global_name` 优先，其次 `username`）。需要 Bot 在 Developer Portal 开启
-  `MESSAGE_CONTENT` intent 并已加入目标 guild。
+  R2 的 `avatar_url`。发送请求带 `?wait=true`，返回消息 `id` 作为 `native_id`；
+  HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试 `failed`，传输错误或成功响应
+  缺 `id` 记为 `unknown`（不自动重试）；目标房间没有配置 Webhook 时返回 `Skipped`。
+  入站上报已注册房间的 `MESSAGE_CREATE` 文本消息与附件：图片附件映射为规范 `image` 段，
+  非图片附件（http(s) URL）映射为规范 `file` 段，整体忽略 Bot/Webhook 自身消息、无文本且
+  无有效附件的内容与未注册频道；启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者
+  资料缓存头像并上报发送者昵称（`global_name` 优先，其次 `username`）。需要 Bot 在 Developer
+  Portal 开启 `MESSAGE_CONTENT` intent 并已加入目标 guild。
 
 ### 配置 `[[plugins]]`
 
@@ -458,6 +477,10 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `status`（`active`/`broken`）、`error`、`session_mode` 与 `config_options`（JSON）：
   - 首次投递且没有会话记录时，适配器调用 `session/new` 并把返回的 `sessionId` 写入记录；
     之后进程重启或重连时，若已有 `session_id`，适配器调用 `session/load` 续接同一会话。
+  - `session/prompt` 前若检测到 ACP 连接已关闭（例如空闲约 10 分钟后 `doubao acp serve`
+    子进程退出），适配器丢弃旧连接、按已有 `session_id` 重新初始化并 `session/load` 续接后
+    重试该次 prompt；prompt 返回 `connection closed` 时同样重连并重试一次，仍失败才把投递
+    标记为失败；其他 RPC 错误不重试。
   - 若 Agent 未声明 `agentCapabilities.loadSession = true`，或 `session/load` 返回明确 RPC
     错误（会话不存在/不可恢复），适配器会把记录标为 `broken` 并显式报错，保持原
     `session_id` 不再投递，不会静默新建会话。确认需要重开时，删除该 `room_id` 的记录后

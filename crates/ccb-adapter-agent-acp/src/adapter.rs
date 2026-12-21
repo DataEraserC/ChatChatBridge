@@ -455,6 +455,14 @@ impl WorkerState {
         }
     }
 
+    fn prompt_once(&mut self, text: &str) -> Result<String, AcpError> {
+        let session_id = self.session_id.clone().unwrap_or_default();
+        match self.connection.as_mut() {
+            Some(connection) => connection.prompt(&session_id, text, self.config.prompt_timeout),
+            None => Err(AcpError::Closed),
+        }
+    }
+
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
@@ -462,15 +470,45 @@ impl WorkerState {
         if text.is_empty() {
             return Ok("empty".into());
         }
-        let session_id = self.session_id.clone().unwrap_or_default();
-        let result = match self.connection.as_mut() {
-            Some(connection) => connection.prompt(&session_id, &text, self.config.prompt_timeout),
-            None => Err(AcpError::Closed),
-        };
-        match result {
+        // 空闲期间 agent 可能已退出并关闭连接：先主动探测一次，必要时立即重连并恢复会话。
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(AcpConnection::is_closed)
+        {
+            (self.log)(&format!(
+                "acp connection closed before prompt for {}; reconnecting",
+                self.config.room_id
+            ));
+            self.drop_connection();
+            self.ensure_session()?;
+            self.reconcile_or_drop()?;
+        }
+        match self.prompt_once(&text) {
             Ok(stop_reason) => {
                 self.reconcile_or_drop()?;
                 Ok(stop_reason)
+            }
+            Err(AcpError::Closed) => {
+                // 空闲期间 ACP agent 进程/连接可能已关闭：丢弃旧连接，重新拉起连接并用
+                // session/load 恢复同一会话后重试一次，避免把这次投递直接判失败。
+                (self.log)(&format!(
+                    "acp connection closed before prompt for {}; reconnecting and retrying",
+                    self.config.room_id
+                ));
+                self.drop_connection();
+                self.ensure_session()?;
+                self.reconcile_or_drop()?;
+                match self.prompt_once(&text) {
+                    Ok(stop_reason) => {
+                        self.reconcile_or_drop()?;
+                        Ok(stop_reason)
+                    }
+                    Err(error) => {
+                        self.drop_connection();
+                        Err(error)
+                    }
+                }
             }
             Err(error) => {
                 self.drop_connection();

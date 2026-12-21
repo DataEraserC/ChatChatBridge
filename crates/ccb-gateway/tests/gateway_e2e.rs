@@ -385,7 +385,30 @@ authority = "official.permission"
         action["params"]["message"],
         json!([{
             "type": "text",
-            "data": {"text": "[Agent Room(agent:doubao/room-1)/Doubao(doubao)] hello agent"}
+            "data": {"text": "[Agent Room(agent:doubao/room-1)/Doubao(doubao)]"}
+        }])
+    );
+    let body_action = loop {
+        gateway.tick(Duration::from_millis(20)).unwrap();
+        match server.actions.try_recv() {
+            Ok(action) => break action,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!("fake onebot closed without body action")
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for onebot body action"
+        );
+    };
+    assert_eq!(body_action["action"], "send_group_msg");
+    assert_eq!(body_action["params"]["group_id"], "9001");
+    assert_eq!(
+        body_action["params"]["message"],
+        json!([{
+            "type": "text",
+            "data": {"text": "hello agent"}
         }])
     );
     let capture = std::fs::read_to_string(&plugin_capture).unwrap();
@@ -1323,9 +1346,32 @@ deliver_timeout_secs = 5
     assert_eq!(action["params"]["group_id"], "200");
     assert_eq!(
         action["params"]["message"],
+        json!([{
+            "type": "text",
+            "data": {"text": "[Group 100(qq:group/100)/Alice Card(456)]"}
+        }])
+    );
+    let body_action = loop {
+        gateway.tick(Duration::from_millis(20)).unwrap();
+        match server.actions.try_recv() {
+            Ok(action) => break action,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!("fake onebot closed without body action")
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for @all body delivery action"
+        );
+    };
+    assert_eq!(body_action["action"], "send_group_msg");
+    assert_eq!(body_action["params"]["group_id"], "200");
+    assert_eq!(
+        body_action["params"]["message"],
         json!([
             {"type": "at", "data": {"qq": "all"}},
-            {"type": "text", "data": {"text": "[Group 100(qq:group/100)/Alice Card(456)]  notice"}}
+            {"type": "text", "data": {"text": " notice"}}
         ])
     );
 

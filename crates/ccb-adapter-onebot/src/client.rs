@@ -1,12 +1,20 @@
-use crate::event::{render_delivery, send_action_for_room};
+use crate::event::{
+    attribution_text, content_to_onebot, send_action_for_room, upload_action_for_room,
+};
 use crate::ws::{WsClient, WsError};
+use ccb_proto::content::FileSegment;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+const FILE_USER_AGENT: &str = "Mozilla/5.0 (compatible; ccb-onebot/0.1)";
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -109,36 +117,215 @@ impl OneBotClient {
         self.ws.is_closed()
     }
 
+    /// 一次投递拆成多条 OneBot 动作：
+    /// 1) 来源归属文本单独发一条（各平台统一，不混入正文）；
+    /// 2) 正文（文本/图片等非文件段）单独发一条——OneBot 不支持文字与文件混发；
+    /// 3) 每个文件通过 `upload_group_file` / `upload_private_file` 单独上传。
     pub fn deliver(
         &mut self,
         request: DeliverRequest,
         timeout: Duration,
     ) -> Result<DeliverOutcome, PortError> {
-        let (action, mut params) =
-            send_action_for_room(&request.target_room_id).map_err(|m| PortError {
+        let (send_action, send_base) =
+            send_action_for_room(&request.target_room_id).map_err(|message| PortError {
                 code: ErrorCode::InvalidArgument,
-                message: m,
+                message,
                 retryable: false,
             })?;
-        let message = render_delivery(&request).map_err(|m| PortError {
+        let (upload_action, upload_base) = upload_action_for_room(&request.target_room_id)
+            .map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
+        let parsed = content_to_onebot(&request.content).map_err(|message| PortError {
             code: ErrorCode::InvalidArgument,
-            message: m,
+            message,
             retryable: false,
         })?;
-        if let Some(object) = params.as_object_mut() {
-            object.insert("message".into(), Value::Array(message));
+        // 先准备好全部文件（校验本地路径或下载 URL），失败时不发送任何消息。
+        let mut prepared = Vec::new();
+        for (index, file) in parsed.files.iter().enumerate() {
+            match prepare_file(file, index) {
+                Ok(item) => prepared.push(item),
+                Err(error) => {
+                    return Ok(DeliverOutcome::Failed {
+                        error,
+                        retryable: false,
+                    });
+                }
+            }
         }
-        match self.call_raw(action, params, timeout) {
+
+        let attribution = attribution_text(&request);
+        let attribution_outcome = self.call_outcome(
+            send_action,
+            &with_message(
+                &send_base,
+                vec![json!({"type": "text", "data": {"text": attribution}})],
+            ),
+            timeout,
+        )?;
+        let attribution_id = match attribution_outcome {
+            DeliverOutcome::Sent { native_id } => native_id,
+            other => return Ok(other),
+        };
+
+        let mut body_id = None;
+        if !parsed.segments.is_empty() {
+            let params = with_message(&send_base, parsed.segments);
+            match self.call_outcome(send_action, &params, timeout)? {
+                DeliverOutcome::Sent { native_id } => body_id = Some(native_id),
+                other => return Ok(other),
+            }
+        }
+
+        for file in &prepared {
+            let mut params = upload_base.clone();
+            if let Some(object) = params.as_object_mut() {
+                object.insert(
+                    "file".into(),
+                    Value::String(file.path.to_string_lossy().into_owned()),
+                );
+                object.insert("name".into(), Value::String(file.name.clone()));
+            }
+            match self.call_outcome(upload_action, &params, timeout)? {
+                DeliverOutcome::Sent { .. } => {}
+                other => return Ok(other),
+            }
+        }
+
+        Ok(DeliverOutcome::Sent {
+            native_id: body_id.unwrap_or(attribution_id),
+        })
+    }
+
+    fn call_outcome(
+        &mut self,
+        action: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<DeliverOutcome, PortError> {
+        match self.call_raw(action, params.clone(), timeout) {
             Ok(response) => Ok(parse_deliver_response(&response)),
             Err(ClientError::Timeout) => Ok(DeliverOutcome::Unknown {
-                error: Some("onebot send timed out; delivery may still have happened".into()),
+                error: Some(format!(
+                    "onebot {action} timed out; delivery may be partially sent"
+                )),
             }),
             Err(error) => Err(PortError {
                 code: ErrorCode::Internal,
-                message: error.to_string(),
+                message: format!("onebot {action} failed: {error}"),
                 retryable: true,
             }),
         }
+    }
+}
+
+fn with_message(base: &Value, message: Vec<Value>) -> Value {
+    let mut params = base.clone();
+    if let Some(object) = params.as_object_mut() {
+        object.insert("message".into(), Value::Array(message));
+    }
+    params
+}
+
+struct PreparedFile {
+    path: PathBuf,
+    name: String,
+    temporary: bool,
+}
+
+impl Drop for PreparedFile {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn prepare_file(file: &FileSegment, index: usize) -> Result<PreparedFile, String> {
+    let name = sanitize_upload_name(&file.display_name());
+    if let Some(path) = &file.path {
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| format!("file {} unavailable: {error}", file.display_name()))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "file {} is not a regular file",
+                file.display_name()
+            ));
+        }
+        std::fs::File::open(path)
+            .map_err(|error| format!("file {} unreadable: {error}", file.display_name()))?;
+        return Ok(PreparedFile {
+            path: PathBuf::from(path),
+            name,
+            temporary: false,
+        });
+    }
+    let Some(url) = &file.url else {
+        return Err(format!("file {} missing url or path", file.display_name()));
+    };
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", FILE_USER_AGENT)
+        .call()
+        .map_err(|error| format!("download file {}: {error}", file.display_name()))?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "download file {}: HTTP {status}",
+            file.display_name()
+        ));
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_FILE_BYTES as u64 + 1)
+        .read_to_vec()
+        .map_err(|error| format!("download file {}: {error}", file.display_name()))?;
+    if bytes.is_empty() {
+        return Err(format!("download file {}: empty body", file.display_name()));
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "file {} exceeds {} bytes",
+            file.display_name(),
+            MAX_FILE_BYTES
+        ));
+    }
+    let path = std::env::temp_dir().join(format!(
+        "ccb-onebot-{}-{}-{}.upload",
+        std::process::id(),
+        TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed),
+        index
+    ));
+    std::fs::write(&path, &bytes)
+        .map_err(|error| format!("stage file {}: {error}", file.display_name()))?;
+    Ok(PreparedFile {
+        path,
+        name,
+        temporary: true,
+    })
+}
+
+fn sanitize_upload_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | '"'))
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "file".into()
+    } else {
+        cleaned.to_string()
     }
 }
 

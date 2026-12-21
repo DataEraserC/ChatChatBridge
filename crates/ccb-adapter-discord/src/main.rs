@@ -35,6 +35,7 @@ const R2_SECRET_ACCESS_KEY_ENV: &str = "CCB_DISCORD_R2_SECRET_ACCESS_KEY";
 const CONTENT_LIMIT: usize = 2000;
 const MAX_IMAGES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
 const IMAGE_USER_AGENT: &str = "Mozilla/5.0 (compatible; ccb-discord/0.1)";
 const USERNAME_LIMIT: usize = 80;
@@ -721,20 +722,26 @@ impl Inbound {
                     .filter(|name| !name.is_empty());
                 let is_image = content_type.starts_with("image/")
                     || (content_type.is_empty() && filename.is_some_and(is_image_filename));
-                if !is_image {
-                    continue;
-                }
-                let mut segment = json!({"type": "image", "url": url});
+                let mut segment = if is_image {
+                    json!({"type": "image", "url": url})
+                } else {
+                    json!({"type": "file", "url": url})
+                };
                 if let Some(name) = filename {
                     segment["name"] = json!(name);
                 }
                 if !content_type.is_empty() {
                     segment["mime"] = json!(content_type);
                 }
-                for field in ["width", "height", "size"] {
-                    if let Some(value) = attachment.get(field).and_then(Value::as_u64) {
-                        segment[field] = json!(value);
+                if is_image {
+                    for field in ["width", "height"] {
+                        if let Some(value) = attachment.get(field).and_then(Value::as_u64) {
+                            segment[field] = json!(value);
+                        }
                     }
+                }
+                if let Some(value) = attachment.get("size").and_then(Value::as_u64) {
+                    segment["size"] = json!(value);
                 }
                 segments.push(segment);
             }
@@ -776,60 +783,61 @@ impl Inbound {
     }
 }
 
-/// 测试用的 Webhook JSON 构造：不下载图片，图片段全部按原 URL 进 embeds（下载失败时的兜底形态）。
+/// 测试用：不下载附件；图片按 URL 兜底进 embeds，文件按文本链接兜底。
 #[cfg(test)]
-fn webhook_payload(
+fn webhook_payloads(
     request: &DeliverRequest,
     avatar_url_template: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(Value, Value), String> {
     let rendered = render_content(&request.content)?;
     let url = templated_avatar_url(avatar_url_template, request);
-    let embed_urls: Vec<String> = rendered
-        .images
-        .iter()
-        .map(|image| image.url.clone())
-        .collect();
-    Ok(webhook_payload_json(
-        request,
-        url.as_deref(),
-        &rendered,
-        &embed_urls,
-        &[],
+    let mut embed_urls = Vec::new();
+    let mut notes = Vec::new();
+    for item in &rendered.media {
+        match item {
+            MediaSegment::Image(image) => embed_urls.push(image.url.clone()),
+            MediaSegment::File(file) => notes.push(file_fallback_note(file)),
+        }
+    }
+    let body_text = body_text_with_notes(&rendered, &notes);
+    Ok((
+        attribution_payload(request, url.as_deref()),
+        body_payload(request, url.as_deref(), &body_text, &embed_urls, &[]),
     ))
 }
 
-fn webhook_payload_json(
-    request: &DeliverRequest,
-    avatar_url: Option<&str>,
-    rendered: &RenderedContent,
-    embed_urls: &[String],
-    attachments: &[DownloadedImage],
-) -> Value {
-    let room = display_side(
-        request.origin_room_name.as_deref(),
-        request.origin_room_id.as_str(),
-    );
-    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
-    // 来源归属另起一行并做成剧透；可见位置留给发送者昵称与头像。
-    let attribution = spoiler(&format!(
-        "[{room}/{sender}]{}",
-        merged_suffix(&request.merged_room_ids)
-    ));
-    let budget = CONTENT_LIMIT.saturating_sub(attribution.chars().count() + 1);
-    let body = truncate_chars(rendered.text.trim_end(), budget);
-    let content = if body.is_empty() {
-        attribution
-    } else {
-        format!("{body}\n{attribution}")
-    };
+fn attribution_payload(request: &DeliverRequest, avatar_url: Option<&str>) -> Value {
     let name = sanitize_username(
         request.sender_name.as_deref().unwrap_or_default(),
         &request.speaker,
     );
     let mut payload = json!({
         "username": name,
-        "content": truncate_chars(&content, CONTENT_LIMIT),
+        // 归属独立成一条消息；Discord 保持 spoiler 遮罩。
+        "content": spoiler(&ccb_proto::port::attribution_text(request)),
     });
+    if let Some(url) = avatar_url.map(str::trim).filter(|url| !url.is_empty()) {
+        payload["avatar_url"] = json!(url);
+    }
+    payload
+}
+
+fn body_payload(
+    request: &DeliverRequest,
+    avatar_url: Option<&str>,
+    body_text: &str,
+    embed_urls: &[String],
+    attachments: &[DownloadedAttachment],
+) -> Value {
+    let name = sanitize_username(
+        request.sender_name.as_deref().unwrap_or_default(),
+        &request.speaker,
+    );
+    let body = truncate_chars(body_text.trim_end(), CONTENT_LIMIT);
+    let mut payload = json!({"username": name});
+    if !body.is_empty() {
+        payload["content"] = json!(body);
+    }
     if let Some(url) = avatar_url.map(str::trim).filter(|url| !url.is_empty()) {
         payload["avatar_url"] = json!(url);
     }
@@ -854,16 +862,43 @@ fn webhook_payload_json(
     payload
 }
 
+fn body_text_with_notes(rendered: &RenderedContent, notes: &[String]) -> String {
+    let mut text = rendered.text.clone();
+    if !notes.is_empty() {
+        let trimmed_len = text.trim_end().len();
+        text.truncate(trimmed_len);
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&notes.join("\n"));
+    }
+    text
+}
+
+fn file_fallback_note(file: &ccb_proto::content::FileSegment) -> String {
+    let name = file.display_name();
+    match file.url.as_deref() {
+        Some(url) => format!("[文件: {name}]({url})"),
+        None => format!("[文件不可用: {name}]"),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MediaSegment {
+    Image(ccb_proto::content::ImageSegment),
+    File(ccb_proto::content::FileSegment),
+}
+
 struct RenderedContent {
     text: String,
-    images: Vec<ccb_proto::content::ImageSegment>,
+    media: Vec<MediaSegment>,
 }
 
 fn render_content(content: &Value) -> Result<RenderedContent, String> {
     use ccb_proto::content::ContentSegment;
     let parsed = ccb_proto::content::parse_content(content)?;
     let mut text = String::new();
-    let mut images = Vec::new();
+    let mut media = Vec::new();
     for segment in parsed.segments {
         match segment {
             ContentSegment::Text { text: part } => text.push_str(&part),
@@ -877,45 +912,78 @@ fn render_content(content: &Value) -> Result<RenderedContent, String> {
             }
             ContentSegment::Quote { .. } => {}
             ContentSegment::Image(image) => {
-                if images.len() < MAX_IMAGES {
-                    images.push(image);
+                if media.len() < MAX_IMAGES {
+                    media.push(MediaSegment::Image(image));
+                }
+            }
+            ContentSegment::File(file) => {
+                if media.len() < MAX_IMAGES {
+                    media.push(MediaSegment::File(file));
                 }
             }
             other => text.push_str(&other.placeholder_text()),
         }
     }
-    Ok(RenderedContent { text, images })
+    Ok(RenderedContent { text, media })
 }
 
 #[derive(Debug, Clone)]
-struct DownloadedImage {
+struct DownloadedAttachment {
     filename: String,
     mime: String,
     bytes: Vec<u8>,
 }
 
-/// 按规范媒体契约自己下载图片字节；下载失败或超限的图片返回原 URL 兜底。
-fn download_images(
-    agent: &ureq::Agent,
-    images: &[ccb_proto::content::ImageSegment],
-) -> (Vec<DownloadedImage>, Vec<String>) {
-    let mut attachments = Vec::new();
-    let mut embed_urls = Vec::new();
+struct PreparedMedia {
+    attachments: Vec<DownloadedAttachment>,
+    embed_urls: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// 按规范媒体契约取回附件字节：图片/文件均自己读取或下载后作为 multipart 附件上传。
+/// 失败时图片回落为 embed URL，文件回落为文本链接占位，不影响整条投递。
+fn prepare_media(agent: &ureq::Agent, media: &[MediaSegment]) -> PreparedMedia {
+    let mut prepared = PreparedMedia {
+        attachments: Vec::new(),
+        embed_urls: Vec::new(),
+        notes: Vec::new(),
+    };
     let mut total_bytes = 0usize;
-    for (index, image) in images.iter().enumerate() {
-        let Some(downloaded) = download_image(agent, &image.url, index, image.name.as_deref())
-        else {
-            embed_urls.push(image.url.clone());
-            continue;
+    for (index, item) in media.iter().enumerate() {
+        let (attachment, fallback) = match item {
+            MediaSegment::Image(image) => {
+                match download_image(agent, &image.url, index, image.name.as_deref()) {
+                    Some(attachment) => (attachment, Fallback::Embed(image.url.clone())),
+                    None => {
+                        prepared.embed_urls.push(image.url.clone());
+                        continue;
+                    }
+                }
+            }
+            MediaSegment::File(file) => match load_file(agent, file, index) {
+                Some(attachment) => (attachment, Fallback::Note(file_fallback_note(file))),
+                None => {
+                    prepared.notes.push(file_fallback_note(file));
+                    continue;
+                }
+            },
         };
-        if total_bytes + downloaded.bytes.len() > MAX_IMAGE_TOTAL_BYTES {
-            embed_urls.push(image.url.clone());
+        if total_bytes + attachment.bytes.len() > MAX_IMAGE_TOTAL_BYTES {
+            match fallback {
+                Fallback::Embed(url) => prepared.embed_urls.push(url),
+                Fallback::Note(note) => prepared.notes.push(note),
+            }
             continue;
         }
-        total_bytes += downloaded.bytes.len();
-        attachments.push(downloaded);
+        total_bytes += attachment.bytes.len();
+        prepared.attachments.push(attachment);
     }
-    (attachments, embed_urls)
+    prepared
+}
+
+enum Fallback {
+    Embed(String),
+    Note(String),
 }
 
 fn download_image(
@@ -923,7 +991,57 @@ fn download_image(
     url: &str,
     index: usize,
     name: Option<&str>,
-) -> Option<DownloadedImage> {
+) -> Option<DownloadedAttachment> {
+    let (bytes, header_mime) = fetch_url(agent, url, MAX_IMAGE_BYTES)?;
+    let mime = sniff_image_mime(&bytes, header_mime.as_deref())?;
+    let filename = name
+        .map(sanitize_image_filename)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("image-{index}.{}", image_extension(&mime)));
+    Some(DownloadedAttachment {
+        filename,
+        mime,
+        bytes,
+    })
+}
+
+fn load_file(
+    agent: &ureq::Agent,
+    file: &ccb_proto::content::FileSegment,
+    index: usize,
+) -> Option<DownloadedAttachment> {
+    let bytes = if let Some(path) = &file.path {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
+            return None;
+        }
+        std::fs::read(path).ok()?
+    } else if let Some(url) = &file.url {
+        fetch_url(agent, url, MAX_FILE_BYTES)?.0
+    } else {
+        return None;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let filename = sanitize_image_filename(&file.display_name());
+    let filename = if filename.is_empty() {
+        format!("file-{index}")
+    } else {
+        filename
+    };
+    let mime = file
+        .mime
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    Some(DownloadedAttachment {
+        filename,
+        mime,
+        bytes,
+    })
+}
+
+fn fetch_url(agent: &ureq::Agent, url: &str, limit: usize) -> Option<(Vec<u8>, Option<String>)> {
     let mut response = agent
         .get(url)
         .header("User-Agent", IMAGE_USER_AGENT)
@@ -940,22 +1058,13 @@ fn download_image(
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(MAX_IMAGE_BYTES as u64 + 1)
+        .limit(limit as u64 + 1)
         .read_to_vec()
         .ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.is_empty() || bytes.len() > limit {
         return None;
     }
-    let mime = sniff_image_mime(&bytes, header_mime.as_deref())?;
-    let filename = name
-        .map(sanitize_image_filename)
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| format!("image-{index}.{}", image_extension(&mime)));
-    Some(DownloadedImage {
-        filename,
-        mime,
-        bytes,
-    })
+    Some((bytes, header_mime))
 }
 
 /// 先按魔数识别常见图片；未知格式再信任响应头里的 `image/*`，避免把 HTML 错误页当图片上传。
@@ -1005,13 +1114,6 @@ fn is_image_filename(name: &str) -> bool {
         .any(|extension| lower.ends_with(extension))
 }
 
-fn display_side(name: Option<&str>, id: &str) -> String {
-    match name.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(name) => format!("{name}({id})"),
-        None => format!("({id})"),
-    }
-}
-
 #[cfg(test)]
 fn templated_avatar_url(template: Option<&str>, request: &DeliverRequest) -> Option<String> {
     let template = template.map(str::trim).filter(|value| !value.is_empty())?;
@@ -1049,15 +1151,6 @@ fn spoiler(text: &str) -> String {
         .map(|ch| if ch == '|' { '｜' } else { ch })
         .collect();
     format!("||{inner}||")
-}
-
-/// 同一次投递属于多个 MergedRoom 时追加 `@M1,M2`；唯一时不显示。
-fn merged_suffix(ids: &[ccb_proto::ids::MergedRoomId]) -> String {
-    if ids.len() < 2 {
-        return String::new();
-    }
-    let names: Vec<&str> = ids.iter().map(|id| id.as_str()).collect();
-    format!("@{}", names.join(","))
 }
 
 /// Discord 拒绝控制字符、格式字符与 `@`/`#`/`:`/反引号等用户名；清洗后为空则回退发送者 ID。
@@ -1293,54 +1386,86 @@ fn deliver(
         });
     };
     let resolved_avatar = resolve_avatar_url(agent, config, uploader, &request, fetch_avatar);
-    // 规范媒体契约：自己下载图片字节再上传附件；下载失败的用 embed URL 兜底。
-    let (attachments, embed_urls) = download_images(agent, &rendered.images);
-    let payload = webhook_payload_json(
+    // 规范媒体契约：图片/文件都先取回字节再走 Webhook multipart 附件；
+    // 失败时图片回落 embed URL、文件回落正文链接占位。
+    let prepared = prepare_media(agent, &rendered.media);
+    let body_text = body_text_with_notes(&rendered, &prepared.notes);
+    let attribution = attribution_payload(&request, resolved_avatar.as_deref());
+    let body = body_payload(
         &request,
         resolved_avatar.as_deref(),
-        &rendered,
-        &embed_urls,
-        &attachments,
+        &body_text,
+        &prepared.embed_urls,
+        &prepared.attachments,
     );
     let url = with_wait_param(webhook_url);
+    // 1) 归属作为独立消息先发（Discord 用 spoiler 遮罩）。
+    let attribution_id = match post_webhook(agent, &url, &attribution, &[]) {
+        Ok(id) => id,
+        Err(outcome) => return Ok(outcome),
+    };
+    let has_body = !body_text.trim().is_empty()
+        || !prepared.attachments.is_empty()
+        || !prepared.embed_urls.is_empty();
+    if !has_body {
+        return Ok(DeliverOutcome::Sent {
+            native_id: attribution_id,
+        });
+    }
+    // 2) 正文消息独立承载文字与附件；Discord 支持文字+附件混发，合成一条请求。
+    match post_webhook(agent, &url, &body, &prepared.attachments) {
+        Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+        Err(outcome) => Ok(outcome),
+    }
+}
+
+fn post_webhook(
+    agent: &ureq::Agent,
+    url: &str,
+    payload: &Value,
+    attachments: &[DownloadedAttachment],
+) -> Result<String, DeliverOutcome> {
+    let payload_json = serde_json::to_string(payload).map_err(|error| DeliverOutcome::Failed {
+        error: format!("encode discord webhook payload: {error}"),
+        retryable: false,
+    })?;
     let response = if attachments.is_empty() {
-        let body = serde_json::to_string(&payload).map_err(|error| PortError {
-            code: ErrorCode::Internal,
-            message: format!("encode discord webhook payload: {error}"),
-            retryable: false,
-        })?;
         agent
-            .post(&url)
+            .post(url)
             .header("Content-Type", "application/json")
-            .send(body)
+            .send(payload_json)
     } else {
-        let payload_json = serde_json::to_string(&payload).map_err(|error| PortError {
-            code: ErrorCode::Internal,
-            message: format!("encode discord webhook payload: {error}"),
-            retryable: false,
-        })?;
         let part_names: Vec<String> = (0..attachments.len())
             .map(|index| format!("files[{index}]"))
             .collect();
         let mut form =
             ureq::unversioned::multipart::Form::new().text("payload_json", &payload_json);
+        let mut part_error = None;
         for (name, file) in part_names.iter().zip(attachments.iter()) {
-            let part = ureq::unversioned::multipart::Part::bytes(&file.bytes)
+            let part = match ureq::unversioned::multipart::Part::bytes(&file.bytes)
                 .file_name(&file.filename)
                 .mime_str(&file.mime)
-                .map_err(|error| PortError {
-                    code: ErrorCode::Internal,
-                    message: format!("encode discord attachment: {error}"),
-                    retryable: false,
-                })?;
+            {
+                Ok(part) => part,
+                Err(error) => {
+                    part_error = Some(error.to_string());
+                    break;
+                }
+            };
             form = form.part(name.as_str(), part);
         }
-        agent.post(&url).send(form)
+        if let Some(error) = part_error {
+            return Err(DeliverOutcome::Failed {
+                error: format!("encode discord attachment: {error}"),
+                retryable: false,
+            });
+        }
+        agent.post(url).send(form)
     };
     let mut response = match response {
         Ok(response) => response,
         Err(_) => {
-            return Ok(DeliverOutcome::Unknown {
+            return Err(DeliverOutcome::Unknown {
                 error: Some("discord webhook request failed; delivery may have happened".into()),
             });
         }
@@ -1363,7 +1488,7 @@ fn deliver(
                 truncate_chars(detail, 200)
             )
         };
-        return Ok(DeliverOutcome::Failed { error, retryable });
+        return Err(DeliverOutcome::Failed { error, retryable });
     }
     let body = response
         .body_mut()
@@ -1371,7 +1496,7 @@ fn deliver(
         .limit(MAX_RESPONSE_BYTES)
         .read_to_string();
     let Ok(body) = body else {
-        return Ok(DeliverOutcome::Unknown {
+        return Err(DeliverOutcome::Unknown {
             error: Some("discord webhook accepted but response body unreadable".into()),
         });
     };
@@ -1380,8 +1505,8 @@ fn deliver(
         .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_string))
         .filter(|id| !id.is_empty())
     {
-        Some(id) => Ok(DeliverOutcome::Sent { native_id: id }),
-        None => Ok(DeliverOutcome::Unknown {
+        Some(id) => Ok(id),
+        None => Err(DeliverOutcome::Unknown {
             error: Some("discord webhook accepted but returned no message id".into()),
         }),
     }
@@ -1409,38 +1534,41 @@ mod tests {
 
     #[test]
     fn payload_sets_username_and_attribution_per_message() {
-        let first = webhook_payload(&request(Some("Alice"), "u1"), None).unwrap();
-        let second = webhook_payload(&request(Some("Bob"), "u2"), None).unwrap();
+        let (first_attr, first) = webhook_payloads(&request(Some("Alice"), "u1"), None).unwrap();
+        let (second_attr, second) = webhook_payloads(&request(Some("Bob"), "u2"), None).unwrap();
+        assert_eq!(first_attr["username"], "Alice");
+        assert_eq!(second_attr["username"], "Bob");
+        assert_eq!(
+            first_attr["content"],
+            "||[Room A(qq:group/100)/Alice(u1)]||"
+        );
+        assert_eq!(second_attr["content"], "||[Room A(qq:group/100)/Bob(u2)]||");
         assert_eq!(first["username"], "Alice");
         assert_eq!(second["username"], "Bob");
-        assert_eq!(
-            first["content"],
-            "hello\n||[Room A(qq:group/100)/Alice(u1)]||"
-        );
-        assert_eq!(
-            second["content"],
-            "hello\n||[Room A(qq:group/100)/Bob(u2)]||"
-        );
+        assert_eq!(first["content"], "hello");
+        assert_eq!(second["content"], "hello");
         assert!(first.get("avatar_url").is_none());
     }
 
     #[test]
     fn payload_sanitizes_username_for_discord() {
-        let payload = webhook_payload(&request(Some("\u{202d}"), "42"), None).unwrap();
+        let (_, payload) = webhook_payloads(&request(Some("\u{202d}"), "42"), None).unwrap();
         assert_eq!(payload["username"], "42");
-        let payload = webhook_payload(&request(Some("a@b#c:d`e"), "42"), None).unwrap();
+        let (_, payload) = webhook_payloads(&request(Some("a@b#c:d`e"), "42"), None).unwrap();
         assert_eq!(payload["username"], "abcde");
-        let payload = webhook_payload(&request(Some("discord bot"), "42"), None).unwrap();
+        let (attr, payload) = webhook_payloads(&request(Some("discord bot"), "42"), None).unwrap();
         assert_eq!(payload["username"], "42");
+        assert_eq!(attr["username"], "42");
     }
 
     #[test]
     fn payload_falls_back_to_ids_when_names_missing() {
         let mut req = request(None, "u1");
         req.origin_room_name = None;
-        let payload = webhook_payload(&req, None).unwrap();
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(payload["username"], "u1");
-        assert_eq!(payload["content"], "hello\n||[(qq:group/100)/(u1)]||");
+        assert_eq!(attr["content"], "||[(qq:group/100)/(u1)]||");
+        assert_eq!(payload["content"], "hello");
     }
 
     #[test]
@@ -1450,35 +1578,29 @@ mod tests {
             ccb_proto::ids::MergedRoomId::new("M1"),
             ccb_proto::ids::MergedRoomId::new("M2"),
         ];
-        let payload = webhook_payload(&req, None).unwrap();
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(
-            payload["content"],
-            "hello\n||[Room A(qq:group/100)/Alice(u1)]@M1,M2||"
+            attr["content"],
+            "||[Room A(qq:group/100)/Alice(u1)]@M1,M2||"
         );
+        assert_eq!(payload["content"], "hello");
         req.merged_room_ids = vec![ccb_proto::ids::MergedRoomId::new("M1")];
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            payload["content"],
-            "hello\n||[Room A(qq:group/100)/Alice(u1)]||"
-        );
+        let (attr, _) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(u1)]||");
     }
 
     #[test]
-    fn payload_spoiler_attribution_closes_after_body() {
+    fn attribution_spoiler_is_its_own_message() {
         let mut req = request(Some("Alice"), "u1");
         req.origin_room_name = Some("Room | A".into());
         req.content = json!({"text": ""});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            payload["content"],
-            "||[Room ｜ A(qq:group/100)/Alice(u1)]||"
-        );
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(attr["content"], "||[Room ｜ A(qq:group/100)/Alice(u1)]||");
+        assert!(payload.get("content").is_none());
         req.content = json!({"text": "hi"});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            payload["content"],
-            "hi\n||[Room ｜ A(qq:group/100)/Alice(u1)]||"
-        );
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(attr["content"], "||[Room ｜ A(qq:group/100)/Alice(u1)]||");
+        assert_eq!(payload["content"], "hi");
     }
 
     #[test]
@@ -1493,7 +1615,7 @@ mod tests {
                 media_type: "image/png".into(),
             },
         ]));
-        let payload = webhook_payload(
+        let (_, payload) = webhook_payloads(
             &req,
             Some("https://cdn.example/{sender_id}/{avatar_hash}.{avatar_media_type}"),
         )
@@ -1509,8 +1631,9 @@ mod tests {
         let mut req = request(Some("Alice"), "42");
         let template = Some("https://cdn.example/{avatar_hash}");
         assert!(
-            webhook_payload(&req, template)
+            webhook_payloads(&req, template)
                 .unwrap()
+                .1
                 .get("avatar_url")
                 .is_none()
         );
@@ -1519,8 +1642,9 @@ mod tests {
             media_type: "image/png".into(),
         }]));
         assert!(
-            webhook_payload(&req, None)
+            webhook_payloads(&req, None)
                 .unwrap()
+                .1
                 .get("avatar_url")
                 .is_none()
         );
@@ -1535,11 +1659,9 @@ mod tests {
             {"type": "text", "text": " all"},
             {"type": "at", "all": true}
         ]});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            "hi @7 all@everyone\n||[Room A(qq:group/100)/Alice(42)]||",
-            payload["content"]
-        );
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(payload["content"], "hi @7 all@everyone");
+        assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(42)]||");
     }
 
     #[test]
@@ -1550,11 +1672,8 @@ mod tests {
             {"type": "image", "url": "https://cdn.example/a.png"},
             {"type": "image", "url": "https://cdn.example/b.png"}
         ]});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            payload["content"],
-            "看图\n||[Room A(qq:group/100)/Alice(42)]||"
-        );
+        let (_, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(payload["content"], "看图");
         assert_eq!(
             payload["embeds"],
             json!([
@@ -1565,12 +1684,84 @@ mod tests {
 
         req.content =
             json!({"segments": [{"type": "image", "url": "https://cdn.example/only.png"}]});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(payload["content"], "||[Room A(qq:group/100)/Alice(42)]||");
+        let (_, payload) = webhook_payloads(&req, None).unwrap();
+        assert!(payload.get("content").is_none());
         assert_eq!(
             payload["embeds"],
             json!([{"image": {"url": "https://cdn.example/only.png"}}])
         );
+    }
+
+    #[test]
+    fn payload_renders_file_segments_and_path_fallback_notes() {
+        let mut req = request(Some("Alice"), "42");
+        req.content = json!({"segments": [
+            {"type": "text", "text": "请看 "},
+            {"type": "file", "url": "https://cdn.example/ccb_test.txt", "name": "ccb_test.txt"},
+            {"type": "file", "path": "/definitely/missing.txt", "name": "missing.txt"}
+        ]});
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(42)]||");
+        assert_eq!(
+            payload["content"],
+            "请看\n[文件: ccb_test.txt](https://cdn.example/ccb_test.txt)\n[文件不可用: missing.txt]"
+        );
+        assert!(payload.get("attachments").is_none());
+    }
+
+    #[test]
+    fn prepare_media_reads_local_file_and_keeps_text_separate() {
+        let path =
+            std::env::temp_dir().join(format!("ccb-discord-file-test-{}.txt", std::process::id()));
+        std::fs::write(&path, b"hello file\n").unwrap();
+        let content = json!({"segments": [
+            {"type": "text", "text": "发文件"},
+            {"type": "image", "url": "http://127.0.0.1:1/not-downloaded.png"},
+            {"type": "file", "path": path.to_str().unwrap(), "name": "ccb_test.txt", "mime": "text/plain"}
+        ]});
+        let rendered = render_content(&content).unwrap();
+        assert_eq!(rendered.text, "发文件");
+        assert_eq!(rendered.media.len(), 2);
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(100)))
+                .build(),
+        );
+        let prepared = prepare_media(&agent, &rendered.media);
+        assert_eq!(prepared.attachments.len(), 1);
+        assert_eq!(prepared.attachments[0].filename, "ccb_test.txt");
+        assert_eq!(prepared.attachments[0].mime, "text/plain");
+        assert_eq!(prepared.attachments[0].bytes, b"hello file\n");
+        assert_eq!(
+            prepared.embed_urls,
+            vec!["http://127.0.0.1:1/not-downloaded.png"]
+        );
+        assert!(prepared.notes.is_empty());
+        let body = body_payload(
+            &request(Some("Alice"), "42"),
+            None,
+            "发文件",
+            &prepared.embed_urls,
+            &prepared.attachments,
+        );
+        assert_eq!(body["content"], "发文件");
+        assert_eq!(
+            body["attachments"],
+            json!([{"id": 0, "filename": "ccb_test.txt"}])
+        );
+        assert_eq!(
+            body["embeds"],
+            json!([{"image": {"url": "http://127.0.0.1:1/not-downloaded.png"}}])
+        );
+        let missing = ccb_proto::content::FileSegment {
+            url: None,
+            path: Some("/definitely/missing.txt".into()),
+            name: Some("missing.txt".into()),
+            mime: None,
+            size: None,
+        };
+        assert!(load_file(&agent, &missing, 0).is_none());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1580,22 +1771,22 @@ mod tests {
             {"type": "video", "url": "https://x"},
             {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
         ]});
-        let payload = webhook_payload(&req, None).unwrap();
-        assert_eq!(
-            payload["content"],
-            "[未知消息段: video][qq 消息段: face]\n||[Room A(qq:group/100)/Alice(42)]||"
-        );
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(payload["content"], "[未知消息段: video][qq 消息段: face]");
+        assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(42)]||");
     }
 
     #[test]
     fn payload_rejects_malformed_content() {
         let mut req = request(Some("Alice"), "42");
         req.content = json!({"segments": [{"type": "image", "url": "ftp://x"}]});
-        assert!(webhook_payload(&req, None).is_err());
+        assert!(webhook_payloads(&req, None).is_err());
         req.content = json!({"segments": [{"type": "image"}]});
-        assert!(webhook_payload(&req, None).is_err());
+        assert!(webhook_payloads(&req, None).is_err());
         req.content = json!({});
-        assert!(webhook_payload(&req, None).is_err());
+        assert!(webhook_payloads(&req, None).is_err());
+        req.content = json!({"files": ["/tmp/x"], "text": "hi"});
+        assert!(webhook_payloads(&req, None).is_err());
     }
 
     #[test]
@@ -1626,7 +1817,11 @@ mod tests {
     fn payload_truncates_to_discord_limits() {
         let mut req = request(Some(&"名".repeat(120)), "42");
         req.content = json!({"text": "x".repeat(2500)});
-        let payload = webhook_payload(&req, None).unwrap();
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(
+            attr["username"].as_str().unwrap().chars().count(),
+            USERNAME_LIMIT
+        );
         assert_eq!(
             payload["username"].as_str().unwrap().chars().count(),
             USERNAME_LIMIT
@@ -1952,6 +2147,7 @@ mod tests {
             envelope.content,
             json!({"text": "", "segments": [
                 {"type": "image", "url": "https://cdn.discordapp.com/attachments/1/cat.png", "name": "cat.png", "mime": "image/png", "width": 64, "height": 32, "size": 123},
+                {"type": "file", "url": "https://cdn.discordapp.com/attachments/1/notes.txt", "name": "notes.txt", "mime": "text/plain"},
                 {"type": "image", "url": "https://cdn.discordapp.com/attachments/1/no-type.JPG", "name": "no-type.JPG"}
             ]})
         );

@@ -62,6 +62,37 @@ pub struct DeliverRequest {
     pub merged_room_ids: Vec<MergedRoomId>,
 }
 
+/// 投递来源归属文本：`[房间名(id)/发送者名(id)]@M1,M2`（不含尾随空格）。
+///
+/// 适配器约定把这段文字作为独立消息发送（Discord 额外加 spoiler 遮罩），不再拼进正文。
+pub fn attribution_text(request: &DeliverRequest) -> String {
+    fn display_side(name: Option<&str>, id: &str) -> String {
+        match name.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(name) => format!("{name}({id})"),
+            None => format!("({id})"),
+        }
+    }
+    let room = display_side(
+        request.origin_room_name.as_deref(),
+        request.origin_room_id.as_str(),
+    );
+    let sender = display_side(request.sender_name.as_deref(), &request.speaker);
+    let merged = if request.merged_room_ids.len() < 2 {
+        String::new()
+    } else {
+        format!(
+            "@{}",
+            request
+                .merged_room_ids
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    format!("[{room}/{sender}]{merged}")
+}
+
 /// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。
 /// `Skipped` 表示目标适配器按自身策略明确未呈现/触发，必须带上原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

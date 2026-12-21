@@ -168,6 +168,13 @@ pub fn execute_send<R: Repository>(bridge: &mut Bridge<R>, action: &Action) -> A
             );
         }
     };
+    // 提前按规范内容模型校验，错误形状（例如误用顶层 files 字段）在调用时就明确失败。
+    if let Err(message) = ccb_proto::content::parse_content(&args.content) {
+        return failed(
+            ErrorCode::InvalidArgument,
+            format!("invalid ccb:send content: {message}"),
+        );
+    }
     let speaker = action.effective_sender.sender_id.as_str().to_string();
     let result = bridge.send_from_room(&action.source_room_id, speaker, args.content);
     match result {
