@@ -1,6 +1,8 @@
 # ccb-gateway 示例配置：所有 <...> 是占位符，按本机实际值替换。
 # 真实配置含 token，请设为 600 权限且不要提交进仓库。
-# ACP Agent 自己读独立配置（见 deploy/agent-acp.example.toml），不写进本文件。
+# 所有适配器的连接与房间配置统一登记在 [[adapter_connections]] / [[adapter_rooms]]，
+# 网关是唯一写者，启动时写入数据库；适配器只读加载。settings 对网关不透明，
+# 由对应适配器自己解释。运行期修改数据库中的 runtime_config / 这两张表会触发热更新。
 
 bridge_id = "bridge-1"
 # managed：每次启动用本文件覆盖数据库拓扑与适配器配置；mutable：首次写入后以数据库为准。
@@ -13,38 +15,66 @@ database_path = "state/ccb.sqlite3"
 id = "qq:group/<group-id>"
 adapter_id = "qq"
 
+[[rooms]]
+id = "agent:doubao/room-1"
+adapter_id = "doubao"
+
 [[merged_rooms]]
 id = "qq-agent-room"
 rooms = ["qq:group/<group-id>", "agent:doubao/room-1"]
+
+# OneBot 连接与房间：连接 settings 为 account / url / 可选 token；
+# 房间 settings 为空对象。一个适配器进程可维护多条连接。
+[[adapter_connections]]
+id = "qq-main"
+adapter_id = "qq"
+settings = { account = "qq", url = "ws://127.0.0.1:<onebot-ws-port>/", token = "<onebot-token>" }
+
+[[adapter_rooms]]
+room_id = "qq:group/<group-id>"
+adapter_id = "qq"
+connection_id = "qq-main"
+settings = {}
+
+# ACP Agent 连接与房间：连接 settings 为 argv / cwd / env / permission /
+# mcp_command / session_db_path / timeouts / control_socket；
+# 房间 settings 为 sender_id / room_name / sender_name。
+# 每个 ACP 适配器只能有一条连接与一个房间。
+[[adapter_connections]]
+id = "doubao-main"
+adapter_id = "doubao"
+settings = { argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"], cwd = "/tmp/ccb-workspace", permission = "allow", mcp_command = "/opt/ccb/ccb-mcp-stdio", session_db_path = "/opt/ccb/state/agent_sessions.sqlite3" }
+
+[[adapter_rooms]]
+room_id = "agent:doubao/room-1"
+adapter_id = "doubao"
+connection_id = "doubao-main"
+settings = { sender_id = "doubao", room_name = "豆包房间", sender_name = "豆包" }
 
 [[adapters]]
 adapter_id = "qq"
 command = "/opt/ccb/ccb-adapter-onebot"
 args = [
-  "--adapter-id", "qq",
-  "--account", "qq",
-  "--url", "ws://127.0.0.1:<onebot-ws-port>/",
-  "--rooms", "qq:group/<group-id>",
   "--state-db", "/opt/ccb/state/onebot.sqlite3",
   "--avatar-size", "640",
   "--avatar-ttl-secs", "3600"
 ]
 # 头像默认开启；不需要时在 args 末尾追加 "--no-avatars"。
 # 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）。
-env = { CCB_ONEBOT_TOKEN = "<onebot-token>" }
+# 独立运行（不经网关）时可改用 --account/--url/--rooms 与 CCB_ONEBOT_TOKEN。
 startup_timeout_secs = 5
 deliver_timeout_secs = 15
 
 [[adapters]]
 adapter_id = "doubao"
 command = "/opt/ccb/ccb-adapter-agent-acp"
-args = ["--config", "/opt/ccb/agent-acp.toml"]
+# 未登记 adapter_connections 时，可用 --config /opt/ccb/agent-acp.toml 作为独立运行回退。
 startup_timeout_secs = 5
 deliver_timeout_secs = 10
 
 # Discord 适配器：Webhook 出站 + Bot Token 入站，一个连接可维护多个频道房间。
 # 房间需同时登记到 [[rooms]] 与 mergedroom。token 与 Webhook URL 只放本地 600 配置，
-# 不要提交真实值；配置由网关写入数据库，适配器只读加载。
+# 不要提交真实值。
 [[adapter_connections]]
 id = "discord-main"
 adapter_id = "discord"

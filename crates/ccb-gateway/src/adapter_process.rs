@@ -2,7 +2,8 @@
 
 use crate::AdapterProcessConfig;
 use ccb_proto::adapter_wire::{
-    ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, SenderBinding, WireResult,
+    ADAPTER_WIRE_VERSION, AdapterReloadOutcome, AdapterToHost, HostToAdapter, SenderBinding,
+    WireResult,
 };
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::AdapterId;
@@ -300,6 +301,78 @@ impl ExternalAdapter {
         }
     }
 
+    pub fn reload_config(&mut self, timeout: Duration) -> Result<AdapterReloadOutcome, PortError> {
+        if !self.alive {
+            return Err(self.not_running_error());
+        }
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        let message = HostToAdapter::ReloadConfig { request_id };
+        if let Err(error) = self.write_message(&message) {
+            self.alive = false;
+            return Err(error);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PortError {
+                    code: ErrorCode::Internal,
+                    message: format!("adapter {} config reload timed out", self.adapter_id),
+                    retryable: true,
+                });
+            }
+            let received = self.events.recv_timeout(remaining);
+            match received {
+                Ok(AdapterEvent::Message(AdapterToHost::Reloaded {
+                    request_id: response_id,
+                    result,
+                })) if response_id == request_id => {
+                    return match result {
+                        WireResult::Ok { value } => Ok(value),
+                        WireResult::Err { error } => Err(error),
+                    };
+                }
+                Ok(AdapterEvent::Message(AdapterToHost::Reloaded { .. })) => {
+                    eprintln!(
+                        "ccb-gateway: adapter {} sent an unexpected reload result",
+                        self.adapter_id
+                    );
+                }
+                Ok(AdapterEvent::Exited) => {
+                    self.alive = false;
+                    return Err(PortError {
+                        code: ErrorCode::Internal,
+                        message: format!(
+                            "adapter {} exited before config reload result",
+                            self.adapter_id
+                        ),
+                        retryable: true,
+                    });
+                }
+                Ok(event) => self.queued.push_back(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(PortError {
+                        code: ErrorCode::Internal,
+                        message: format!("adapter {} config reload timed out", self.adapter_id),
+                        retryable: true,
+                    });
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.alive = false;
+                    return Err(PortError {
+                        code: ErrorCode::Internal,
+                        message: format!(
+                            "adapter {} disconnected before config reload result",
+                            self.adapter_id
+                        ),
+                        retryable: true,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn send_ingest_result(
         &mut self,
         request_id: u64,
@@ -393,7 +466,7 @@ impl Drop for ExternalAdapter {
     }
 }
 
-fn validate_registration(
+pub(crate) fn validate_registration(
     expected_id: &str,
     version: u32,
     adapter_id: &AdapterId,

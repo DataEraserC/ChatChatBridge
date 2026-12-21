@@ -5,7 +5,10 @@ use crate::avatar::{AvatarCache, AvatarConfig, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
 use crate::event::{ParsedMessage, parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
+    WireResult,
+};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
@@ -35,6 +38,8 @@ pub struct Config {
     pub state_db: Option<String>,
     pub send_timeout: Duration,
     pub avatar: AvatarConfig,
+    config_db: Option<String>,
+    default_token: Option<String>,
 }
 
 impl Config {
@@ -108,11 +113,11 @@ impl Config {
         let default_token = std::env::var("CCB_ONEBOT_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty());
-        let connections = if let Some(config_db) = std::env::var("CCB_ADAPTER_CONFIG_DB")
+        let config_db = std::env::var("CCB_ADAPTER_CONFIG_DB")
             .ok()
-            .filter(|path| !path.trim().is_empty())
-        {
-            load_db_connections(&config_db, &adapter_id, default_token)?
+            .filter(|path| !path.trim().is_empty());
+        let connections = if let Some(config_db) = &config_db {
+            load_db_connections(config_db, &adapter_id, default_token.clone())?
         } else {
             if account.is_empty() {
                 return Err("account must not be empty".into());
@@ -122,7 +127,7 @@ impl Config {
                 id: "default".into(),
                 account,
                 url,
-                token: default_token,
+                token: default_token.clone(),
                 rooms,
             }]
         };
@@ -133,7 +138,19 @@ impl Config {
             state_db,
             send_timeout: Duration::from_millis(send_timeout_ms.max(1)),
             avatar,
+            config_db,
+            default_token,
         })
+    }
+
+    fn reload_connections(&self) -> Result<Vec<ConnectionConfig>, String> {
+        let Some(config_db) = &self.config_db else {
+            return Ok(self.connections.clone());
+        };
+        let connections =
+            load_db_connections(config_db, &self.adapter_id, self.default_token.clone())?;
+        validate_connections(&connections)?;
+        Ok(connections)
     }
 }
 
@@ -206,9 +223,13 @@ fn validate_connections(connections: &[ConnectionConfig]) -> Result<(), String> 
         return Err("at least one onebot connection is required".into());
     }
     let mut seen = BTreeSet::new();
+    let mut seen_connections = BTreeSet::new();
     for connection in connections {
         if connection.id.trim().is_empty() {
             return Err("connection id must not be empty".into());
+        }
+        if !seen_connections.insert(connection.id.clone()) {
+            return Err(format!("duplicate connection id {}", connection.id));
         }
         if connection.account.trim().is_empty() {
             return Err(format!(
@@ -362,42 +383,20 @@ struct ConnectionRuntime {
 }
 
 pub fn run(config: Config) -> Result<(), String> {
+    let mut config = config;
     validate_connections(&config.connections)?;
     let adapter_id = AdapterId::new(config.adapter_id.clone());
     let policy_store = match &config.state_db {
         Some(path) => Some(DeliveryPolicyStore::open(path)?),
         None => None,
     };
-    let mut connections = Vec::new();
-    let mut room_index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut all_rooms = Vec::new();
-    for connection in &config.connections {
-        let mut rooms = Vec::new();
-        let mut registered_rooms = BTreeSet::new();
-        for room in &connection.rooms {
-            let room_id = room.trim();
-            let built = Room::new(RoomId::new(room_id), adapter_id.clone());
-            room_index.insert(room_id.to_string(), connections.len());
-            registered_rooms.insert(room_id.to_string());
-            all_rooms.push(built.clone());
-            rooms.push(built);
-        }
-        connections.push(ConnectionRuntime {
-            account: connection.account.clone(),
-            rooms,
-            registered_rooms,
-            link: Link {
-                url: connection.url.clone(),
-                token: connection.token.clone(),
-                timeout: config.send_timeout,
-                policy: policy_store.clone(),
-                client: None,
-                next_connect: Instant::now(),
-                last_connect_log: Instant::now() - Duration::from_secs(10),
-            },
-            room_trackers: BTreeMap::new(),
-        });
-    }
+    let (mut connections, mut room_index, mut all_rooms) = build_connection_runtimes(
+        &config.connections,
+        Vec::new(),
+        &adapter_id,
+        &config,
+        &policy_store,
+    );
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
@@ -405,7 +404,7 @@ pub fn run(config: Config) -> Result<(), String> {
         &mut writer,
         &AdapterToHost::Register {
             version: ADAPTER_WIRE_VERSION,
-            adapter_id,
+            adapter_id: adapter_id.clone(),
             rooms: all_rooms,
             senders: Vec::new(),
             room_profiles: Vec::new(),
@@ -449,18 +448,58 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut avatar_cache = AvatarCache::new(config.avatar.clone());
     loop {
         match host_rx.try_recv() {
-            Ok(Ok(message)) => {
-                match handle_host_message(
-                    message,
-                    &mut writer,
-                    &mut connections,
-                    &room_index,
-                    &mut ingest_accounts,
-                )? {
-                    HostAction::Continue => {}
-                    HostAction::Shutdown => break,
+            Ok(Ok(message)) => match message {
+                HostToAdapter::ReloadConfig { request_id } => {
+                    let result = match config.reload_connections() {
+                        Ok(new_configs) => {
+                            let existing = std::mem::take(&mut connections);
+                            let (next_connections, next_index, next_rooms) =
+                                build_connection_runtimes(
+                                    &new_configs,
+                                    existing,
+                                    &adapter_id,
+                                    &config,
+                                    &policy_store,
+                                );
+                            connections = next_connections;
+                            room_index = next_index;
+                            all_rooms = next_rooms;
+                            config.connections = new_configs;
+                            WireResult::Ok {
+                                value: AdapterReloadOutcome {
+                                    registration: AdapterRegistration {
+                                        rooms: all_rooms.clone(),
+                                        senders: Vec::new(),
+                                        room_profiles: Vec::new(),
+                                    },
+                                    restart_required: false,
+                                },
+                            }
+                        }
+                        Err(message) => WireResult::Err {
+                            error: PortError {
+                                code: ErrorCode::InvalidArgument,
+                                message,
+                                retryable: false,
+                            },
+                        },
+                    };
+                    send(&mut writer, &AdapterToHost::Reloaded { request_id, result })
+                        .map_err(|error| format!("send reloaded: {error}"))?;
                 }
-            }
+                message => {
+                    match handle_host_message(
+                        message,
+                        &mut writer,
+                        &mut connections,
+                        &room_index,
+                        &mut ingest_accounts,
+                    )? {
+                        HostAction::Continue => {}
+                        HostAction::Shutdown => break,
+                    }
+                }
+            },
             Ok(Err(error)) => {
                 if error == "host closed stdin" {
                     break;
@@ -519,6 +558,75 @@ pub fn run(config: Config) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn build_connection_runtimes(
+    connection_configs: &[ConnectionConfig],
+    existing: Vec<ConnectionRuntime>,
+    adapter_id: &AdapterId,
+    config: &Config,
+    policy_store: &Option<DeliveryPolicyStore>,
+) -> (Vec<ConnectionRuntime>, BTreeMap<String, usize>, Vec<Room>) {
+    let mut existing_by_id: BTreeMap<String, ConnectionRuntime> = existing
+        .into_iter()
+        .map(|runtime| (runtime.link.id.clone(), runtime))
+        .collect();
+    let mut connections = Vec::new();
+    let mut room_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut all_rooms = Vec::new();
+    for connection in connection_configs {
+        let mut rooms = Vec::new();
+        let mut registered_rooms = BTreeSet::new();
+        for room in &connection.rooms {
+            let room_id = room.trim();
+            let built = Room::new(RoomId::new(room_id), adapter_id.clone());
+            room_index.insert(room_id.to_string(), connections.len());
+            registered_rooms.insert(room_id.to_string());
+            all_rooms.push(built.clone());
+            rooms.push(built);
+        }
+        let index = connections.len();
+        let reuse = existing_by_id
+            .remove(&connection.id)
+            .and_then(|mut runtime| {
+                if runtime.link.url == connection.url && runtime.link.token == connection.token {
+                    runtime.account = connection.account.clone();
+                    runtime.rooms = rooms.clone();
+                    let keep: BTreeSet<String> = registered_rooms.clone();
+                    runtime
+                        .room_trackers
+                        .retain(|room_id, _| keep.contains(room_id));
+                    runtime.registered_rooms = registered_rooms.clone();
+                    runtime.link.timeout = config.send_timeout;
+                    runtime.link.policy = policy_store.clone();
+                    Some(runtime)
+                } else {
+                    None
+                }
+            });
+        let runtime = reuse.unwrap_or_else(|| ConnectionRuntime {
+            account: connection.account.clone(),
+            rooms,
+            registered_rooms,
+            link: Link {
+                id: connection.id.clone(),
+                url: connection.url.clone(),
+                token: connection.token.clone(),
+                timeout: config.send_timeout,
+                policy: policy_store.clone(),
+                client: None,
+                next_connect: Instant::now(),
+                last_connect_log: Instant::now() - Duration::from_secs(10),
+            },
+            room_trackers: BTreeMap::new(),
+        });
+        // Ensure room_index points at this runtime's index even when reused.
+        for room in &runtime.rooms {
+            room_index.insert(room.id.as_str().to_string(), index);
+        }
+        connections.push(runtime);
+    }
+    (connections, room_index, all_rooms)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -775,11 +883,15 @@ fn handle_host_message(
             }
             Ok(HostAction::Continue)
         }
+        HostToAdapter::ReloadConfig { .. } => {
+            Err("config reload must be handled by the adapter loop".into())
+        }
         HostToAdapter::Shutdown => Ok(HostAction::Shutdown),
     }
 }
 
 struct Link {
+    id: String,
     url: String,
     token: Option<String>,
     timeout: Duration,
@@ -999,6 +1111,7 @@ mod tests {
             }),
         );
         let mut link = Link {
+            id: "test".into(),
             url: "ws://127.0.0.1:1/".into(),
             token: None,
             timeout: Duration::from_secs(1),
@@ -1073,6 +1186,7 @@ mod tests {
             }),
         );
         let mut link = Link {
+            id: "test".into(),
             url: "ws://127.0.0.1:1/".into(),
             token: None,
             timeout: Duration::from_secs(1),

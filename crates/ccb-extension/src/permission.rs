@@ -82,6 +82,14 @@ impl PermissionService {
         &self.config
     }
 
+    pub fn set_config(&mut self, config: PermissionConfig) {
+        self.config = config;
+    }
+
+    pub fn set_plugin(&mut self, plugin: Option<Box<dyn PermissionPlugin>>) {
+        self.plugin = plugin;
+    }
+
     pub fn journal(&self) -> &AuditJournal {
         &self.journal
     }

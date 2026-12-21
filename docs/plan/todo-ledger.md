@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | T1 | done | 插件指令能力与 `/approve` 迁移 | 已实现 manifest `command` 能力与 `commands`（`pattern`/`handler`）、`InvokeCommand` / `InvokeCommandResult` 协议、`RemoteCommandHandler` 与 `Reply`/`Approve`/`Reject` 宿主动作；网关不再硬编码 `/approve`，改由插件 manifest 声明并注册。真实链路 `/approve` 验证归入 T10。 |
 | T2 | hold | **未实现**：插件 `Alert` / `ConfigPage` 能力 | 已在 `PluginCapability` 留枚举值，尚无协议行为、宿主实现与需求细节。 |
-| T3 | done | 插件与外部适配器进程监督 | 外部适配器：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试。插件：检测退出、同策略退避重启，重启后校验 manifest 与首次一致，不一致关闭新进程并保持不可用；不可用时调用显式报错并保持 fail-closed。未实现：健康检查与热重启。 |
+| T3 | done | 插件与外部适配器进程监督 | 外部适配器：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试；配置热更新见 T14。插件：检测退出、同策略退避重启，重启后校验 manifest 与首次一致，不一致关闭新进程并保持不可用；不可用时调用显式报错并保持 fail-closed。未实现：健康检查与插件热重启。 |
 | T4 | hold | **未实现**：官方权限插件与 P5 | 当前仓库没有可用的官方权限插件；`permission.mode = "plugin"` 需要外部已配置插件。后续补官方插件、`RoomMember`、控制面、strict allowlist 初始化和安全加固。 |
 | T5 | done | 审批与审计持久化 | 审批状态快照与审计日志已持久化到 core SQLite；重启后恢复 pending 并按原签发时间计算 TTL，已用/已拒/已过期/已失效票据保持终态，待执行队列不复活；`req-N` 与 `audit-N` 编号接续。 |
 | T6 | done | ACP 会话配置在线管理 | 适配器自有 SQLite 保存期望 `session_mode` / `config_options`；配置 `control_socket` 后提供 Unix socket JSON 行控制接口与同二进制 `--control` 客户端，支持 `get` / `set_mode` / `set_config`，在线校验并应用到当前会话，失败显式报错不改持久化期望值。跟踪 `session/update` 的 `current_mode_update` / `config_option_update`，偏离期望时自动重设；重设失败断开连接并在下次投递显式恢复/报错。控制请求与投递共用 worker 串行执行。 |
@@ -21,6 +21,7 @@
 | T10 | done | 真实链路补充测试 | 插件声明的 `/approve` 与 `/reject`、Agent 知票号并回传、插件权限链路，以及 ACP 会话 broken 后的显式报错与手动恢复均已完成真实 SnowLuma + 真实 ACP 链路验证。 |
 | T11 | done | 跳过投递状态与适配器投递策略 | 新增终态 `DeliverOutcome::Skipped` / `DeliveryStatus::Skipped`（`skip_reason`）并跨 proto/core/store/gateway 与 `delivery_update` 持久化；core 保留规范消息、投影与投递记录且不自动重试。OneBot 适配器新增自有 SQLite 策略库与 `--state-db` / `--set-policy` / `--get-policy` 管理入口；`mention_all_only` 仅放行含规范 `@全体` 段的消息，其余在发送前回报 `Skipped`。 |
 | T12 | done | Agent 历史消息查询工具 `ccb:query_messages` | 新增只读内置工具（Neutral / Class A / 权限字符 `r`），按调用者房间的 MergedRoom 成员资格查询投影历史；支持递归 `and`/`or`/`not` 与 `eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`in`/`contains` 过滤、`seq` 游标分页、可选投递详情（含 `skipped`）；core 定义独立查询 AST 与限制（深度 8、节点 64、`in` 32、`contains` 256、limit 1–100），SQLite 以固定字段参数化编译执行，Memory/SQLite 语义一致；跳过投递的消息仍可查询。 |
+| T14 | done | 适配器配置统一入库与运行期热更新 | 所有适配器启动配置统一登记在网关的 `adapter_connections` / `adapter_rooms`（`settings` 对网关不透明，由适配器解释），网关启动时写入数据库并在某 `adapter_id` 登记时注入 `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID`，适配器只读加载，未登记时回落启动参数或 `--config`。协议 v3 新增 `reload_config` / `reloaded`；网关每个轮询周期按数据库配置指纹检测 `runtime_config`、适配器表变化，通知受影响适配器热重载（OneBot 复用未变连接、Discord 更新 Webhook/房间/Bot Token、ACP 非进程配置就地生效且进程配置变化返回 `restart_required` 由网关重启），重建房间/MergedRoom/MCP sender 拓扑并保留已有房间资料，同时重载权限配置与权限插件句柄；适配器重载失败或被拒绝时关闭并按退避重启。`ccb:dispatch` 暂不处理。 |
 | T13 | done | `ccb:send` 收敛为源房间正常广播 | 移除 MCP/工具公开的 `target_kind`/`target_id`，仅接受 `content`，旧目标参数显式拒绝；core 新增 `send_from_room`，按源房间所属全部 MergedRoom 投影到集合历史，并投递给成员并集减去源房间；源房间不在任何集合时仅保留 canonical 消息、不投影不投递。`ccb:dispatch` 底层按房间定向投递保持独立。 |
 
 ## 最近已验证
@@ -39,5 +40,6 @@
 - `ccb:send` 已收敛为按源房间正常广播：core 按源房间所属 MergedRoom 投影、投递成员并集并排除源房间，extension 拒绝旧目标参数，网关 MCP 描述符仅暴露 `content`，ACP 假 Agent 与 OneBot 端到端链路测试均通过（2026-12-20）。
 - 真实链路跨房间展示资料（T8 已实现部分）已通过：标准测试 mergedroom（两个私聊、两个群聊与 `agent:doubao/room-1`）中，测试账号私聊入站广播到其余三个 QQ 房间，Agent 调 `ccb:send` 回复广播到四个 QQ 房间且来源房不回投；前缀形如 `[qq:private/<id>/<昵称>(<id>)]`、`[豆包房间(agent:doubao/room-1)/豆包(doubao)]`；DB 中五个房间快照、发送者快照、3 条按内容 SHA-256 去重的头像 blob、投影 `seq=1/2` 与 8 条 `sent` 投递均核对通过（2026-12-21）。
 - 真实 Discord 出站链路已通过（2026-12-21）：标准 mergedroom 加 `discord:channel/<id>` 房间，配置来自数据库 `adapter_connections`/`adapter_rooms`；测试账号 QQ 私聊入站 → 豆包 ACP `ccb:send` → QQ 四房间与 Discord 频道 Webhook 全部 `sent`，Webhook 读回内容/作者昵称/归属剧透与数据库一致；Bot Gateway 以 `MESSAGE_CONTENT` intent 连上并记录 `gateway ready as ccb`，频道快照名读回为 `ccb-test`。
+- 适配器配置入库与热更新已通过测试覆盖（2026-12-21）：ACP 从 `adapter_connections`/`adapter_rooms` 加载连接与房间配置；OneBot 进程从数据库热重载连接与房间并重建新增连接；Discord 进程热重载房间与 Webhook；网关端到端测试验证数据库配置变更触发适配器重载、拓扑/MergedRoom 重建、权限重载与指纹去重（重复调用不重复通知）。
 - 真实 Discord 入站链路已通过（2026-12-21）：人类账号在 `#ccb-test` 发 `hi`，网关经 Discord Bot Gateway 收到并投影广播，QQ 两个私聊与两个群共 4 条投递均为 `sent`（含各自 `native_id`），Agent 房间投递也为 `sent`；日志确认 `inbound adapter=discord room=discord:channel/<id>`。
 - 真实链路 `ccb:query_messages` 已通过：测试账号 OneBot 入站含唯一标记的消息 → `ccb-gateway` 投影并投递给真实 ACP Agent → Agent 经 MCP 调用 `ccb:query_messages`（`content.text contains` 过滤、`include_deliveries=true`，返回对应 `seq`、`speaker`、`origin_room_id` 与 `sent` 投递详情）→ 经 `ccb:send` 回复 → 桥接账号在真实群内发出 `QUERY-RESULT`；`strict.allowlist = ["s", "r"]` 下审计记录 `allow`，核心 DB 中投影 `seq=1/2`、两条投递均为 `sent`（2026-12-20）。

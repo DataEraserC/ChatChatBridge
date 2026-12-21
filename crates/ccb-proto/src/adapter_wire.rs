@@ -9,7 +9,7 @@ use crate::profile::{AvatarData, RoomProfile, SenderProfile};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_WIRE_VERSION: u32 = 2;
+pub const ADAPTER_WIRE_VERSION: u32 = 3;
 
 /// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,31 @@ pub struct SenderBinding {
     pub sender_id: SenderId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<SenderProfile>,
+}
+
+/// 适配器当前注册的房间、MCP sender 绑定与初始资料；用于启动注册和配置热重载。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterRegistration {
+    #[serde(default)]
+    pub rooms: Vec<Room>,
+    #[serde(default)]
+    pub senders: Vec<SenderBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub room_profiles: Vec<RoomProfile>,
+}
+
+/// 适配器响应配置重载的结果；`restart_required` 表示新配置只能由重启后的进程生效。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterReloadOutcome {
+    pub registration: AdapterRegistration,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restart_required: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +79,10 @@ pub enum AdapterToHost {
         target_room_id: RoomId,
         outcome: DeliverOutcome,
     },
+    Reloaded {
+        request_id: u64,
+        result: WireResult<AdapterReloadOutcome>,
+    },
     Log {
         message: String,
     },
@@ -69,6 +98,9 @@ pub enum HostToAdapter {
     IngestResult {
         request_id: u64,
         result: WireResult<IngestOutcome>,
+    },
+    ReloadConfig {
+        request_id: u64,
     },
     Shutdown,
 }

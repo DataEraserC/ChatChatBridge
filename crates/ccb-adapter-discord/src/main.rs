@@ -8,7 +8,10 @@
 mod gateway;
 
 use base64::Engine as _;
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
+    WireResult,
+};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, PortError};
@@ -202,15 +205,18 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let config = if let Some(db_path) = std::env::var("CCB_ADAPTER_CONFIG_DB")
+    let config_db = std::env::var("CCB_ADAPTER_CONFIG_DB")
         .ok()
         .filter(|path| !path.trim().is_empty())
-    {
-        let adapter_id = std::env::var("CCB_ADAPTER_ID")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "discord".to_string());
-        Config::from_db(&adapter_id, &db_path)?
+        .map(|db_path| {
+            let adapter_id = std::env::var("CCB_ADAPTER_ID")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "discord".to_string());
+            (db_path, adapter_id)
+        });
+    let mut config = if let Some((db_path, adapter_id)) = &config_db {
+        Config::from_db(adapter_id, db_path)?
     } else {
         Config::parse(std::env::args().skip(1), || {
             std::env::var(WEBHOOK_URL_ENV).ok()
@@ -222,7 +228,7 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|room| Room::new(RoomId::new(room.clone()), adapter_id.clone()))
         .collect::<Vec<_>>();
-    let agent = ureq::Agent::new_with_config(
+    let mut agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(config.timeout))
             .http_status_as_error(false)
@@ -274,7 +280,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("spawn stdin reader: {error}"))?;
 
     let (gateway_tx, gateway_rx) = mpsc::channel();
-    let gateway_thread = config
+    let mut gateway_thread = config
         .bot_token
         .clone()
         .map(|token| gateway::spawn(token, gateway_tx.clone()));
@@ -315,6 +321,83 @@ fn run() -> Result<(), String> {
                     )?;
                 }
                 HostToAdapter::IngestResult { .. } => {}
+                HostToAdapter::ReloadConfig { request_id } => {
+                    let result = (|| -> Result<AdapterReloadOutcome, String> {
+                        let next = if let Some((db_path, db_adapter_id)) = &config_db {
+                            Config::from_db(db_adapter_id, db_path)?
+                        } else {
+                            config.clone()
+                        };
+                        let next_agent = ureq::Agent::new_with_config(
+                            ureq::Agent::config_builder()
+                                .timeout_global(Some(next.timeout))
+                                .http_status_as_error(false)
+                                .build(),
+                        );
+                        let token_changed = next.bot_token != config.bot_token;
+                        if token_changed {
+                            if let Some((thread, stop)) = gateway_thread.take() {
+                                let _ = stop.send(true);
+                                let _ = thread.join();
+                            }
+                            gateway_thread = next
+                                .bot_token
+                                .clone()
+                                .map(|token| gateway::spawn(token, gateway_tx.clone()));
+                            inbound = next.bot_token.clone().map(|token| {
+                                Inbound::new(
+                                    next_agent.clone(),
+                                    token,
+                                    next.rooms.iter().cloned().collect(),
+                                )
+                            });
+                        } else if let Some(state) = inbound.as_mut() {
+                            state.rooms = next.rooms.iter().cloned().collect();
+                            state.agent = next_agent.clone();
+                        }
+                        config = next;
+                        agent = next_agent;
+                        if let Some(state) = inbound.as_ref() {
+                            for room in &config.rooms {
+                                if let Some((name, avatar)) = state.room_profile(room) {
+                                    send(
+                                        &mut writer,
+                                        &AdapterToHost::UpdateRoom {
+                                            room_id: RoomId::new(room.clone()),
+                                            name,
+                                            avatar,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                        let adapter_id = AdapterId::new(config.adapter_id.clone());
+                        let rooms = config
+                            .rooms
+                            .iter()
+                            .map(|room| Room::new(RoomId::new(room.clone()), adapter_id.clone()))
+                            .collect();
+                        Ok(AdapterReloadOutcome {
+                            registration: AdapterRegistration {
+                                rooms,
+                                senders: Vec::new(),
+                                room_profiles: Vec::new(),
+                            },
+                            restart_required: false,
+                        })
+                    })();
+                    let result = match result {
+                        Ok(outcome) => WireResult::Ok { value: outcome },
+                        Err(message) => WireResult::Err {
+                            error: PortError {
+                                code: ErrorCode::InvalidArgument,
+                                message,
+                                retryable: false,
+                            },
+                        },
+                    };
+                    send(&mut writer, &AdapterToHost::Reloaded { request_id, result })?;
+                }
                 HostToAdapter::Shutdown => break,
             },
             Ok(Err(error)) => {

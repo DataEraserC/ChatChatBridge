@@ -1390,3 +1390,151 @@ deliver_timeout_secs = 5
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&state_db_path);
 }
+
+#[test]
+fn runtime_config_hot_reload_updates_topology_permission_and_adapters() {
+    use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig};
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-reload-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let reload_capture = std::env::temp_dir().join(format!(
+        "ccb-gateway-reload-capture-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-reload"
+config_mode = "managed"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapter_connections]]
+id = "fixture-main"
+adapter_id = "fixture"
+settings = {{ version = 1 }}
+
+[[adapter_rooms]]
+room_id = "fixture:room/1"
+adapter_id = "fixture"
+connection_id = "fixture-main"
+settings = {{}}
+
+[[rooms]]
+id = "fixture:room/1"
+adapter_id = "fixture"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--reload-rooms", "fixture:room/3",
+    "--reload-capture", "{reload_capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M1"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        reload_capture = reload_capture.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "strict"
+strict = { allowlist = ["s"] }
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config.clone(), &bootstrap).unwrap();
+
+    let mut updated = config.clone();
+    updated.adapter_connections = vec![AdapterConnectionConfig {
+        id: "fixture-main".into(),
+        adapter_id: "fixture".into(),
+        settings: json!({"version": 2}),
+    }];
+    updated.adapter_rooms = Vec::<AdapterRoomConfig>::new();
+    updated.rooms = vec![
+        ccb_gateway::RoomConfig {
+            id: "fixture:room/1".into(),
+            adapter_id: "fixture".into(),
+            capabilities: Default::default(),
+        },
+        ccb_gateway::RoomConfig {
+            id: "config:room/9".into(),
+            adapter_id: "fixture".into(),
+            capabilities: Default::default(),
+        },
+    ];
+    updated.merged_rooms = vec![ccb_gateway::MergedRoomConfig {
+        id: "M2".into(),
+        rooms: vec!["fixture:room/3".into(), "config:room/9".into()],
+    }];
+    let updated_bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "strict"
+strict = { allowlist = ["r"] }
+"#,
+    )
+    .unwrap();
+    {
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        store
+            .set_runtime_config("gateway", &serde_json::to_string(&updated).unwrap())
+            .unwrap();
+        store
+            .replace_adapter_config(&updated.adapter_connections, &updated.adapter_rooms)
+            .unwrap();
+        store
+            .set_runtime_config(
+                "permission",
+                &serde_json::to_string(&updated_bootstrap.permission).unwrap(),
+            )
+            .unwrap();
+    }
+
+    assert!(gateway.reload_runtime_config().unwrap());
+    let repo = gateway.runtime().bridge().repository();
+    assert!(repo.get_room(&RoomId::new("fixture:room/1")).is_some());
+    assert!(repo.get_room(&RoomId::new("fixture:room/3")).is_some());
+    assert!(repo.get_room(&RoomId::new("config:room/9")).is_some());
+    assert!(repo.get_room(&RoomId::new("fixture:room/2")).is_none());
+    assert!(!repo.merged_room_exists(&ccb_proto::ids::MergedRoomId::new("M1")));
+    assert!(repo.merged_room_exists(&ccb_proto::ids::MergedRoomId::new("M2")));
+    let members = repo.rooms_in_merged_room(&ccb_proto::ids::MergedRoomId::new("M2"));
+    assert!(members.contains(&RoomId::new("fixture:room/3")));
+    assert!(members.contains(&RoomId::new("config:room/9")));
+    let permission = gateway.runtime().bus().permissions().config();
+    assert!(permission.strict.allowlist.contains("r"));
+    assert!(!permission.strict.allowlist.contains("s"));
+    let reload_log = std::fs::read_to_string(&reload_capture).unwrap_or_default();
+    assert_eq!(
+        reload_log
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        1,
+        "{reload_log}"
+    );
+    assert!(!gateway.reload_runtime_config().unwrap());
+
+    gateway.shutdown();
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&reload_capture);
+}

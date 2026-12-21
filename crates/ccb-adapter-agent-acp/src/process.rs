@@ -8,10 +8,12 @@ use crate::adapter::{
 use crate::session::SharedAgentSessionStore;
 use crate::sqlite_session::SqliteAgentSessionStore;
 use ccb_proto::adapter_wire::{
-    ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, SenderBinding, WireResult,
+    ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
+    SenderBinding, WireResult,
 };
+use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
-use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use ccb_proto::profile::{RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde::{Deserialize, Serialize};
@@ -35,7 +37,7 @@ pub enum AgentPermission {
     Reject,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
     pub adapter_id: String,
@@ -70,6 +72,59 @@ fn default_session_db_path() -> String {
     "state/agent_sessions.sqlite3".into()
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpConnectionSettings {
+    argv: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    permission: AgentPermission,
+    #[serde(default)]
+    mcp_command: Option<String>,
+    #[serde(default = "default_session_db_path")]
+    session_db_path: String,
+    #[serde(default)]
+    initialize_timeout_secs: Option<u64>,
+    #[serde(default)]
+    session_timeout_secs: Option<u64>,
+    #[serde(default)]
+    prompt_timeout_secs: Option<u64>,
+    #[serde(default)]
+    control_socket: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcpRoomSettings {
+    sender_id: String,
+    #[serde(default)]
+    room_name: Option<String>,
+    #[serde(default)]
+    sender_name: Option<String>,
+}
+
+/// 适配器配置来源：独立运行时读 TOML，网关托管时读数据库。
+#[derive(Debug, Clone)]
+pub enum ConfigSource {
+    Toml(String),
+    Database { db_path: String, adapter_id: String },
+}
+
+impl ConfigSource {
+    pub fn load(&self) -> Result<ProcessConfig, String> {
+        match self {
+            Self::Toml(path) => ProcessConfig::load(path),
+            Self::Database {
+                db_path,
+                adapter_id,
+            } => ProcessConfig::from_db(db_path, adapter_id),
+        }
+    }
+}
+
 impl ProcessConfig {
     pub fn from_toml_str(input: &str) -> Result<Self, String> {
         toml::from_str(input).map_err(|error| format!("invalid agent adapter config: {error}"))
@@ -80,6 +135,75 @@ impl ProcessConfig {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("read agent adapter config {}: {error}", path.display()))?;
         Self::from_toml_str(&text)
+    }
+
+    pub fn from_db(db_path: &str, adapter_id: &str) -> Result<Self, String> {
+        let (connections, rooms) = ccb_store::load_adapter_config(db_path, adapter_id)
+            .map_err(|error| format!("load adapter config: {error}"))?;
+        if connections.len() != 1 {
+            return Err(format!(
+                "acp adapter {adapter_id} requires exactly one adapter connection, found {}",
+                connections.len()
+            ));
+        }
+        if rooms.len() != 1 {
+            return Err(format!(
+                "acp adapter {adapter_id} requires exactly one adapter room, found {}",
+                rooms.len()
+            ));
+        }
+        let connection = &connections[0];
+        let room = &rooms[0];
+        if room.connection_id != connection.id {
+            return Err(format!(
+                "room {} is bound to connection {}, expected {}",
+                room.room_id, room.connection_id, connection.id
+            ));
+        }
+        let connection_settings: AcpConnectionSettings =
+            serde_json::from_value(connection.settings.clone()).map_err(|error| {
+                format!(
+                    "adapter connection {} invalid settings: {error}",
+                    connection.id
+                )
+            })?;
+        let room_settings: AcpRoomSettings = serde_json::from_value(room.settings.clone())
+            .map_err(|error| format!("room {} invalid settings: {error}", room.room_id))?;
+        let config = Self {
+            adapter_id: adapter_id.to_string(),
+            room_id: room.room_id.clone(),
+            sender_id: room_settings.sender_id,
+            room_name: room_settings.room_name,
+            sender_name: room_settings.sender_name,
+            argv: connection_settings.argv,
+            cwd: connection_settings.cwd,
+            env: connection_settings.env,
+            permission: connection_settings.permission,
+            mcp_command: connection_settings.mcp_command,
+            session_db_path: connection_settings.session_db_path,
+            initialize_timeout_secs: connection_settings.initialize_timeout_secs,
+            session_timeout_secs: connection_settings.session_timeout_secs,
+            prompt_timeout_secs: connection_settings.prompt_timeout_secs,
+            control_socket: connection_settings.control_socket,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn same_process_config(&self, other: &Self) -> bool {
+        self.adapter_id == other.adapter_id
+            && self.room_id == other.room_id
+            && self.sender_id == other.sender_id
+            && self.argv == other.argv
+            && self.cwd == other.cwd
+            && self.env == other.env
+            && self.permission == other.permission
+            && self.mcp_command == other.mcp_command
+            && self.session_db_path == other.session_db_path
+            && self.initialize_timeout_secs == other.initialize_timeout_secs
+            && self.session_timeout_secs == other.session_timeout_secs
+            && self.prompt_timeout_secs == other.prompt_timeout_secs
+            && self.control_socket == other.control_socket
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -141,7 +265,18 @@ impl SharedWriter {
 }
 
 pub fn run(config: ProcessConfig) -> Result<(), String> {
-    config.validate()?;
+    run_loop(config, None)
+}
+
+pub fn run_with_source(source: ConfigSource) -> Result<(), String> {
+    let config = source.load()?;
+    run_loop(config, Some(source))
+}
+
+fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), String> {
+    let mut current_config = config;
+    current_config.validate()?;
+    let config = &current_config;
     let endpoint = required_env(MCP_ENDPOINT_ENV)?;
     let token = required_env(MCP_TOKEN_ENV)?;
 
@@ -188,37 +323,16 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
         env: mcp_env,
     });
 
-    let adapter_id = AdapterId::new(config.adapter_id);
-    let room_id = RoomId::new(config.room_id);
-    let sender_id = SenderId::new(config.sender_id);
     let writer = SharedWriter::new();
-    let room_profiles = config
-        .room_name
-        .as_ref()
-        .map(|name| {
-            vec![RoomProfile {
-                room_id: room_id.clone(),
-                name: Some(name.trim().to_string()),
-                avatar: None,
-            }]
-        })
-        .unwrap_or_default();
-    let sender_profile = config.sender_name.as_ref().map(|name| SenderProfile {
-        nickname: Some(name.trim().to_string()),
-        card: None,
-        avatar: None,
-    });
+    let registration = registration_for(config);
+    let adapter_id = AdapterId::new(config.adapter_id.clone());
     writer
         .send(&AdapterToHost::Register {
             version: ADAPTER_WIRE_VERSION,
-            adapter_id: adapter_id.clone(),
-            rooms: vec![Room::new(room_id.clone(), adapter_id)],
-            senders: vec![SenderBinding {
-                room_id: room_id.clone(),
-                sender_id,
-                profile: sender_profile,
-            }],
-            room_profiles,
+            adapter_id,
+            rooms: registration.rooms,
+            senders: registration.senders,
+            room_profiles: registration.room_profiles,
         })
         .map_err(|error| format!("send register: {error}"))?;
 
@@ -279,6 +393,24 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
                     .map_err(|error| format!("send deliver result: {error}"))?;
             }
             HostToAdapter::IngestResult { .. } => {}
+            HostToAdapter::ReloadConfig { request_id } => {
+                let result = match reload_config(source.as_ref(), &current_config) {
+                    Ok((next_config, outcome)) => {
+                        current_config = next_config;
+                        WireResult::Ok { value: outcome }
+                    }
+                    Err(message) => WireResult::Err {
+                        error: PortError {
+                            code: ErrorCode::InvalidArgument,
+                            message,
+                            retryable: false,
+                        },
+                    },
+                };
+                writer
+                    .send(&AdapterToHost::Reloaded { request_id, result })
+                    .map_err(|error| format!("send reloaded: {error}"))?;
+            }
             HostToAdapter::Shutdown => break,
         }
     }
@@ -288,6 +420,63 @@ pub fn run(config: ProcessConfig) -> Result<(), String> {
     }
     adapter.shutdown();
     Ok(())
+}
+
+fn registration_for(config: &ProcessConfig) -> AdapterRegistration {
+    let adapter_id = AdapterId::new(config.adapter_id.clone());
+    let room_id = RoomId::new(config.room_id.clone());
+    let sender_id = SenderId::new(config.sender_id.clone());
+    let room_profiles = config
+        .room_name
+        .as_ref()
+        .map(|name| {
+            vec![RoomProfile {
+                room_id: room_id.clone(),
+                name: Some(name.trim().to_string()),
+                avatar: None,
+            }]
+        })
+        .unwrap_or_default();
+    let sender_profile = config.sender_name.as_ref().map(|name| SenderProfile {
+        nickname: Some(name.trim().to_string()),
+        card: None,
+        avatar: None,
+    });
+    AdapterRegistration {
+        rooms: vec![Room::new(room_id.clone(), adapter_id)],
+        senders: vec![SenderBinding {
+            room_id,
+            sender_id,
+            profile: sender_profile,
+        }],
+        room_profiles,
+    }
+}
+
+fn reload_config(
+    source: Option<&ConfigSource>,
+    current: &ProcessConfig,
+) -> Result<(ProcessConfig, AdapterReloadOutcome), String> {
+    let Some(source) = source else {
+        return Ok((
+            current.clone(),
+            AdapterReloadOutcome {
+                registration: registration_for(current),
+                restart_required: false,
+            },
+        ));
+    };
+    let next = source.load()?;
+    next.validate()?;
+    let restart_required = !next.same_process_config(current);
+    let registration = registration_for(&next);
+    Ok((
+        next,
+        AdapterReloadOutcome {
+            registration,
+            restart_required,
+        },
+    ))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -511,6 +700,64 @@ unknown_field = 1
         )
         .unwrap_err();
         assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn loads_process_config_from_adapter_tables() {
+        use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig};
+        let path = std::env::temp_dir().join(format!(
+            "ccb-acp-config-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connections = vec![AdapterConnectionConfig {
+            id: "doubao-main".into(),
+            adapter_id: "doubao".into(),
+            settings: serde_json::json!({
+                "argv": ["agent", "serve"],
+                "cwd": "/tmp/workspace",
+                "env": {"KEY": "value"},
+                "permission": "allow",
+                "mcp_command": "/opt/ccb/ccb-mcp-stdio",
+                "session_db_path": "/tmp/sessions.sqlite3",
+                "prompt_timeout_secs": 42
+            }),
+        }];
+        let rooms = vec![AdapterRoomConfig {
+            room_id: "agent:doubao/room-1".into(),
+            adapter_id: "doubao".into(),
+            connection_id: "doubao-main".into(),
+            settings: serde_json::json!({
+                "sender_id": "doubao",
+                "room_name": "豆包房间",
+                "sender_name": "豆包"
+            }),
+        }];
+        {
+            let mut store = ccb_store::SqliteStore::open(&path).unwrap();
+            store.replace_adapter_config(&connections, &rooms).unwrap();
+        }
+        let config = ProcessConfig::from_db(path.to_str().unwrap(), "doubao").unwrap();
+        assert_eq!(config.adapter_id, "doubao");
+        assert_eq!(config.room_id, "agent:doubao/room-1");
+        assert_eq!(config.sender_id, "doubao");
+        assert_eq!(config.room_name.as_deref(), Some("豆包房间"));
+        assert_eq!(config.sender_name.as_deref(), Some("豆包"));
+        assert_eq!(config.argv, ["agent", "serve"]);
+        assert_eq!(config.cwd.as_deref(), Some("/tmp/workspace"));
+        assert_eq!(config.env.get("KEY").map(String::as_str), Some("value"));
+        assert_eq!(
+            config.mcp_command.as_deref(),
+            Some("/opt/ccb/ccb-mcp-stdio")
+        );
+        assert_eq!(config.session_db_path, "/tmp/sessions.sqlite3");
+        assert_eq!(config.prompt_timeout_secs, Some(42));
+        let error = ProcessConfig::from_db(path.to_str().unwrap(), "missing").unwrap_err();
+        assert!(error.contains("exactly one adapter connection"), "{error}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

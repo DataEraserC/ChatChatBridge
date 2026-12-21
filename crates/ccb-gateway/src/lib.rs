@@ -5,7 +5,9 @@
 
 mod adapter_process;
 
-use adapter_process::{AdapterEvent, ExternalAdapter};
+use adapter_process::{
+    AdapterEvent, ExternalAdapter, StartedExternalAdapter, validate_registration,
+};
 use ccb_core::bridge::Bridge;
 use ccb_core::repository::{ApprovalAuditStore, Repository};
 use ccb_extension::approval::new_approval_handle_with_store;
@@ -22,7 +24,7 @@ use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_DISPATCH, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::adapter_wire::{AdapterToHost, SenderBinding, WireResult};
+use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, SenderBinding, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::message::DeliveryKey;
@@ -34,7 +36,7 @@ use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -134,7 +136,7 @@ impl GatewayConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterProcessConfig {
     pub adapter_id: String,
@@ -180,6 +182,9 @@ struct AdapterSlot {
     adapter: Option<ExternalAdapter>,
     restart_at: Option<Instant>,
     backoff: Duration,
+    config_fingerprint: String,
+    uses_db_config: bool,
+    accept_new_registration: bool,
 }
 
 impl AdapterSlot {
@@ -221,6 +226,10 @@ pub struct Gateway {
     poll_interval: Duration,
     flush_interval: Duration,
     last_flush: Instant,
+    config: GatewayConfig,
+    database_path: String,
+    last_config_fingerprint: String,
+    last_reload_error: Option<String>,
 }
 
 fn resolve_runtime_configs(
@@ -351,6 +360,84 @@ fn validate_adapter_config(config: &GatewayConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn adapter_config_fingerprint(config: &GatewayConfig, adapter_id: &str) -> String {
+    let mut connections: Vec<AdapterConnectionConfig> = config
+        .adapter_connections
+        .iter()
+        .filter(|connection| connection.adapter_id == adapter_id)
+        .cloned()
+        .collect();
+    connections.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut rooms: Vec<AdapterRoomConfig> = config
+        .adapter_rooms
+        .iter()
+        .filter(|room| room.adapter_id == adapter_id)
+        .cloned()
+        .collect();
+    rooms.sort_by(|a, b| a.room_id.cmp(&b.room_id));
+    serde_json::to_string(&(connections, rooms)).unwrap_or_default()
+}
+
+fn runtime_config_fingerprint(config: &GatewayConfig, permission: &PermissionConfig) -> String {
+    serde_json::to_string(&(config, permission)).unwrap_or_default()
+}
+
+fn adapter_env(
+    mcp_endpoint: &str,
+    mcp_token: &str,
+    database_path: &str,
+    adapter_id: &str,
+    uses_db_config: bool,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("CCB_GATEWAY_MCP_ENDPOINT".into(), mcp_endpoint.to_string()),
+        ("CCB_GATEWAY_MCP_TOKEN".into(), mcp_token.to_string()),
+    ];
+    if uses_db_config {
+        env.push(("CCB_ADAPTER_CONFIG_DB".into(), database_path.to_string()));
+        env.push(("CCB_ADAPTER_ID".into(), adapter_id.to_string()));
+    }
+    env
+}
+
+fn load_runtime_state(
+    store: &SqliteStore,
+    database_path: &str,
+    fallback_permission: &PermissionConfig,
+) -> Result<(GatewayConfig, PermissionConfig, String), String> {
+    let raw = store
+        .get_runtime_config("gateway")
+        .map_err(|error| format!("load gateway config: {error}"))?
+        .ok_or_else(|| "runtime_config gateway is missing".to_string())?;
+    let mut config: GatewayConfig = serde_json::from_str(&raw)
+        .map_err(|error| format!("decode stored gateway config: {error}"))?;
+    config.database_path = database_path.to_string();
+    config.adapter_connections = store
+        .list_adapter_connections()
+        .map_err(|error| format!("load adapter connections: {error}"))?;
+    config.adapter_rooms = store
+        .list_adapter_rooms()
+        .map_err(|error| format!("load adapter rooms: {error}"))?;
+    validate_adapter_config(&config)?;
+    let permission = match store
+        .get_runtime_config("permission")
+        .map_err(|error| format!("load permission config: {error}"))?
+    {
+        Some(raw) => {
+            let permission: PermissionConfig = serde_json::from_str(&raw)
+                .map_err(|error| format!("decode stored permission config: {error}"))?;
+            let loaded = BootstrapConfig { permission };
+            loaded
+                .validate()
+                .map_err(|error| format!("invalid stored permission config: {error}"))?;
+            loaded.permission
+        }
+        None => fallback_permission.clone(),
+    };
+    let fingerprint = runtime_config_fingerprint(&config, &permission);
+    Ok((config, permission, fingerprint))
+}
+
 impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let mut store = SqliteStore::open(&config.database_path)
@@ -395,10 +482,6 @@ impl Gateway {
             .map_err(|e| format!("mcp endpoint local_addr: {e}"))?
             .to_string();
         let mcp_token = generate_token();
-        let host_env = vec![
-            ("CCB_GATEWAY_MCP_ENDPOINT".into(), mcp_endpoint.clone()),
-            ("CCB_GATEWAY_MCP_TOKEN".into(), mcp_token.clone()),
-        ];
 
         let mut external_adapters = BTreeMap::new();
         let mut mcp_senders = HashMap::new();
@@ -416,15 +499,17 @@ impl Gateway {
                 Duration::from_secs(adapter_config.startup_timeout_secs.unwrap_or(5));
             let deliver_timeout =
                 Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(10));
-            let mut adapter_env = host_env.clone();
-            if config
+            let uses_db_config = config
                 .adapter_connections
                 .iter()
-                .any(|connection| connection.adapter_id == adapter_config.adapter_id)
-            {
-                adapter_env.push(("CCB_ADAPTER_CONFIG_DB".into(), config.database_path.clone()));
-                adapter_env.push(("CCB_ADAPTER_ID".into(), adapter_config.adapter_id.clone()));
-            }
+                .any(|connection| connection.adapter_id == adapter_config.adapter_id);
+            let adapter_env = adapter_env(
+                &mcp_endpoint,
+                &mcp_token,
+                &config.database_path,
+                &adapter_config.adapter_id,
+                uses_db_config,
+            );
             let mut started = ExternalAdapter::start(
                 adapter_config,
                 &adapter_env,
@@ -485,6 +570,12 @@ impl Gateway {
                     adapter: Some(started.adapter),
                     restart_at: None,
                     backoff: RESTART_BACKOFF_INITIAL,
+                    config_fingerprint: adapter_config_fingerprint(
+                        &config,
+                        &adapter_config.adapter_id,
+                    ),
+                    uses_db_config,
+                    accept_new_registration: false,
                 },
             );
         }
@@ -604,6 +695,8 @@ impl Gateway {
 
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
+        let last_config_fingerprint = runtime_config_fingerprint(&config, &bootstrap.permission);
+        let database_path = config.database_path.clone();
 
         Ok(Self {
             runtime,
@@ -618,6 +711,10 @@ impl Gateway {
             poll_interval,
             flush_interval,
             last_flush: Instant::now(),
+            config,
+            database_path,
+            last_config_fingerprint,
+            last_reload_error: None,
         })
     }
 
@@ -635,6 +732,17 @@ impl Gateway {
         std::thread::sleep(poll_timeout);
 
         self.supervise_plugins();
+
+        match self.reload_runtime_config() {
+            Ok(true) => dirty = true,
+            Ok(false) => self.last_reload_error = None,
+            Err(error) => {
+                if self.last_reload_error.as_deref() != Some(error.as_str()) {
+                    eprintln!("ccb-gateway: config reload failed: {error}");
+                    self.last_reload_error = Some(error);
+                }
+            }
+        }
 
         if self.poll_external_adapters() {
             dirty = true;
@@ -794,6 +902,11 @@ impl Gateway {
                     AdapterEvent::Message(AdapterToHost::Register { .. }) => {
                         eprintln!("ccb-gateway: adapter {adapter_id} sent duplicate register");
                     }
+                    AdapterEvent::Message(AdapterToHost::Reloaded { .. }) => {
+                        eprintln!(
+                            "ccb-gateway: adapter {adapter_id} sent unexpected reload result"
+                        );
+                    }
                     AdapterEvent::Message(AdapterToHost::UpdateRoom {
                         room_id,
                         name,
@@ -924,8 +1037,33 @@ impl Gateway {
         dirty
     }
 
+    fn spawn_adapter(
+        &self,
+        config: &AdapterProcessConfig,
+        uses_db_config: bool,
+        startup_timeout: Duration,
+        deliver_timeout: Duration,
+    ) -> Result<StartedExternalAdapter, String> {
+        let env = adapter_env(
+            &self.mcp_endpoint,
+            &self.mcp_token,
+            &self.database_path,
+            &config.adapter_id,
+            uses_db_config,
+        );
+        ExternalAdapter::start(config, &env, startup_timeout, deliver_timeout)
+    }
+
     fn restart_adapter(&mut self, adapter_id: &str) -> Result<(), String> {
-        let (config, startup_timeout, deliver_timeout, expected_rooms, expected_senders) = {
+        let (
+            config,
+            startup_timeout,
+            deliver_timeout,
+            expected_rooms,
+            expected_senders,
+            uses_db_config,
+            accept_new_registration,
+        ) = {
             let slot = self
                 .external_adapters
                 .get(adapter_id)
@@ -936,22 +1074,35 @@ impl Gateway {
                 slot.deliver_timeout,
                 slot.expected_rooms.clone(),
                 slot.expected_senders.clone(),
+                slot.uses_db_config,
+                slot.accept_new_registration,
             )
         };
-        let host_env = vec![
-            ("CCB_GATEWAY_MCP_ENDPOINT".into(), self.mcp_endpoint.clone()),
-            ("CCB_GATEWAY_MCP_TOKEN".into(), self.mcp_token.clone()),
-        ];
         let mut started =
-            ExternalAdapter::start(&config, &host_env, startup_timeout, deliver_timeout)?;
-        if let Err(error) = validate_restart_registration(
-            &expected_rooms,
-            &expected_senders,
-            &started.rooms,
-            &started.senders,
-        ) {
+            self.spawn_adapter(&config, uses_db_config, startup_timeout, deliver_timeout)?;
+        if !accept_new_registration
+            && let Err(error) = validate_restart_registration(
+                &expected_rooms,
+                &expected_senders,
+                &started.rooms,
+                &started.senders,
+            )
+        {
             started.adapter.shutdown();
             return Err(format!("restart registration rejected: {error}"));
+        }
+        if accept_new_registration {
+            let slot = self
+                .external_adapters
+                .get_mut(adapter_id)
+                .expect("adapter slot exists");
+            slot.expected_rooms = normalized_rooms(started.rooms.clone());
+            slot.expected_senders = normalized_senders(started.senders.clone());
+            let config_snapshot = self.config.clone();
+            if let Err(error) = self.rebuild_topology(&config_snapshot) {
+                started.adapter.shutdown();
+                return Err(error);
+            }
         }
         if let Err(error) = apply_registration_profiles(
             self.runtime.bridge_mut(),
@@ -968,7 +1119,478 @@ impl Gateway {
         slot.adapter = Some(started.adapter);
         slot.restart_at = None;
         slot.backoff = RESTART_BACKOFF_INITIAL;
+        slot.accept_new_registration = false;
         eprintln!("ccb-gateway: adapter {adapter_id} restarted");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_adapter_restart(
+        &mut self,
+        adapter_id: &str,
+        desired: &AdapterProcessConfig,
+        desired_startup: Duration,
+        desired_deliver: Duration,
+        desired_fingerprint: String,
+        desired_uses_db: bool,
+        old_rooms: Vec<Room>,
+        old_senders: Vec<SenderBinding>,
+    ) {
+        if let Some(mut old) = self.external_adapters.remove(adapter_id)
+            && let Some(mut adapter) = old.adapter.take()
+        {
+            adapter.shutdown();
+        }
+        let now = Instant::now();
+        self.external_adapters.insert(
+            adapter_id.to_string(),
+            AdapterSlot {
+                config: desired.clone(),
+                startup_timeout: desired_startup,
+                deliver_timeout: desired_deliver,
+                expected_rooms: old_rooms,
+                expected_senders: old_senders,
+                adapter: None,
+                restart_at: Some(now + RESTART_BACKOFF_INITIAL),
+                backoff: RESTART_BACKOFF_INITIAL,
+                config_fingerprint: desired_fingerprint,
+                uses_db_config: desired_uses_db,
+                accept_new_registration: true,
+            },
+        );
+    }
+
+    pub fn reload_runtime_config(&mut self) -> Result<bool, String> {
+        let current_permission = self.runtime.bus().permissions().config().clone();
+        let (config, permission, fingerprint) = {
+            let store = self.runtime.bridge().repository();
+            load_runtime_state(store, &self.database_path, &current_permission)?
+        };
+        if fingerprint == self.last_config_fingerprint {
+            return Ok(false);
+        }
+        self.apply_runtime_state(config, permission)?;
+        self.last_config_fingerprint = fingerprint;
+        self.last_reload_error = None;
+        eprintln!("ccb-gateway: runtime config reloaded");
+        Ok(true)
+    }
+
+    fn apply_runtime_state(
+        &mut self,
+        config: GatewayConfig,
+        permission: PermissionConfig,
+    ) -> Result<(), String> {
+        validate_adapter_config(&config)?;
+        let mut desired_adapters: BTreeMap<String, AdapterProcessConfig> = BTreeMap::new();
+        for adapter in &config.adapters {
+            if adapter.adapter_id.trim().is_empty() {
+                return Err("adapter adapter_id must not be empty".into());
+            }
+            if desired_adapters
+                .insert(adapter.adapter_id.clone(), adapter.clone())
+                .is_some()
+            {
+                return Err(format!("duplicate adapter_id {}", adapter.adapter_id));
+            }
+        }
+        if permission.mode == PermissionMode::Plugin {
+            let authority = permission.authority.as_ref().ok_or_else(|| {
+                "permission.mode=plugin requires permission.authority".to_string()
+            })?;
+            let manifest = self
+                .plugins
+                .get(authority.as_str())
+                .map(|slot| &slot.expected_manifest)
+                .ok_or_else(|| {
+                    format!(
+                        "permission authority plugin {authority} is not configured in [[plugins]]"
+                    )
+                })?;
+            if !manifest
+                .capabilities
+                .contains(&PluginCapability::Permission)
+            {
+                return Err(format!(
+                    "permission authority plugin {authority} does not declare permission capability"
+                ));
+            }
+        }
+
+        let mut profiles_to_apply: Vec<(Vec<RoomProfile>, Vec<SenderBinding>)> = Vec::new();
+        let adapter_ids: Vec<String> = desired_adapters.keys().cloned().collect();
+        for adapter_id in adapter_ids {
+            let desired = desired_adapters
+                .get(&adapter_id)
+                .expect("adapter id collected from keys");
+            let desired_startup = Duration::from_secs(desired.startup_timeout_secs.unwrap_or(5));
+            let desired_deliver = Duration::from_secs(desired.deliver_timeout_secs.unwrap_or(10));
+            let desired_uses_db = config
+                .adapter_connections
+                .iter()
+                .any(|connection| connection.adapter_id == adapter_id);
+            let desired_fingerprint = adapter_config_fingerprint(&config, &adapter_id);
+            let existing = self.external_adapters.get(&adapter_id).map(|slot| {
+                (
+                    slot.config.clone(),
+                    slot.startup_timeout,
+                    slot.deliver_timeout,
+                    slot.expected_rooms.clone(),
+                    slot.expected_senders.clone(),
+                    slot.uses_db_config,
+                    slot.config_fingerprint.clone(),
+                )
+            });
+            match existing {
+                None => {
+                    let started = self.spawn_adapter(
+                        desired,
+                        desired_uses_db,
+                        desired_startup,
+                        desired_deliver,
+                    )?;
+                    let expected_rooms = normalized_rooms(started.rooms);
+                    let expected_senders = normalized_senders(started.senders.clone());
+                    profiles_to_apply.push((started.room_profiles, started.senders));
+                    self.external_adapters.insert(
+                        adapter_id.clone(),
+                        AdapterSlot {
+                            config: desired.clone(),
+                            startup_timeout: desired_startup,
+                            deliver_timeout: desired_deliver,
+                            expected_rooms,
+                            expected_senders,
+                            adapter: Some(started.adapter),
+                            restart_at: None,
+                            backoff: RESTART_BACKOFF_INITIAL,
+                            config_fingerprint: desired_fingerprint,
+                            uses_db_config: desired_uses_db,
+                            accept_new_registration: false,
+                        },
+                    );
+                }
+                Some((
+                    old_config,
+                    old_startup,
+                    old_deliver,
+                    old_rooms,
+                    old_senders,
+                    old_uses_db,
+                    old_fingerprint,
+                )) => {
+                    let process_changed = old_config != *desired
+                        || old_startup != desired_startup
+                        || old_deliver != desired_deliver
+                        || old_uses_db != desired_uses_db;
+                    if process_changed {
+                        if let Some(mut old) = self.external_adapters.remove(&adapter_id)
+                            && let Some(mut adapter) = old.adapter.take()
+                        {
+                            adapter.shutdown();
+                        }
+                        match self.spawn_adapter(
+                            desired,
+                            desired_uses_db,
+                            desired_startup,
+                            desired_deliver,
+                        ) {
+                            Ok(started) => {
+                                let expected_rooms = normalized_rooms(started.rooms);
+                                let expected_senders = normalized_senders(started.senders.clone());
+                                profiles_to_apply.push((started.room_profiles, started.senders));
+                                self.external_adapters.insert(
+                                    adapter_id.clone(),
+                                    AdapterSlot {
+                                        config: desired.clone(),
+                                        startup_timeout: desired_startup,
+                                        deliver_timeout: desired_deliver,
+                                        expected_rooms,
+                                        expected_senders,
+                                        adapter: Some(started.adapter),
+                                        restart_at: None,
+                                        backoff: RESTART_BACKOFF_INITIAL,
+                                        config_fingerprint: desired_fingerprint,
+                                        uses_db_config: desired_uses_db,
+                                        accept_new_registration: false,
+                                    },
+                                );
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "ccb-gateway: adapter {adapter_id} restart for config change failed: {error}"
+                                );
+                                self.schedule_adapter_restart(
+                                    &adapter_id,
+                                    desired,
+                                    desired_startup,
+                                    desired_deliver,
+                                    desired_fingerprint,
+                                    desired_uses_db,
+                                    old_rooms,
+                                    old_senders,
+                                );
+                            }
+                        }
+                    } else if old_fingerprint != desired_fingerprint {
+                        let reload_result = self
+                            .external_adapters
+                            .get_mut(&adapter_id)
+                            .and_then(|slot| slot.adapter.as_mut())
+                            .map(|adapter| adapter.reload_config(desired_deliver));
+                        match reload_result {
+                            Some(Ok(outcome)) => {
+                                let adapter = AdapterId::new(adapter_id.clone());
+                                if let Err(error) = validate_registration(
+                                    &adapter_id,
+                                    ADAPTER_WIRE_VERSION,
+                                    &adapter,
+                                    &outcome.registration.rooms,
+                                    &outcome.registration.senders,
+                                    &outcome.registration.room_profiles,
+                                ) {
+                                    eprintln!(
+                                        "ccb-gateway: adapter {adapter_id} config reload registration rejected: {error}"
+                                    );
+                                    self.schedule_adapter_restart(
+                                        &adapter_id,
+                                        desired,
+                                        desired_startup,
+                                        desired_deliver,
+                                        desired_fingerprint,
+                                        desired_uses_db,
+                                        old_rooms,
+                                        old_senders,
+                                    );
+                                } else if outcome.restart_required {
+                                    if let Some(mut old) =
+                                        self.external_adapters.remove(&adapter_id)
+                                        && let Some(mut adapter) = old.adapter.take()
+                                    {
+                                        adapter.shutdown();
+                                    }
+                                    match self.spawn_adapter(
+                                        desired,
+                                        desired_uses_db,
+                                        desired_startup,
+                                        desired_deliver,
+                                    ) {
+                                        Ok(started) => {
+                                            let expected_rooms = normalized_rooms(started.rooms);
+                                            let expected_senders =
+                                                normalized_senders(started.senders.clone());
+                                            profiles_to_apply
+                                                .push((started.room_profiles, started.senders));
+                                            self.external_adapters.insert(
+                                                adapter_id.clone(),
+                                                AdapterSlot {
+                                                    config: desired.clone(),
+                                                    startup_timeout: desired_startup,
+                                                    deliver_timeout: desired_deliver,
+                                                    expected_rooms,
+                                                    expected_senders,
+                                                    adapter: Some(started.adapter),
+                                                    restart_at: None,
+                                                    backoff: RESTART_BACKOFF_INITIAL,
+                                                    config_fingerprint: desired_fingerprint,
+                                                    uses_db_config: desired_uses_db,
+                                                    accept_new_registration: false,
+                                                },
+                                            );
+                                        }
+                                        Err(error) => {
+                                            eprintln!(
+                                                "ccb-gateway: adapter {adapter_id} restart for config reload failed: {error}"
+                                            );
+                                            self.schedule_adapter_restart(
+                                                &adapter_id,
+                                                desired,
+                                                desired_startup,
+                                                desired_deliver,
+                                                desired_fingerprint,
+                                                desired_uses_db,
+                                                old_rooms,
+                                                old_senders,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    if let Some(slot) = self.external_adapters.get_mut(&adapter_id)
+                                    {
+                                        slot.expected_rooms =
+                                            normalized_rooms(outcome.registration.rooms.clone());
+                                        slot.expected_senders = normalized_senders(
+                                            outcome.registration.senders.clone(),
+                                        );
+                                        slot.config_fingerprint = desired_fingerprint;
+                                        slot.accept_new_registration = false;
+                                    }
+                                    profiles_to_apply.push((
+                                        outcome.registration.room_profiles,
+                                        outcome.registration.senders,
+                                    ));
+                                }
+                            }
+                            Some(Err(error)) => {
+                                eprintln!(
+                                    "ccb-gateway: adapter {adapter_id} config reload failed: {:?} {}; restarting",
+                                    error.code, error.message
+                                );
+                                self.schedule_adapter_restart(
+                                    &adapter_id,
+                                    desired,
+                                    desired_startup,
+                                    desired_deliver,
+                                    desired_fingerprint,
+                                    desired_uses_db,
+                                    old_rooms,
+                                    old_senders,
+                                );
+                            }
+                            None => {
+                                if let Some(slot) = self.external_adapters.get_mut(&adapter_id) {
+                                    slot.config_fingerprint = desired_fingerprint;
+                                    slot.accept_new_registration = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let removed: Vec<String> = self
+            .external_adapters
+            .keys()
+            .filter(|adapter_id| !desired_adapters.contains_key(*adapter_id))
+            .cloned()
+            .collect();
+        for adapter_id in removed {
+            if let Some(mut slot) = self.external_adapters.remove(&adapter_id)
+                && let Some(mut adapter) = slot.adapter.take()
+            {
+                adapter.shutdown();
+            }
+        }
+
+        self.rebuild_topology(&config)?;
+        for (room_profiles, senders) in profiles_to_apply {
+            apply_registration_profiles(self.runtime.bridge_mut(), &room_profiles, &senders)?;
+        }
+        if self.runtime.bus().permissions().config() != &permission {
+            if permission.mode == PermissionMode::Plugin {
+                let authority = permission.authority.as_ref().ok_or_else(|| {
+                    "permission.mode=plugin requires permission.authority".to_string()
+                })?;
+                let handle = self
+                    .plugins
+                    .get(authority.as_str())
+                    .map(|slot| slot.handle.clone())
+                    .ok_or_else(|| format!("unknown permission authority plugin {authority}"))?;
+                let remote = RemotePermissionPlugin::new(handle);
+                let permissions = self.runtime.bus_mut().permissions_mut();
+                permissions.set_plugin(Some(Box::new(remote)));
+                permissions.set_config(permission);
+            } else {
+                let permissions = self.runtime.bus_mut().permissions_mut();
+                permissions.set_plugin(None);
+                permissions.set_config(permission);
+            }
+        }
+        self.config = config;
+        Ok(())
+    }
+
+    fn rebuild_topology(&mut self, config: &GatewayConfig) -> Result<(), String> {
+        let mut desired: BTreeMap<String, Room> = BTreeMap::new();
+        for room_config in &config.rooms {
+            let mut room = Room::new(
+                RoomId::new(room_config.id.clone()),
+                AdapterId::new(room_config.adapter_id.clone()),
+            );
+            room.capabilities = room_config.capabilities.clone();
+            if let Some(existing) = self.runtime.bridge().repository().get_room(&room.id) {
+                room.name = existing.name;
+                room.avatar = existing.avatar;
+            }
+            if let Some(previous) = desired.insert(room_config.id.clone(), room) {
+                if previous.adapter_id.as_str() != room_config.adapter_id {
+                    return Err(format!(
+                        "duplicate room {} configured with different adapters",
+                        room_config.id
+                    ));
+                }
+            }
+        }
+        for (adapter_id, slot) in &self.external_adapters {
+            for room in &slot.expected_rooms {
+                if let Some(existing) = desired.get(room.id.as_str()) {
+                    if existing.adapter_id.as_str() != adapter_id {
+                        return Err(format!(
+                            "adapter room {} already configured with adapter {}",
+                            room.id, existing.adapter_id
+                        ));
+                    }
+                    continue;
+                }
+                let mut built = room.clone();
+                if let Some(existing) = self.runtime.bridge().repository().get_room(&built.id) {
+                    built.name = existing.name;
+                    built.avatar = existing.avatar;
+                }
+                desired.insert(room.id.as_str().to_string(), built);
+            }
+        }
+        let mut merged_ids = BTreeSet::new();
+        for merged in &config.merged_rooms {
+            if merged.id.trim().is_empty() {
+                return Err("merged room id must not be empty".into());
+            }
+            if !merged_ids.insert(merged.id.clone()) {
+                return Err(format!("duplicate merged room {}", merged.id));
+            }
+            for room_id in &merged.rooms {
+                if !desired.contains_key(room_id) {
+                    return Err(format!(
+                        "merged room {} references unknown room {}",
+                        merged.id, room_id
+                    ));
+                }
+            }
+        }
+        let mut new_senders = HashMap::new();
+        for slot in self.external_adapters.values() {
+            for binding in &slot.expected_senders {
+                if let Some(existing) = new_senders.insert(
+                    binding.room_id.as_str().to_string(),
+                    binding.sender_id.as_str().to_string(),
+                ) {
+                    return Err(format!(
+                        "multiple adapters registered MCP sender for room {} (existing {existing})",
+                        binding.room_id
+                    ));
+                }
+            }
+        }
+        self.runtime
+            .bridge_mut()
+            .repository_mut()
+            .clear_topology()
+            .map_err(|error| format!("clear topology: {error}"))?;
+        for room in desired.into_values() {
+            self.runtime.bridge_mut().register_room(room);
+        }
+        for merged in &config.merged_rooms {
+            let merged_id = MergedRoomId::new(merged.id.clone());
+            self.runtime.bridge_mut().register_merged_room(MergedRoom {
+                id: merged_id.clone(),
+            });
+            for room_id in &merged.rooms {
+                self.runtime
+                    .bridge_mut()
+                    .link_room(merged_id.clone(), RoomId::new(room_id.clone()))
+                    .map_err(|error| format!("merged room {}: {}", merged.id, error.message))?;
+            }
+        }
+        self.mcp_senders = new_senders;
         Ok(())
     }
 
@@ -1457,8 +2079,10 @@ request_timeout_secs = 2
         let gateway =
             GatewayConfig::from_toml_str(include_str!("../../../deploy/gateway.example.toml"))
                 .unwrap();
-        assert_eq!(gateway.rooms.len(), 1);
+        assert_eq!(gateway.rooms.len(), 2);
         assert_eq!(gateway.adapters.len(), 2);
+        assert_eq!(gateway.adapter_connections.len(), 3);
+        assert_eq!(gateway.adapter_rooms.len(), 3);
         let bootstrap =
             BootstrapConfig::from_toml_str(include_str!("../../../deploy/bootstrap.example.toml"))
                 .unwrap();

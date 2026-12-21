@@ -51,6 +51,12 @@
 追加 `@M1,M2`（按 ID 排序），只属于一个时不显示。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
 重新编译 `ccb-gateway`。
 
+所有适配器的连接与房间配置统一登记在网关配置的 `[[adapter_connections]]` /
+`[[adapter_rooms]]`（见下文），网关启动时写入 CCB 数据库，适配器通过网关注入的
+`CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 只读加载；未登记连接时适配器回落启动参数或
+`--config` 独立运行。运行期修改数据库中的 `runtime_config` 与这两张表会触发热更新，
+无需重启网关进程。
+
 核心状态（房间、消息、投影、投递）以及审批快照、审计日志持久化在 `database_path`
 指向的 SQLite 数据库里，默认 `state/ccb.sqlite3`；ACP 会话映射与选项由 ACP Agent
 适配器持久化在它自己配置的 `session_db_path`（默认 `state/agent_sessions.sqlite3`）；
@@ -101,7 +107,7 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 ### 外部适配器进程
 
 `[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`，
-当前 `ADAPTER_WIRE_VERSION = 2`）：
+当前 `ADAPTER_WIRE_VERSION = 3`）：
 进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id`、房间清单
 `rooms`、MCP 身份绑定 `senders`，以及可选的房间展示资料 `room_profiles` 和绑定上的
 `profile`），之后通过 `ingest`（可携带发送者资料 `sender_profile`）上报入站消息、
@@ -110,6 +116,30 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 运行期资料更新校验失败时记录错误并忽略该次更新，不中断网关；注册阶段资料不合法则启动失败。
 适配器进程自行负责平台连接、房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，
 不依赖具体适配器实现。
+
+### 运行期热更新
+
+网关在每个轮询周期读取数据库中的 `runtime_config("gateway")`、
+`runtime_config("permission")` 以及 `adapter_connections` / `adapter_rooms`，按内容指纹
+检测变化（`config_mode = "managed"` 只在启动时用文件覆盖数据库，运行期同样以数据库为准）：
+
+- 适配器连接/房间的 `settings` 变化时，网关向该 `adapter_id` 的适配器进程发送
+  `reload_config`；适配器重新读取数据库，返回新的注册信息（房间、MCP sender 绑定、
+  房间资料）与 `restart_required`。
+- `restart_required = false` 时适配器就地更新：OneBot 复用 URL/token 未变的连接，
+  变化的连接重建 WebSocket；Discord 更新房间集合、Webhook 与超时，Bot Token 变化时重启
+  Gateway 线程；ACP 的房间展示名等非进程配置变化直接更新，`argv`/`cwd`/`env` 等进程配置
+  变化返回 `restart_required = true`，由网关关闭旧进程并用新配置重启。
+- 网关校验适配器返回的注册信息并重建房间/MergedRoom/MCP sender 拓扑；已有房间的名称与
+  头像资料保留，新注册的 `room_profiles` 会写入资料快照。重启后的新注册按当前配置接受，
+  不再要求与首次注册的房间集合一致。
+- `runtime_config("permission")` 变化时重新校验并替换权限配置与权限插件句柄
+  （`mode = "plugin"` 需要已配置且声明 `permission` 能力的插件）。
+- 适配器重载失败或注册被拒绝时，网关关闭该适配器并按退避策略重启，使其在启动时重新读取
+  数据库配置；网关只记录一次相同错误，不阻塞其他适配器与主循环。
+
+适配器热更新会改变 `settings` 时，数据库写入应是完整替换而不是部分提交，避免适配器读到
+中间状态。
 
 适配器返回 `DeliverResult::Sent` 后若后台执行失败（例如 ACP 会话加载或 prompt 失败），
 可再发送 `delivery_update`（带 `message_id`、`target_room_id` 与 `DeliverOutcome`）。
@@ -237,8 +267,10 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   适配器进程。`mention_all_only` 只允许规范内容含 `@全体` 段
   （`{"type":"at","all":true}`，或 `target` 为 `all`）的消息；其余消息在建立连接/发送前
   直接返回 `Skipped` 与原因，桥接账号不会发出该消息。策略库读取失败时投递显式报错且不发送。
-- ACP Agent 适配器：`ccb-adapter-agent-acp --config <agent-acp.toml>`，每个 Agent
-  一份独立配置，模板见 [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
+- ACP Agent 适配器：`ccb-adapter-agent-acp` 优先读取网关注入的
+  `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 对应数据库配置（每个 Agent 一条连接与一个
+  房间）；未登记时回落独立运行 `--config <agent-acp.toml>`，模板见
+  [`deploy/agent-acp.example.toml`](../deploy/agent-acp.example.toml)。
 - Discord 适配器：`ccb-adapter-discord` 出站走频道 Webhook，入站用 Bot Token 连 Discord
   Gateway WebSocket（`GUILD_MESSAGES` + `MESSAGE_CONTENT` intent）。网关启动适配器时通过
   `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 让它只读加载数据库里的 `adapter_connections`
@@ -290,7 +322,16 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `/approve`、`/reject`、`/fixture-echo` 示例）；插件 manifest 校验、权限/工具/指令
   调用由 `cargo test --offline -p ccb-plugin-fixture` 覆盖。
 
-### 配置 `agent-acp.toml`
+### 配置 ACP Agent
+
+网关托管时 ACP 配置登记在 `[[adapter_connections]]`（`settings`：`argv`、可选 `cwd`、
+`env`、`permission`、`mcp_command`、`session_db_path`、`initialize_timeout_secs`、
+`session_timeout_secs`、`prompt_timeout_secs`、`control_socket`）与 `[[adapter_rooms]]`
+（`settings`：`sender_id`、可选 `room_name`、`sender_name`），每个 ACP 适配器必须恰好有
+一条连接与一个绑定到该连接的房间。未在 `adapter_connections` 登记时，适配器可用
+`--config <path>` 读取独立 TOML 配置（模板见 `deploy/agent-acp.example.toml`）。
+
+独立 TOML 配置字段：
 
 | 字段 | 说明 |
 | --- | --- |

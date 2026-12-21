@@ -1,6 +1,9 @@
 //! 测试用外部适配器进程：通过 adapter_wire 协议注册、入站、接收投递。
 
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
+    WireResult,
+};
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, InboundEnvelope};
 use ccb_proto::profile::{RoomProfile, SenderProfile};
@@ -25,6 +28,8 @@ struct Args {
     ingest_delay_ms: u64,
     register_version: u32,
     background_failure: bool,
+    reload_rooms: Option<Vec<String>>,
+    reload_capture: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -43,6 +48,8 @@ fn parse_args() -> Result<Args, String> {
     let mut ingest_delay_ms = 0;
     let mut register_version = ADAPTER_WIRE_VERSION;
     let mut background_failure = false;
+    let mut reload_rooms: Option<Vec<String>> = None;
+    let mut reload_capture = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut next = || args.next().ok_or_else(|| format!("{arg} requires a value"));
@@ -87,6 +94,17 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|error| format!("invalid --ingest-delay-ms: {error}"))?;
             }
             "--background-failure" => background_failure = true,
+            "--reload-rooms" => {
+                reload_rooms = Some(
+                    next()?
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|room| !room.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
+            "--reload-capture" => reload_capture = Some(next()?),
             "--register-version" => {
                 register_version = next()?
                     .parse::<u32>()
@@ -117,6 +135,8 @@ fn parse_args() -> Result<Args, String> {
         ingest_delay_ms,
         register_version,
         background_failure,
+        reload_rooms,
+        reload_capture,
     })
 }
 
@@ -179,9 +199,9 @@ fn run() -> Result<(), String> {
         &AdapterToHost::Register {
             version: args.register_version,
             adapter_id: adapter_id.clone(),
-            rooms,
+            rooms: rooms.clone(),
             senders: Vec::new(),
-            room_profiles,
+            room_profiles: room_profiles.clone(),
         },
     )
     .map_err(|error| format!("send register: {error}"))?;
@@ -290,6 +310,45 @@ fn run() -> Result<(), String> {
                 }
             }
             HostToAdapter::IngestResult { .. } => {}
+            HostToAdapter::ReloadConfig { request_id } => {
+                if let Some(path) = &args.reload_capture {
+                    let mut file = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|error| format!("open reload capture {path}: {error}"))?;
+                    writeln!(file, "{}", json!({"request_id": request_id}))
+                        .map_err(|error| format!("write reload capture {path}: {error}"))?;
+                    file.flush()
+                        .map_err(|error| format!("flush reload capture {path}: {error}"))?;
+                }
+                let (reloaded_rooms, reloaded_profiles) = match &args.reload_rooms {
+                    Some(list) => (
+                        list.iter()
+                            .map(|room| Room::new(RoomId::new(room.clone()), adapter_id.clone()))
+                            .collect(),
+                        Vec::new(),
+                    ),
+                    None => (rooms.clone(), room_profiles.clone()),
+                };
+                send(
+                    &mut writer,
+                    &AdapterToHost::Reloaded {
+                        request_id,
+                        result: WireResult::Ok {
+                            value: AdapterReloadOutcome {
+                                registration: AdapterRegistration {
+                                    rooms: reloaded_rooms,
+                                    senders: Vec::new(),
+                                    room_profiles: reloaded_profiles,
+                                },
+                                restart_required: false,
+                            },
+                        },
+                    },
+                )
+                .map_err(|error| format!("send reload result: {error}"))?;
+            }
             HostToAdapter::Shutdown => break,
         }
     }

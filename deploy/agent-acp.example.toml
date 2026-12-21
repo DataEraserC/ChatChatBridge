@@ -1,6 +1,7 @@
 # ccb-adapter-agent-acp 示例配置：所有 <...> 是占位符。
-# 每个 ACP Agent 一份配置文件，由网关通过 [[adapters]] 启动：
-#   ccb-adapter-agent-acp --config /path/to/agent-acp.toml
+# 网关托管时配置统一登记在 gateway.toml 的 adapter_connections / adapter_rooms，
+# 网关通过 CCB_ADAPTER_CONFIG_DB / CCB_ADAPTER_ID 注入数据库路径与适配器 ID，
+# 适配器直接读数据库；本文件保留为独立运行（--config）的回退。
 # 真实配置如含敏感环境变量，请设为 600 权限且不要提交进仓库。
 
 adapter_id = "doubao"
@@ -22,6 +23,13 @@ prompt_timeout_secs = 300
 
 [env]
 # KEY = "value"
+
+# 数据库配置映射：
+#   连接 settings: argv / cwd / env / permission / mcp_command / session_db_path /
+#                  initialize_timeout_secs / session_timeout_secs / prompt_timeout_secs /
+#                  control_socket
+#   房间 settings: sender_id / room_name / sender_name
+# 每个 ACP 适配器必须恰好有一条连接与一个绑定到该连接下的房间。
 
 # ACP 的 session_mode 与 config_options 不在此文件里：
 # 它们由适配器保存在 session_db_path 的 acp_agent_sessions 表中，

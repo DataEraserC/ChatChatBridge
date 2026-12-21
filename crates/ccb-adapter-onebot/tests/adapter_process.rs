@@ -833,6 +833,78 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
     assert_eq!(action_two["action"], "send_group_msg");
     assert_eq!(action_two["params"]["group_id"], "2");
 
+    let reloaded_rooms = vec![
+        AdapterRoomConfig {
+            room_id: "qq:group/1".into(),
+            adapter_id: "qq-test".into(),
+            connection_id: "a-one".into(),
+            settings: json!({}),
+        },
+        AdapterRoomConfig {
+            room_id: "qq2:group/3".into(),
+            adapter_id: "qq-test".into(),
+            connection_id: "b-two".into(),
+            settings: json!({}),
+        },
+    ];
+    {
+        let mut store = ccb_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .replace_adapter_config(&connections, &reloaded_rooms)
+            .unwrap();
+    }
+    io.send(&HostToAdapter::ReloadConfig { request_id: 99 });
+    let registration = loop {
+        match io.recv() {
+            AdapterToHost::Reloaded { request_id, result } => {
+                assert_eq!(request_id, 99);
+                match result {
+                    WireResult::Ok { value } => break value.registration,
+                    WireResult::Err { error } => panic!("reload failed: {error:?}"),
+                }
+            }
+            AdapterToHost::UpdateRoom { .. } | AdapterToHost::Log { .. } => {}
+            other => panic!("expected reload result, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        registration
+            .rooms
+            .iter()
+            .map(|room| room.id.as_str())
+            .collect::<Vec<_>>(),
+        ["qq:group/1", "qq2:group/3"]
+    );
+    io.send(&HostToAdapter::Deliver {
+        request_id: 22,
+        request: DeliverRequest {
+            message_id: MessageId::new("m22"),
+            target_room_id: RoomId::new("qq2:group/3"),
+            origin_room_id: RoomId::new("qq:group/9"),
+            speaker: "u1".into(),
+            content: json!({"text": "hello reload"}),
+            origin_room_name: None,
+            origin_room_avatar: None,
+            sender_name: None,
+            sender_avatar: None,
+            merged_room_ids: Vec::new(),
+        },
+    });
+    loop {
+        match io.recv() {
+            AdapterToHost::DeliverResult { request_id, result } => {
+                assert_eq!(request_id, 22);
+                assert!(matches!(result, WireResult::Ok { .. }), "{result:?}");
+                break;
+            }
+            AdapterToHost::Log { .. } | AdapterToHost::UpdateRoom { .. } => {}
+            other => panic!("expected reload delivery result, got {other:?}"),
+        }
+    }
+    let action_reloaded = action_rx_two.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(action_reloaded["action"], "send_group_msg");
+    assert_eq!(action_reloaded["params"]["group_id"], "3");
+
     io.send(&HostToAdapter::Shutdown);
     let status = io.child.wait().unwrap();
     assert!(status.success());
