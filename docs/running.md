@@ -286,7 +286,7 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   出站把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
   字符与 `@#:\`` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde` 时回退 `speaker`
   ID，截断到 Discord 的 80 字符上限，因此每条消息可独立昵称）；`content` 为 `内容
-  ||[房间名(room_id)/发送者名(sender_id)]||`，来源归属放在末尾并用剧透隐藏（内部 `|` 替换为
+  \n||[房间名(room_id)/发送者名(sender_id)]||`，来源归属另起一行放在末尾并用剧透隐藏（内部 `|` 替换为
   全角 `｜`；多个共同 MergedRoom 时归属后加 `@M1,M2`），总长截断到 2000 字符且不截断归属；配置模板且消息带 `sender_avatar` 快照时补充
   `avatar_url`（模板占位符 `{sender_id}`、`{avatar_hash}`、
   `{avatar_media_type}`，实际使用时需指向可公网访问的头像地址）。发送请求带 `?wait=true`，

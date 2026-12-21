@@ -619,7 +619,7 @@ fn webhook_payload(
         request.origin_room_id.as_str(),
     );
     let sender = display_side(request.sender_name.as_deref(), &request.speaker);
-    // 来源归属放到消息末尾并做成剧透；可见位置留给发送者昵称与头像。
+    // 来源归属另起一行并做成剧透；可见位置留给发送者昵称与头像。
     let attribution = spoiler(&format!(
         "[{room}/{sender}]{}",
         merged_suffix(&request.merged_room_ids)
@@ -629,7 +629,7 @@ fn webhook_payload(
     let content = if body.is_empty() {
         attribution
     } else {
-        format!("{body} {attribution}")
+        format!("{body}\n{attribution}")
     };
     let name = sanitize_username(
         request.sender_name.as_deref().unwrap_or_default(),
@@ -900,11 +900,11 @@ mod tests {
         assert_eq!(second["username"], "Bob");
         assert_eq!(
             first["content"],
-            "hello ||[Room A(qq:group/100)/Alice(u1)]||"
+            "hello\n||[Room A(qq:group/100)/Alice(u1)]||"
         );
         assert_eq!(
             second["content"],
-            "hello ||[Room A(qq:group/100)/Bob(u2)]||"
+            "hello\n||[Room A(qq:group/100)/Bob(u2)]||"
         );
         assert!(first.get("avatar_url").is_none());
     }
@@ -925,7 +925,7 @@ mod tests {
         req.origin_room_name = None;
         let payload = webhook_payload(&req, None).unwrap();
         assert_eq!(payload["username"], "u1");
-        assert_eq!(payload["content"], "hello ||[(qq:group/100)/(u1)]||");
+        assert_eq!(payload["content"], "hello\n||[(qq:group/100)/(u1)]||");
     }
 
     #[test]
@@ -938,13 +938,13 @@ mod tests {
         let payload = webhook_payload(&req, None).unwrap();
         assert_eq!(
             payload["content"],
-            "hello ||[Room A(qq:group/100)/Alice(u1)]@M1,M2||"
+            "hello\n||[Room A(qq:group/100)/Alice(u1)]@M1,M2||"
         );
         req.merged_room_ids = vec![ccb_proto::ids::MergedRoomId::new("M1")];
         let payload = webhook_payload(&req, None).unwrap();
         assert_eq!(
             payload["content"],
-            "hello ||[Room A(qq:group/100)/Alice(u1)]||"
+            "hello\n||[Room A(qq:group/100)/Alice(u1)]||"
         );
     }
 
@@ -962,7 +962,7 @@ mod tests {
         let payload = webhook_payload(&req, None).unwrap();
         assert_eq!(
             payload["content"],
-            "hi ||[Room ｜ A(qq:group/100)/Alice(u1)]||"
+            "hi\n||[Room ｜ A(qq:group/100)/Alice(u1)]||"
         );
     }
 
@@ -1017,7 +1017,7 @@ mod tests {
         ]});
         let payload = webhook_payload(&req, None).unwrap();
         assert_eq!(
-            "hi @7 all@everyone ||[Room A(qq:group/100)/Alice(42)]||",
+            "hi @7 all@everyone\n||[Room A(qq:group/100)/Alice(42)]||",
             payload["content"]
         );
     }

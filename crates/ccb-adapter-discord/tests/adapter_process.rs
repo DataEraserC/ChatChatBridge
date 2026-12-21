@@ -211,11 +211,11 @@ fn discord_process_posts_per_message_presentation() {
     assert_eq!(bodies[2]["avatar_url"], "https://cdn.example/hash-c");
     assert_eq!(
         bodies[0]["content"],
-        "hello ||[Room(qq:group/9)/Alice(1001)]||"
+        "hello\n||[Room(qq:group/9)/Alice(1001)]||"
     );
     assert_eq!(
         bodies[1]["content"],
-        "hello ||[Room(qq:group/9)/Bob(1002)]||"
+        "hello\n||[Room(qq:group/9)/Bob(1002)]||"
     );
     server.join().unwrap();
 }
