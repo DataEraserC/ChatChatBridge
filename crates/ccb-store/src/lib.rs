@@ -9,7 +9,7 @@ use ccb_core::repository::{ApprovalAuditStore, Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
-use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
+use ccb_proto::profile::{AvatarBlob, AvatarUrl, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{
     AdapterConnectionConfig, AdapterRoomConfig, MergedRoom, MergedRoomMembership, Room,
 };
@@ -113,6 +113,10 @@ impl SqliteStore {
                  hash TEXT PRIMARY KEY,
                  media_type TEXT NOT NULL,
                  data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS avatar_urls (
+                 hash TEXT PRIMARY KEY,
+                 url TEXT NOT NULL UNIQUE
              );
              CREATE TABLE IF NOT EXISTS room_snapshots (
                  id TEXT PRIMARY KEY,
@@ -741,6 +745,32 @@ impl Repository for SqliteStore {
             )
             .optional()
             .expect("get avatar blob")
+    }
+
+    fn put_avatar_url(&mut self, avatar_url: AvatarUrl) -> bool {
+        self.lock()
+            .execute(
+                "INSERT OR IGNORE INTO avatar_urls(hash, url) VALUES (?1, ?2)",
+                params![avatar_url.hash, avatar_url.url],
+            )
+            .expect("put avatar url")
+            > 0
+    }
+
+    fn get_avatar_url(&self, hash: &str) -> Option<AvatarUrl> {
+        self.lock()
+            .query_row(
+                "SELECT hash, url FROM avatar_urls WHERE hash = ?1",
+                [hash],
+                |row| {
+                    Ok(AvatarUrl {
+                        hash: row.get(0)?,
+                        url: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .expect("get avatar url")
     }
 
     fn put_room_snapshot(&mut self, snapshot: RoomSnapshot) {

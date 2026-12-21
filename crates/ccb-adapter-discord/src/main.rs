@@ -16,7 +16,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, PortError};
-use ccb_proto::profile::{AvatarData, SenderProfile};
+use ccb_proto::profile::{AvatarData, AvatarInput, AvatarRepresentation, AvatarSet, SenderProfile};
 use ccb_proto::room::Room;
 use gateway::GatewayEvent;
 use serde_json::{Value, json};
@@ -39,12 +39,73 @@ const MAX_AVATAR_BYTES: u64 = 512 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DISCORD_API: &str = "https://discord.com/api/v10";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AvatarSource {
+    PublicUrl,
+    Blob,
+}
+
+impl AvatarSource {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "public_url" | "public-url" | "url" => Ok(Self::PublicUrl),
+            "blob" | "bytes" | "snapshot" => Ok(Self::Blob),
+            other => Err(format!(
+                "invalid avatar preference {other:?}; expected public_url or blob"
+            )),
+        }
+    }
+}
+
+fn default_avatar_preference() -> Vec<AvatarSource> {
+    vec![AvatarSource::PublicUrl, AvatarSource::Blob]
+}
+
+fn parse_avatar_preference(value: &str) -> Result<Vec<AvatarSource>, String> {
+    let mut preference = Vec::new();
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("avatar preference must not contain empty entries".into());
+        }
+        let source = AvatarSource::parse(item)?;
+        if !preference.contains(&source) {
+            preference.push(source);
+        }
+    }
+    if preference.is_empty() {
+        return Err("avatar preference must not be empty".into());
+    }
+    Ok(preference)
+}
+
+fn avatar_preference_from_settings(settings: &Value) -> Result<Option<Vec<AvatarSource>>, String> {
+    match settings.get("avatar_preference") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => parse_avatar_preference(value).map(Some),
+        Some(Value::Array(items)) => {
+            let mut parts = Vec::new();
+            for item in items {
+                let value = item.as_str().ok_or_else(|| {
+                    "settings.avatar_preference entries must be strings".to_string()
+                })?;
+                parts.push(value.trim());
+            }
+            parse_avatar_preference(&parts.join(",")).map(Some)
+        }
+        Some(_) => Err(
+            "settings.avatar_preference must be a comma-separated string or array of tags".into(),
+        ),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Config {
     adapter_id: String,
     rooms: Vec<String>,
     webhooks: BTreeMap<String, String>,
     avatar_url_template: Option<String>,
+    avatar_preference: Vec<AvatarSource>,
     r2: Option<r2::R2Config>,
     timeout: Duration,
     bot_token: Option<String>,
@@ -61,6 +122,7 @@ impl Config {
             .unwrap_or_else(|| "discord".to_string());
         let mut rooms: Option<Vec<String>> = None;
         let mut avatar_url_template = None;
+        let mut avatar_preference = default_avatar_preference();
         let mut timeout_ms = DEFAULT_TIMEOUT_MS;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -85,6 +147,9 @@ impl Config {
                         return Err("--avatar-url-template requires a non-empty value".into());
                     }
                     avatar_url_template = Some(template);
+                }
+                "--avatar-preference" => {
+                    avatar_preference = parse_avatar_preference(&next()?)?;
                 }
                 "--timeout-ms" => {
                     let value = next()?;
@@ -121,6 +186,7 @@ impl Config {
             rooms,
             webhooks,
             avatar_url_template,
+            avatar_preference,
             r2,
             timeout: Duration::from_millis(timeout_ms),
             bot_token,
@@ -149,6 +215,8 @@ impl Config {
         };
         let bot_token = text_field("bot_token");
         let avatar_url_template = text_field("avatar_url_template");
+        let avatar_preference = avatar_preference_from_settings(&connection.settings)?
+            .unwrap_or_else(default_avatar_preference);
         let r2 = r2::resolve_r2(
             r2::settings_text(&connection.settings, "r2_endpoint")
                 .or_else(|| env_text(R2_ENDPOINT_ENV)),
@@ -200,6 +268,7 @@ impl Config {
             rooms,
             webhooks,
             avatar_url_template,
+            avatar_preference,
             r2,
             timeout: Duration::from_millis(timeout_ms),
             bot_token,
@@ -558,7 +627,7 @@ impl Inbound {
         })
     }
 
-    fn room_profile(&self, room: &str) -> Option<(Option<String>, Option<AvatarData>)> {
+    fn room_profile(&self, room: &str) -> Option<(Option<String>, Option<AvatarSet<AvatarInput>>)> {
         let channel_id = room.strip_prefix("discord:channel/")?;
         let channel = self.api_get(&format!("/channels/{channel_id}")).ok()?;
         let name = channel
@@ -575,6 +644,7 @@ impl Inbound {
                 self.fetch_avatar(&format!(
                     "https://cdn.discordapp.com/icons/{guild_id}/{icon}.png?size=64"
                 ))
+                .map(|avatar| AvatarSet::new(vec![AvatarInput::blob(avatar)]))
             });
         Some((name, avatar))
     }
@@ -631,7 +701,9 @@ impl Inbound {
             .filter(|value| !value.is_empty())
             .or_else(|| author.get("username").and_then(Value::as_str))
             .map(str::to_string);
-        let avatar = self.sender_avatar(author_id, author.get("avatar").and_then(Value::as_str));
+        let avatar = self
+            .sender_avatar(author_id, author.get("avatar").and_then(Value::as_str))
+            .map(|avatar| AvatarSet::new(vec![AvatarInput::blob(avatar)]));
         Some(InboundEnvelope {
             room_id: RoomId::new(room_id),
             sender_id: ccb_proto::ids::SenderId::new(author_id),
@@ -657,7 +729,7 @@ fn webhook_payload(
     request: &DeliverRequest,
     avatar_url_template: Option<&str>,
 ) -> Result<Value, String> {
-    let url = avatar_url(avatar_url_template, request);
+    let url = templated_avatar_url(avatar_url_template, request);
     webhook_payload_with_url(request, url.as_deref())
 }
 
@@ -753,15 +825,22 @@ fn display_side(name: Option<&str>, id: &str) -> String {
     }
 }
 
-fn avatar_url(template: Option<&str>, request: &DeliverRequest) -> Option<String> {
+#[cfg(test)]
+fn templated_avatar_url(template: Option<&str>, request: &DeliverRequest) -> Option<String> {
     let template = template.map(str::trim).filter(|value| !value.is_empty())?;
     let avatar = request.sender_avatar.as_ref()?;
-    Some(
-        template
-            .replace("{sender_id}", &request.speaker)
-            .replace("{avatar_hash}", &avatar.hash)
-            .replace("{avatar_media_type}", &avatar.media_type),
-    )
+    avatar
+        .representations
+        .iter()
+        .find_map(|representation| match representation {
+            AvatarRepresentation::Blob { hash, media_type } => Some(
+                template
+                    .replace("{sender_id}", &request.speaker)
+                    .replace("{avatar_hash}", hash)
+                    .replace("{avatar_media_type}", media_type),
+            ),
+            AvatarRepresentation::PublicUrl { .. } => None,
+        })
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {
@@ -902,58 +981,105 @@ fn resolve_avatar_url(
     request: &DeliverRequest,
     fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Option<String> {
-    if config.avatar_url_template.is_some() {
-        return avatar_url(config.avatar_url_template.as_deref(), request);
+    let avatar = request.sender_avatar.as_ref()?;
+    for source in &config.avatar_preference {
+        let resolved = match source {
+            AvatarSource::PublicUrl => {
+                avatar
+                    .representations
+                    .iter()
+                    .find_map(|representation| match representation {
+                        AvatarRepresentation::PublicUrl { url } => {
+                            Some(url.trim().to_string()).filter(|url| !url.is_empty())
+                        }
+                        AvatarRepresentation::Blob { .. } => None,
+                    })
+            }
+            AvatarSource::Blob => avatar
+                .representations
+                .iter()
+                .find_map(|representation| match representation {
+                    AvatarRepresentation::Blob { hash, media_type } => Some((hash, media_type)),
+                    AvatarRepresentation::PublicUrl { .. } => None,
+                })
+                .and_then(|(hash, media_type)| {
+                    resolve_blob_avatar_url(
+                        agent,
+                        config,
+                        uploader,
+                        &request.speaker,
+                        hash,
+                        media_type,
+                        fetch_avatar,
+                    )
+                }),
+        };
+        if resolved.is_some() {
+            return resolved;
+        }
     }
-    let (Some(r2_config), Some(avatar)) = (config.r2.as_ref(), request.sender_avatar.as_ref())
-    else {
-        return None;
-    };
-    if let Some(url) = uploader.cached(&avatar.hash) {
+    None
+}
+
+fn resolve_blob_avatar_url(
+    agent: &ureq::Agent,
+    config: &Config,
+    uploader: &mut r2::AvatarUploader,
+    sender_id: &str,
+    hash: &str,
+    media_type: &str,
+    fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
+) -> Option<String> {
+    if let Some(template) = config
+        .avatar_url_template
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(
+            template
+                .replace("{sender_id}", sender_id)
+                .replace("{avatar_hash}", hash)
+                .replace("{avatar_media_type}", media_type),
+        );
+    }
+    let r2_config = config.r2.as_ref()?;
+    if let Some(url) = uploader.cached(hash) {
         return Some(url.to_string());
     }
-    let blob = match fetch_avatar(&avatar.hash) {
+    let blob = match fetch_avatar(hash) {
         Ok(blob) => blob,
         Err(error) => {
-            eprintln!(
-                "ccb-adapter-discord: avatar {} unavailable: {error}",
-                avatar.hash
-            );
+            eprintln!("ccb-adapter-discord: avatar {hash} unavailable: {error}");
             return None;
         }
     };
     let bytes = match base64::engine::general_purpose::STANDARD.decode(blob.data_base64.trim()) {
         Ok(bytes) if !bytes.is_empty() => bytes,
         Ok(_) => {
-            eprintln!("ccb-adapter-discord: avatar {} is empty", avatar.hash);
+            eprintln!("ccb-adapter-discord: avatar {hash} is empty");
             return None;
         }
         Err(error) => {
-            eprintln!(
-                "ccb-adapter-discord: avatar {} base64 invalid: {error}",
-                avatar.hash
-            );
+            eprintln!("ccb-adapter-discord: avatar {hash} base64 invalid: {error}");
             return None;
         }
     };
-    let media_type = blob.media_type.trim();
-    let media_type = if media_type.is_empty() {
-        avatar.media_type.trim()
+    let fetched_media_type = blob.media_type.trim();
+    let media_type = if fetched_media_type.is_empty() {
+        media_type.trim()
     } else {
-        media_type
+        fetched_media_type
     };
     let media_type = if media_type.is_empty() {
         "application/octet-stream"
     } else {
         media_type
     };
-    match uploader.publish(agent, r2_config, &avatar.hash, media_type, &bytes) {
+    match uploader.publish(agent, r2_config, hash, media_type, &bytes) {
         Ok(url) => Some(url),
         Err(error) => {
-            eprintln!(
-                "ccb-adapter-discord: avatar {} upload failed: {error}",
-                avatar.hash
-            );
+            eprintln!("ccb-adapter-discord: avatar {hash} upload failed: {error}");
             None
         }
     }
@@ -1047,7 +1173,6 @@ fn deliver(
 mod tests {
     use super::*;
     use ccb_proto::ids::MessageId;
-    use ccb_proto::profile::AvatarRef;
 
     fn request(sender_name: Option<&str>, speaker: &str) -> DeliverRequest {
         DeliverRequest {
@@ -1141,10 +1266,15 @@ mod tests {
     #[test]
     fn payload_maps_avatar_ref_through_template() {
         let mut req = request(Some("Alice"), "42");
-        req.sender_avatar = Some(AvatarRef {
-            hash: "abc123".into(),
-            media_type: "image/png".into(),
-        });
+        req.sender_avatar = Some(AvatarSet::new(vec![
+            AvatarRepresentation::PublicUrl {
+                url: "https://cdn.example/original.png".into(),
+            },
+            AvatarRepresentation::Blob {
+                hash: "abc123".into(),
+                media_type: "image/png".into(),
+            },
+        ]));
         let payload = webhook_payload(
             &req,
             Some("https://cdn.example/{sender_id}/{avatar_hash}.{avatar_media_type}"),
@@ -1166,10 +1296,10 @@ mod tests {
                 .get("avatar_url")
                 .is_none()
         );
-        req.sender_avatar = Some(AvatarRef {
+        req.sender_avatar = Some(AvatarSet::new(vec![AvatarRepresentation::Blob {
             hash: "abc".into(),
             media_type: "image/png".into(),
-        });
+        }]));
         assert!(
             webhook_payload(&req, None)
                 .unwrap()
@@ -1216,6 +1346,123 @@ mod tests {
         );
     }
 
+    fn config_with_preference(
+        avatar_preference: Vec<AvatarSource>,
+        avatar_url_template: Option<&str>,
+    ) -> Config {
+        Config {
+            adapter_id: "discord".into(),
+            rooms: vec!["discord:channel/1".into()],
+            webhooks: BTreeMap::new(),
+            avatar_url_template: avatar_url_template.map(str::to_string),
+            avatar_preference,
+            r2: None,
+            timeout: Duration::from_millis(100),
+            bot_token: None,
+        }
+    }
+
+    fn request_with_both_avatars() -> DeliverRequest {
+        let mut req = request(Some("Alice"), "42");
+        req.sender_avatar = Some(AvatarSet::new(vec![
+            AvatarRepresentation::Blob {
+                hash: "blob-hash".into(),
+                media_type: "image/png".into(),
+            },
+            AvatarRepresentation::PublicUrl {
+                url: "https://q1.qlogo.cn/g?b=qq&nk=42&s=640".into(),
+            },
+        ]));
+        req
+    }
+
+    #[test]
+    fn resolve_avatar_uses_public_url_by_default_without_fetching() {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(100)))
+                .build(),
+        );
+        let mut uploader = r2::AvatarUploader::default();
+        let fetched = std::cell::Cell::new(false);
+        let mut fetch_avatar = |_hash: &str| -> Result<AvatarData, String> {
+            fetched.set(true);
+            Err("must not fetch avatar blob".into())
+        };
+        let url = resolve_avatar_url(
+            &agent,
+            &config_with_preference(default_avatar_preference(), None),
+            &mut uploader,
+            &request_with_both_avatars(),
+            &mut fetch_avatar,
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://q1.qlogo.cn/g?b=qq&nk=42&s=640")
+        );
+        assert!(!fetched.get());
+    }
+
+    #[test]
+    fn resolve_avatar_prefers_blob_template_when_configured() {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(100)))
+                .build(),
+        );
+        let mut uploader = r2::AvatarUploader::default();
+        let fetched = std::cell::Cell::new(false);
+        let mut fetch_avatar = |_hash: &str| -> Result<AvatarData, String> {
+            fetched.set(true);
+            Err("must not fetch avatar blob".into())
+        };
+        let url = resolve_avatar_url(
+            &agent,
+            &config_with_preference(
+                vec![AvatarSource::Blob, AvatarSource::PublicUrl],
+                Some("https://cdn.example/{sender_id}/{avatar_hash}.{avatar_media_type}"),
+            ),
+            &mut uploader,
+            &request_with_both_avatars(),
+            &mut fetch_avatar,
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://cdn.example/42/blob-hash.image/png")
+        );
+        assert!(!fetched.get());
+
+        let url = resolve_avatar_url(
+            &agent,
+            &config_with_preference(vec![AvatarSource::PublicUrl], None),
+            &mut uploader,
+            &request_with_both_avatars(),
+            &mut fetch_avatar,
+        );
+        assert_eq!(
+            url.as_deref(),
+            Some("https://q1.qlogo.cn/g?b=qq&nk=42&s=640")
+        );
+        assert!(!fetched.get());
+    }
+
+    #[test]
+    fn avatar_preference_parses_cli_and_db_settings() {
+        assert_eq!(
+            parse_avatar_preference("blob, public_url,blob").unwrap(),
+            vec![AvatarSource::Blob, AvatarSource::PublicUrl]
+        );
+        assert!(parse_avatar_preference("").is_err());
+        assert!(parse_avatar_preference("public_url,").is_err());
+        assert!(parse_avatar_preference("bogus").is_err());
+        assert_eq!(
+            avatar_preference_from_settings(&json!({"avatar_preference": ["public-url", "blob"]}))
+                .unwrap(),
+            Some(vec![AvatarSource::PublicUrl, AvatarSource::Blob])
+        );
+        assert!(avatar_preference_from_settings(&json!({"avatar_preference": [1]})).is_err());
+    }
+
     #[test]
     fn config_requires_rooms_and_webhook_env() {
         let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1229,6 +1476,8 @@ mod tests {
                 "https://cdn.example/{avatar_hash}",
                 "--timeout-ms",
                 "2500",
+                "--avatar-preference",
+                "blob,public_url",
             ]),
             || Some("https://example.test/hook".into()),
         )
@@ -1236,6 +1485,22 @@ mod tests {
         assert_eq!(config.adapter_id, "discord");
         assert_eq!(config.rooms, ["discord:channel/1", "discord:channel/2"]);
         assert_eq!(config.timeout, Duration::from_millis(2500));
+        assert_eq!(
+            config.avatar_preference,
+            vec![AvatarSource::Blob, AvatarSource::PublicUrl]
+        );
+        assert!(
+            Config::parse(
+                args(&[
+                    "--rooms",
+                    "discord:channel/1",
+                    "--avatar-preference",
+                    "unknown",
+                ]),
+                || Some("https://example.test/hook".into()),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1253,7 +1518,8 @@ mod tests {
             adapter_id: "discord".into(),
             settings: json!({
                 "bot_token": "placeholder",
-                "avatar_url_template": "https://cdn.example/{avatar_hash}"
+                "avatar_url_template": "https://cdn.example/{avatar_hash}",
+                "avatar_preference": "blob, public_url"
             }),
         }];
         let rooms = vec![
@@ -1284,6 +1550,10 @@ mod tests {
         assert_eq!(
             config.avatar_url_template.as_deref(),
             Some("https://cdn.example/{avatar_hash}")
+        );
+        assert_eq!(
+            config.avatar_preference,
+            vec![AvatarSource::Blob, AvatarSource::PublicUrl]
         );
         let _ = std::fs::remove_file(&path);
     }

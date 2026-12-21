@@ -1,7 +1,7 @@
 //! 独立 OneBot 11 适配器进程：通过 `adapter_wire` 向 CCB 注册房间、
 //! 上报入站消息并执行投递。
 
-use crate::avatar::{AvatarCache, AvatarConfig, AvatarTarget};
+use crate::avatar::{AvatarCache, AvatarConfig, AvatarMode, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
 use crate::event::{ParsedMessage, parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
@@ -12,7 +12,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
-use ccb_proto::profile::{AvatarData, SenderProfile};
+use ccb_proto::profile::{AvatarInput, AvatarSet, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +97,7 @@ impl Config {
                     avatar.timeout = Duration::from_millis(ms.max(1));
                 }
                 "--no-avatars" => avatar.enabled = false,
+                "--avatar-mode" => avatar.mode = AvatarMode::parse(&next()?)?,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -632,7 +633,7 @@ fn build_connection_runtimes(
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct RoomProfileState {
     name: Option<String>,
-    avatar: Option<AvatarData>,
+    avatar: Option<AvatarSet<AvatarInput>>,
 }
 
 struct RoomTracker {
@@ -1056,12 +1057,30 @@ mod tests {
             "0",
             "--avatar-timeout-ms",
             "500",
+            "--avatar-mode",
+            "both",
         ])
         .unwrap();
         assert!(config.avatar.enabled);
         assert_eq!(config.avatar.size, 100);
         assert_eq!(config.avatar.ttl, Duration::from_secs(0));
         assert_eq!(config.avatar.timeout, Duration::from_millis(500));
+        assert_eq!(config.avatar.mode, AvatarMode::Both);
+        assert_eq!(
+            Config::parse([
+                "--url",
+                "ws://127.0.0.1:53021/",
+                "--avatar-mode",
+                "public-url"
+            ])
+            .unwrap()
+            .avatar
+            .mode,
+            AvatarMode::PublicUrl
+        );
+        assert!(
+            Config::parse(["--url", "ws://127.0.0.1:53021/", "--avatar-mode", "bogus"]).is_err()
+        );
 
         let disabled = Config::parse([
             "--url",
@@ -1079,7 +1098,6 @@ mod tests {
     #[test]
     fn private_room_uses_peer_personal_avatar() {
         use crate::avatar::{AvatarCache, AvatarFetcher, FetchResult};
-        use ccb_proto::profile::AvatarData;
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -1147,10 +1165,69 @@ mod tests {
                 assert_eq!(name, None);
                 assert_eq!(
                     avatar,
-                    Some(AvatarData {
+                    Some(AvatarSet::new(vec![AvatarInput::Blob {
                         media_type: "image/png".into(),
                         data_base64: "YXZhdGFy".into(),
-                    })
+                    }]))
+                );
+            }
+            other => panic!("expected update room, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn room_profile_reports_public_url_without_fetching() {
+        use crate::avatar::{AvatarCache, AvatarFetcher, FetchResult};
+
+        struct PanicFetcher;
+        impl AvatarFetcher for PanicFetcher {
+            fn fetch(
+                &mut self,
+                _url: &str,
+                _etag: Option<&str>,
+                _last_modified: Option<&str>,
+            ) -> FetchResult {
+                panic!("public-url mode must not download avatar bytes");
+            }
+        }
+
+        let avatar_config = AvatarConfig {
+            mode: AvatarMode::PublicUrl,
+            ..Default::default()
+        };
+        let mut cache = AvatarCache::with_fetcher(avatar_config.clone(), Box::new(PanicFetcher));
+        let mut link = Link {
+            id: "test".into(),
+            url: "ws://127.0.0.1:1/".into(),
+            token: None,
+            timeout: Duration::from_secs(1),
+            policy: None,
+            client: None,
+            next_connect: Instant::now(),
+            last_connect_log: Instant::now(),
+        };
+        let mut trackers = BTreeMap::new();
+        let mut writer = Vec::new();
+        refresh_room_profile(
+            &mut link,
+            &RoomId::new("qq:private/123"),
+            &avatar_config,
+            &mut cache,
+            &mut trackers,
+            &mut writer,
+        )
+        .unwrap();
+        let message: AdapterToHost = serde_json::from_slice(&writer).unwrap();
+        match message {
+            AdapterToHost::UpdateRoom {
+                room_id, avatar, ..
+            } => {
+                assert_eq!(room_id.as_str(), "qq:private/123");
+                assert_eq!(
+                    avatar,
+                    Some(AvatarSet::new(vec![AvatarInput::PublicUrl {
+                        url: "https://q1.qlogo.cn/g?b=qq&nk=123&s=640".into(),
+                    }]))
                 );
             }
             other => panic!("expected update room, got {other:?}"),

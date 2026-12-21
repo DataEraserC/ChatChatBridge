@@ -57,10 +57,12 @@ command = "/opt/ccb/ccb-adapter-onebot"
 args = [
   "--state-db", "/opt/ccb/state/onebot.sqlite3",
   "--avatar-size", "640",
-  "--avatar-ttl-secs", "3600"
+  "--avatar-ttl-secs", "3600",
+  "--avatar-mode", "blob"
 ]
 # 头像默认开启；不需要时在 args 末尾追加 "--no-avatars"。
-# 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）。
+# 其它可选：--avatar-timeout-ms <毫秒>（默认 3000）、
+# --avatar-mode blob|public-url|both（默认 blob；both 同时上报字节与 qlogo 公网 URL）。
 # 独立运行（不经网关）时可改用 --account/--url/--rooms 与 CCB_ONEBOT_TOKEN。
 startup_timeout_secs = 5
 deliver_timeout_secs = 15
@@ -75,10 +77,12 @@ deliver_timeout_secs = 10
 # Discord 适配器：Webhook 出站 + Bot Token 入站，一个连接可维护多个频道房间。
 # 房间需同时登记到 [[rooms]] 与 mergedroom。token、Webhook URL 与 R2 凭证只放本地 600
 # 配置或环境变量，不要提交真实值。
+# 可选头像消费偏好 settings.avatar_preference（逗号分隔字符串或数组，默认
+# "public_url,blob"）：public_url 直接使用；blob 套用 avatar_url_template 或走 R2 上传。
 # 可选 R2 头像公共桶：settings 配 r2_endpoint / r2_bucket / r2_public_base_url，
 # 凭证可用 r2_access_key_id / r2_secret_access_key 或环境变量
 # CCB_DISCORD_R2_ACCESS_KEY_ID / CCB_DISCORD_R2_SECRET_ACCESS_KEY。
-# avatar_url_template 设置时优先作为手动覆盖；使用 R2 时不要配置该字段。
+# avatar_url_template 对 blob 表示优先作为手动覆盖；使用 R2 时不要配置该字段。
 [[adapter_connections]]
 id = "discord-main"
 adapter_id = "discord"

@@ -8,7 +8,7 @@ use ccb_proto::permission::{
     ToolClass, Verdict,
 };
 use ccb_proto::port::DeliverRequest;
-use ccb_proto::profile::AvatarRef;
+use ccb_proto::profile::{AvatarRef, AvatarSet};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, RoomMember, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
@@ -560,15 +560,47 @@ fn room_and_message_accept_legacy_json_without_profile_fields() {
 
     let with_profile = Room {
         name: Some("Room One".into()),
-        avatar: Some(AvatarRef {
+        avatar: Some(AvatarSet::new(vec![AvatarRef::Blob {
             hash: "h1".into(),
             media_type: "image/png".into(),
-        }),
+        }])),
         ..room
     };
     let value = serde_json::to_value(&with_profile).unwrap();
     assert_eq!(value["name"], "Room One");
-    assert_eq!(value["avatar"]["hash"], "h1");
+    assert_eq!(value["avatar"][0]["kind"], "blob");
+    assert_eq!(value["avatar"][0]["hash"], "h1");
+
+    let legacy_avatar_room: Room = serde_json::from_value(json!({
+        "id": "qq:1",
+        "adapter_id": "qq",
+        "avatar": {"hash": "h1", "media_type": "image/png"},
+        "capabilities": {}
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_avatar_room.avatar,
+        Some(AvatarSet::new(vec![AvatarRef::Blob {
+            hash: "h1".into(),
+            media_type: "image/png".into(),
+        }]))
+    );
+
+    let legacy_avatar_snapshot: ccb_proto::profile::SenderSnapshot =
+        serde_json::from_value(json!({
+            "id": "ss-1",
+            "room_id": "qq:1",
+            "sender_id": "u1",
+            "avatar": {"hash": "h1", "media_type": "image/png"}
+        }))
+        .unwrap();
+    assert_eq!(
+        legacy_avatar_snapshot.avatar,
+        Some(AvatarSet::new(vec![AvatarRef::Blob {
+            hash: "h1".into(),
+            media_type: "image/png".into(),
+        }]))
+    );
 
     let envelope: ccb_proto::port::InboundEnvelope = serde_json::from_value(json!({
         "room_id": "qq:1",

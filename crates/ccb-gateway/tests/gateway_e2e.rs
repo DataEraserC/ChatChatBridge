@@ -1540,6 +1540,98 @@ strict = { allowlist = ["r"] }
 }
 
 #[test]
+fn external_adapter_reports_public_avatar_urls_and_gateway_expands_refs() {
+    let fixture = debug_binary("ccb-adapter-fixture");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-avatar-url-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let capture_path = std::env::temp_dir().join(format!(
+        "ccb-gateway-avatar-url-capture-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    let room_avatar_url = "https://p.qlogo.cn/gh/100/100/640";
+    let sender_avatar_url = "https://q1.qlogo.cn/g?b=qq&nk=42&s=640";
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-avatar-url"
+poll_interval_ms = 5
+flush_interval_ms = 10
+database_path = "{db_path}"
+mcp_listen = "127.0.0.1:0"
+
+[[adapters]]
+adapter_id = "fixture"
+command = "{fixture}"
+args = [
+    "--adapter-id", "fixture",
+    "--rooms", "fixture:room/1,fixture:room/2",
+    "--room-name", "Room One",
+    "--room-avatar-url", "{room_avatar_url}",
+    "--inbound-room", "fixture:room/1",
+    "--sender-id", "alice",
+    "--sender-name", "Alice",
+    "--sender-avatar-url", "{sender_avatar_url}",
+    "--text", "hello avatar url",
+    "--capture", "{capture}"
+]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[merged_rooms]]
+id = "M"
+rooms = ["fixture:room/1", "fixture:room/2"]
+"#,
+        db_path = db_path.display(),
+        fixture = fixture,
+        capture = capture_path.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "wide"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let record = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        if let Ok(text) = std::fs::read_to_string(&capture_path)
+            && let Some(line) = text.lines().find(|line| !line.trim().is_empty())
+        {
+            break serde_json::from_str::<Value>(line).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for avatar url delivery"
+        );
+    };
+    assert_eq!(record["request"]["target_room_id"], "fixture:room/2");
+    assert_eq!(
+        record["request"]["origin_room_avatar"][0],
+        json!({"kind": "public_url", "url": room_avatar_url})
+    );
+    assert_eq!(
+        record["request"]["sender_avatar"][0],
+        json!({"kind": "public_url", "url": sender_avatar_url})
+    );
+    gateway.shutdown();
+    let store = SqliteStore::open(&db_path).unwrap();
+    for url in [room_avatar_url, sender_avatar_url] {
+        let hash = ccb_core::profile::sha256_hex(url.as_bytes());
+        assert_eq!(store.get_avatar_url(&hash).unwrap().url, url);
+    }
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&capture_path);
+}
+
+#[test]
 fn external_adapter_fetches_avatar_blob_during_delivery() {
     let fixture = debug_binary("ccb-adapter-fixture");
     let nonce = SystemTime::now()
@@ -1612,7 +1704,8 @@ mode = "wide"
         );
     };
     assert_eq!(record["request"]["target_room_id"], "fixture:room/2");
-    assert_eq!(record["request"]["sender_avatar"]["hash"], avatar_hash);
+    assert_eq!(record["request"]["sender_avatar"][0]["kind"], "blob");
+    assert_eq!(record["request"]["sender_avatar"][0]["hash"], avatar_hash);
     assert_eq!(record["avatar"]["media_type"], "image/png");
     assert_eq!(record["avatar"]["data_base64"], avatar_base64);
     gateway.shutdown();

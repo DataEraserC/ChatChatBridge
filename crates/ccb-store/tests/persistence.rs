@@ -10,7 +10,9 @@ use ccb_proto::permission::{
     PersistedApprovalRecord, PersistedApprovalState, PersistedJournalRecord,
     PersistedPendingRequest, ToolClass, Verdict,
 };
-use ccb_proto::profile::{AvatarBlob, AvatarRef, RoomSnapshot, SenderSnapshot};
+use ccb_proto::profile::{
+    AvatarBlob, AvatarRef, AvatarSet, AvatarUrl, RoomSnapshot, SenderSnapshot,
+};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, SenderRef};
 use ccb_store::SqliteStore;
 use serde_json::json;
@@ -356,10 +358,10 @@ fn profile_snapshots_and_avatar_blobs_survive_reopen() {
     let path = temp_db_path("profile-snapshots");
     let room_id = RoomId::new("qq:group/1");
     let sender_id = SenderId::new("u1");
-    let avatar_ref = AvatarRef {
+    let avatar_ref = AvatarSet::new(vec![AvatarRef::Blob {
         hash: "h1".into(),
         media_type: "image/png".into(),
-    };
+    }]);
     let room_snapshot = RoomSnapshot {
         id: RoomSnapshotId::new("rs-1"),
         room_id: room_id.clone(),
@@ -392,6 +394,18 @@ fn profile_snapshots_and_avatar_blobs_survive_reopen() {
             media_type: "image/png".into(),
             data: b"changed".to_vec(),
         }));
+        assert!(store.put_avatar_url(AvatarUrl {
+            hash: "uh1".into(),
+            url: "https://cdn.example/avatar.png".into(),
+        }));
+        assert!(!store.put_avatar_url(AvatarUrl {
+            hash: "uh1".into(),
+            url: "https://cdn.example/other.png".into(),
+        }));
+        assert!(!store.put_avatar_url(AvatarUrl {
+            hash: "uh2".into(),
+            url: "https://cdn.example/avatar.png".into(),
+        }));
         store.put_room_snapshot(room_snapshot.clone());
         store.put_room_snapshot(room_snapshot_latest.clone());
         store.put_sender_snapshot(sender_snapshot.clone());
@@ -399,6 +413,10 @@ fn profile_snapshots_and_avatar_blobs_survive_reopen() {
 
     let store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.get_avatar_blob("h1").unwrap().data, b"avatar");
+    assert_eq!(
+        store.get_avatar_url("uh1").unwrap().url,
+        "https://cdn.example/avatar.png"
+    );
     assert_eq!(
         store.get_room_snapshot(&RoomSnapshotId::new("rs-1")),
         Some(room_snapshot)

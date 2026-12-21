@@ -1,6 +1,6 @@
 use crate::broadcast::{plan_broadcast, plan_reply_broadcast};
 use crate::error::CoreError;
-use crate::profile::{decode_avatar, normalize_name};
+use crate::profile::{decode_avatar, normalize_name, normalize_public_url, sha256_hex};
 use crate::query::{MessageQuery, MessageQueryResult};
 use crate::repository::Repository;
 use ccb_proto::error::ErrorCode;
@@ -9,7 +9,10 @@ use ccb_proto::ids::{
 };
 use ccb_proto::message::{Delivery, DeliveryKey, DeliveryStatus, Message};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
-use ccb_proto::profile::{AvatarData, AvatarRef, RoomSnapshot, SenderProfile, SenderSnapshot};
+use ccb_proto::profile::{
+    AvatarData, AvatarInput, AvatarRef, AvatarRepresentation, AvatarSet, AvatarUrl, RoomSnapshot,
+    SenderProfile, SenderSnapshot,
+};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use serde_json::Value;
 
@@ -159,18 +162,78 @@ impl<R: Repository> Bridge<R> {
         }
     }
 
-    fn store_avatar(&mut self, avatar: Option<AvatarData>) -> Result<Option<AvatarRef>, CoreError> {
-        let Some(data) = avatar else {
+    fn store_avatar(
+        &mut self,
+        avatar: Option<AvatarSet<AvatarInput>>,
+    ) -> Result<Option<AvatarSet<AvatarRef>>, CoreError> {
+        let Some(avatar) = avatar else {
             return Ok(None);
         };
-        let blob = decode_avatar(&data)
-            .map_err(|message| CoreError::new(ErrorCode::InvalidArgument, message))?;
-        let reference = AvatarRef {
-            hash: blob.hash.clone(),
-            media_type: blob.media_type.clone(),
-        };
-        self.repo.put_avatar_blob(blob);
-        Ok(Some(reference))
+        let mut representations = Vec::new();
+        for representation in avatar.into_vec() {
+            let reference = match representation {
+                AvatarInput::Blob {
+                    media_type,
+                    data_base64,
+                } => {
+                    let blob = decode_avatar(&AvatarData {
+                        media_type,
+                        data_base64,
+                    })
+                    .map_err(|message| CoreError::new(ErrorCode::InvalidArgument, message))?;
+                    let reference = AvatarRef::Blob {
+                        hash: blob.hash.clone(),
+                        media_type: blob.media_type.clone(),
+                    };
+                    self.repo.put_avatar_blob(blob);
+                    reference
+                }
+                AvatarInput::PublicUrl { url } => {
+                    let url = normalize_public_url(&url)
+                        .map_err(|message| CoreError::new(ErrorCode::InvalidArgument, message))?;
+                    let hash = sha256_hex(url.as_bytes());
+                    let reference = AvatarRef::PublicUrl { hash: hash.clone() };
+                    self.repo.put_avatar_url(AvatarUrl { hash, url });
+                    reference
+                }
+            };
+            if !representations.contains(&reference) {
+                representations.push(reference);
+            }
+        }
+        if representations.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(AvatarSet::new(representations)))
+        }
+    }
+
+    fn resolve_avatar(
+        &self,
+        avatar: Option<&AvatarSet<AvatarRef>>,
+    ) -> Option<AvatarSet<AvatarRepresentation>> {
+        let avatar = avatar?;
+        let mut representations = Vec::new();
+        for reference in &avatar.representations {
+            match reference {
+                AvatarRef::Blob { hash, media_type } => {
+                    representations.push(AvatarRepresentation::Blob {
+                        hash: hash.clone(),
+                        media_type: media_type.clone(),
+                    });
+                }
+                AvatarRef::PublicUrl { hash } => {
+                    if let Some(url) = self.repo.get_avatar_url(hash) {
+                        representations.push(AvatarRepresentation::PublicUrl { url: url.url });
+                    }
+                }
+            }
+        }
+        if representations.is_empty() {
+            None
+        } else {
+            Some(AvatarSet::new(representations))
+        }
     }
 
     /// 应用适配器上报的完整房间展示资料；资料未变化时复用最新快照。
@@ -178,7 +241,7 @@ impl<R: Repository> Bridge<R> {
         &mut self,
         room_id: &RoomId,
         name: Option<String>,
-        avatar: Option<AvatarData>,
+        avatar: Option<AvatarSet<AvatarInput>>,
     ) -> Result<RoomSnapshot, CoreError> {
         let mut room = self.repo.get_room(room_id).ok_or_else(|| {
             CoreError::new(ErrorCode::TargetNotFound, format!("unknown room {room_id}"))
@@ -596,11 +659,19 @@ impl<R: Repository> Bridge<R> {
                 speaker: message.speaker,
                 content: message.content,
                 origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
-                origin_room_avatar: room_snapshot.as_ref().and_then(|s| s.avatar.clone()),
+                origin_room_avatar: self.resolve_avatar(
+                    room_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.avatar.as_ref()),
+                ),
                 sender_name: sender_snapshot
                     .as_ref()
                     .and_then(|s| s.display_name().map(str::to_string)),
-                sender_avatar: sender_snapshot.as_ref().and_then(|s| s.avatar.clone()),
+                sender_avatar: self.resolve_avatar(
+                    sender_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.avatar.as_ref()),
+                ),
                 merged_room_ids,
             };
             report.attempted += 1;

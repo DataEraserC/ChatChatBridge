@@ -5,7 +5,7 @@ use crate::query::{
 use crate::repository::{Repository, StoreError};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
-use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
+use ccb_proto::profile::{AvatarBlob, AvatarUrl, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +20,7 @@ pub struct MemoryRepository {
     projection_seq: BTreeMap<MergedRoomId, i64>,
     deliveries: BTreeMap<DeliveryKey, Delivery>,
     avatar_blobs: BTreeMap<String, AvatarBlob>,
+    avatar_urls: BTreeMap<String, AvatarUrl>,
     room_snapshots: BTreeMap<RoomSnapshotId, RoomSnapshot>,
     latest_room_snapshots: BTreeMap<RoomId, RoomSnapshotId>,
     sender_snapshots: BTreeMap<SenderSnapshotId, SenderSnapshot>,
@@ -169,6 +170,18 @@ impl Repository for MemoryRepository {
 
     fn get_avatar_blob(&self, hash: &str) -> Option<AvatarBlob> {
         self.avatar_blobs.get(hash).cloned()
+    }
+
+    fn put_avatar_url(&mut self, avatar_url: AvatarUrl) -> bool {
+        if self.avatar_urls.contains_key(&avatar_url.hash) {
+            return false;
+        }
+        self.avatar_urls.insert(avatar_url.hash.clone(), avatar_url);
+        true
+    }
+
+    fn get_avatar_url(&self, hash: &str) -> Option<AvatarUrl> {
+        self.avatar_urls.get(hash).cloned()
     }
 
     fn put_room_snapshot(&mut self, snapshot: RoomSnapshot) {

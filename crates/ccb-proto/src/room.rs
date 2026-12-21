@@ -1,6 +1,6 @@
 use crate::ids::{AdapterId, MergedRoomId, RoomId, SenderId};
 use crate::permission::PermissionChars;
-use crate::profile::AvatarRef;
+use crate::profile::{AvatarRef, AvatarSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ pub struct Room {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avatar: Option<AvatarRef>,
+    pub avatar: Option<AvatarSet<AvatarRef>>,
     #[serde(default)]
     pub capabilities: BTreeMap<String, Value>,
 }

@@ -2,12 +2,41 @@
 //! 刷新并用 ETag/Last-Modified 做条件请求；失败保留旧值或降级为无头像。
 
 use crate::ws::base64_encode;
-use ccb_proto::profile::AvatarData;
+use ccb_proto::profile::{AvatarData, AvatarInput, AvatarSet};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 const MAX_AVATAR_BYTES: u64 = 4 * 1024 * 1024;
 const ALLOWED_SIZES: [u32; 4] = [40, 100, 140, 640];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AvatarMode {
+    #[default]
+    Blob,
+    PublicUrl,
+    Both,
+}
+
+impl AvatarMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "blob" | "snapshot" => Ok(Self::Blob),
+            "public-url" | "public_url" | "url" => Ok(Self::PublicUrl),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "invalid avatar mode {other:?}; expected blob, public-url or both"
+            )),
+        }
+    }
+
+    fn includes_blob(self) -> bool {
+        matches!(self, Self::Blob | Self::Both)
+    }
+
+    fn includes_public_url(self) -> bool {
+        matches!(self, Self::PublicUrl | Self::Both)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AvatarConfig {
@@ -15,6 +44,7 @@ pub struct AvatarConfig {
     pub size: u32,
     pub ttl: Duration,
     pub timeout: Duration,
+    pub mode: AvatarMode,
 }
 
 impl Default for AvatarConfig {
@@ -24,6 +54,7 @@ impl Default for AvatarConfig {
             size: 640,
             ttl: Duration::from_secs(3600),
             timeout: Duration::from_secs(3),
+            mode: AvatarMode::Blob,
         }
     }
 }
@@ -173,7 +204,27 @@ impl AvatarCache {
         }
     }
 
-    pub fn get(&mut self, target: &AvatarTarget) -> Option<AvatarData> {
+    pub fn get(&mut self, target: &AvatarTarget) -> Option<AvatarSet<AvatarInput>> {
+        if !self.config.enabled {
+            return None;
+        }
+        let mut representations = Vec::new();
+        if self.config.mode.includes_blob()
+            && let Some(blob) = self.get_blob(target)
+        {
+            representations.push(AvatarInput::blob(blob));
+        }
+        if self.config.mode.includes_public_url() {
+            representations.push(AvatarInput::public_url(target.url(self.config.size)));
+        }
+        if representations.is_empty() {
+            None
+        } else {
+            Some(AvatarSet::new(representations))
+        }
+    }
+
+    fn get_blob(&mut self, target: &AvatarTarget) -> Option<AvatarData> {
         if !self.config.enabled {
             return None;
         }
@@ -334,13 +385,21 @@ mod tests {
             size: 100,
             ttl: Duration::from_secs(0),
             timeout: Duration::from_secs(1),
+            mode: AvatarMode::Blob,
         };
         let mut cache = AvatarCache::with_fetcher(config, Box::new(fetcher));
         let target = AvatarTarget::User("42".into());
 
         let first = cache.get(&target).unwrap();
-        assert_eq!(first.media_type, "image/png");
-        assert_eq!(first.data_base64, base64_encode(b"first"));
+        let AvatarInput::Blob {
+            media_type,
+            data_base64,
+        } = &first.representations[0]
+        else {
+            panic!("expected blob representation");
+        };
+        assert_eq!(media_type, "image/png");
+        assert_eq!(data_base64, &base64_encode(b"first"));
         assert_eq!(
             calls.borrow()[0].0,
             "https://q1.qlogo.cn/g?b=qq&nk=42&s=100"
@@ -386,6 +445,7 @@ mod tests {
             size: 640,
             ttl: Duration::from_secs(0),
             timeout: Duration::from_secs(1),
+            mode: AvatarMode::Blob,
         };
         let mut cache = AvatarCache::with_fetcher(config, Box::new(fetcher));
         let target = AvatarTarget::Group("123".into());
@@ -394,8 +454,74 @@ mod tests {
             "first failure has no old value"
         );
         let fetched = cache.get(&target).expect("retry succeeds");
-        assert_eq!(fetched.data_base64, base64_encode(b"second"));
+        match &fetched.representations[0] {
+            AvatarInput::Blob { data_base64, .. } => {
+                assert_eq!(data_base64, &base64_encode(b"second"))
+            }
+            other => panic!("expected blob representation, got {other:?}"),
+        }
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn public_url_mode_skips_fetch_and_both_reports_both_tags() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let fetcher = FakeFetcher {
+            results: Rc::new(RefCell::new(vec![FetchResult::Updated {
+                bytes: b"bytes".to_vec(),
+                media_type: "image/png".into(),
+                etag: None,
+                last_modified: None,
+            }])),
+            calls: calls.clone(),
+        };
+        let config = AvatarConfig {
+            mode: AvatarMode::PublicUrl,
+            ..Default::default()
+        };
+        let mut cache = AvatarCache::with_fetcher(config, Box::new(fetcher));
+        let report = cache
+            .get(&AvatarTarget::User("42".into()))
+            .expect("public url report");
+        assert_eq!(
+            report,
+            AvatarSet::new(vec![AvatarInput::PublicUrl {
+                url: "https://q1.qlogo.cn/g?b=qq&nk=42&s=640".into(),
+            }])
+        );
+        assert!(calls.borrow().is_empty());
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let fetcher = FakeFetcher {
+            results: Rc::new(RefCell::new(vec![FetchResult::Updated {
+                bytes: b"bytes".to_vec(),
+                media_type: "image/png".into(),
+                etag: None,
+                last_modified: None,
+            }])),
+            calls: calls.clone(),
+        };
+        let config = AvatarConfig {
+            mode: AvatarMode::Both,
+            ..Default::default()
+        };
+        let mut cache = AvatarCache::with_fetcher(config, Box::new(fetcher));
+        let report = cache
+            .get(&AvatarTarget::Group("123".into()))
+            .expect("both report");
+        assert_eq!(
+            report,
+            AvatarSet::new(vec![
+                AvatarInput::Blob {
+                    media_type: "image/png".into(),
+                    data_base64: base64_encode(b"bytes"),
+                },
+                AvatarInput::PublicUrl {
+                    url: "https://p.qlogo.cn/gh/123/123/640".into(),
+                },
+            ])
+        );
+        assert_eq!(calls.borrow().len(), 1);
     }
 
     #[test]

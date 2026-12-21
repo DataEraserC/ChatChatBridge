@@ -5,11 +5,11 @@
 
 use crate::ids::{AdapterId, MessageId, RoomId, SenderId};
 use crate::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
-use crate::profile::{AvatarData, RoomProfile, SenderProfile};
+use crate::profile::{AvatarData, AvatarInput, AvatarSet, RoomProfile, SenderProfile};
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_WIRE_VERSION: u32 = 4;
+pub const ADAPTER_WIRE_VERSION: u32 = 5;
 
 /// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +64,7 @@ pub enum AdapterToHost {
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
-        avatar: Option<AvatarData>,
+        avatar: Option<AvatarSet<AvatarInput>>,
     },
     Ingest {
         request_id: u64,

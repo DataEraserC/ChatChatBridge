@@ -43,9 +43,14 @@
 
 `core` 不知道平台或 Agent 类型：事件先转成规范入站消息，再进入房间/去重/指令/MergedRoom
 路由；Agent 调用工具的结果也走同一套 Action / outbox。适配器在注册、入站消息和
-`update_room` 中上报房间展示名/头像与发送者昵称/群名片/头像；core 将名称与头像按内容去重
-保存为快照，消息引用对应快照 ID，投递时携带该消息对应的历史快照（`origin_room_name`、
-`sender_name`、`origin_room_avatar`、`sender_avatar`），不按时间反查最新资料。适配器按
+`update_room` 中上报房间展示名/头像与发送者昵称/群名片/头像；头像以带标签的表示集合
+`AvatarSet` 上报（`blob` 字节快照或 `public_url` 公网地址）。core 将名称与头像快照落库：
+字节按 SHA-256 去重到 `avatar_blobs`，公网 URL 按 URL 内容 SHA-256 去重到 `avatar_urls`，
+快照与房间只保存 `AvatarRef` 短引用（`Blob { hash, media_type }` / `PublicUrl { hash }`）。
+消息引用对应快照 ID，投递时按该消息对应的历史快照组装请求（`origin_room_name`、
+`sender_name`），并把 `origin_room_avatar`、`sender_avatar` 展开为 `AvatarRepresentation`
+表示集合（`Blob { hash, media_type }` 或 `PublicUrl { url }`），不按时间反查最新资料，
+也不要求消费方理解来源平台。适配器按
 `[房间名(room_id)/发送者名(sender_id)] 内容` 呈现来源归属；名称缺失时该侧只显示 `(完整 ID)`，
 不出现空括号。一次投递同时属于多个 MergedRoom 时（来源房间与目标房间共同属于多个）在归属后
 追加 `@M1,M2`（按 ID 排序），只属于一个时不显示。新增平台适配器或 Agent 适配器只需提供新的独立进程与配置，不需要修改或
@@ -107,15 +112,19 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 ### 外部适配器进程
 
 `[[adapters]]` 用于启动独立进程形式的适配器，协议为 stdio 行分隔 JSON（`ccb_proto::adapter_wire`，
-当前 `ADAPTER_WIRE_VERSION = 4`）：
+当前 `ADAPTER_WIRE_VERSION = 5`）：
 进程启动后的第一条有效消息必须是 `register`（带协议版本号、`adapter_id`、房间清单
 `rooms`、MCP 身份绑定 `senders`，以及可选的房间展示资料 `room_profiles` 和绑定上的
 `profile`），之后通过 `ingest`（可携带发送者资料 `sender_profile`）上报入站消息、
 通过 `update_room` 更新所属房间的名称/头像，并接收 `deliver` 请求与返回 `DeliverResult`。
-投递请求只携带头像引用 `AvatarRef { hash, media_type }`；适配器可在投递期间发送
-`FetchAvatar { request_id, hash }`，网关在同步投递循环内从仓库读取 `avatar_blobs` 并以
-`AvatarBlob { request_id, result: Ok(AvatarData) }`（base64 字节）回复；查无此 hash 或读库
-失败返回 `Err`。网关不解释具体平台的头像存储。
+适配器上报的 `avatar` 是 `AvatarSet<AvatarInput>`：`Blob { media_type, data_base64 }`
+或 `PublicUrl { url }`；`update_room`、注册的 `room_profiles` 与入站/注册的发送者资料
+都接受同一形状。快照只保存引用，投递请求中的 `origin_room_avatar` / `sender_avatar`
+是已展开的 `AvatarSet<AvatarRepresentation>`，其中 `PublicUrl { url }` 已由 core 从
+`avatar_urls` 按引用 hash 查表填充，网关不解释具体平台的头像存储。需要字节快照的
+适配器可在投递期间发送 `FetchAvatar { request_id, hash }`，网关在同步投递循环内从仓库
+读取 `avatar_blobs` 并以 `AvatarBlob { request_id, result: Ok(AvatarData) }`（base64 字节）
+回复；查无此 hash 或读库失败返回 `Err`。`public_url` 不经过 `FetchAvatar`。
 网关校验 `update_room` 只能更新该适配器登记的房间，且不能修改房间所属 `adapter_id`；
 运行期资料更新校验失败时记录错误并忽略该次更新，不中断网关；注册阶段资料不合法则启动失败。
 适配器进程自行负责平台连接、房间标识与自有状态存储；网关只按 `adapter_id` 路由投递，
@@ -240,7 +249,8 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `--adapter-id <id>`、`--account <account>`、`--url <ws-url>`、`--rooms <room1,room2>`、
   `--state-db <path>`（可选，适配器自有 SQLite 投递策略库）、`--send-timeout-ms <ms>`，
   以及头像选项 `--avatar-size <40|100|140|640>`（默认 `640`）、`--avatar-ttl-secs <秒>`
-  （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、`--no-avatars`（禁用头像），
+  （默认 `3600`）、`--avatar-timeout-ms <毫秒>`（默认 `3000`）、
+  `--avatar-mode <blob|public-url|both>`（默认 `blob`）、`--no-avatars`（禁用头像），
   令牌通过环境变量 `CCB_ONEBOT_TOKEN` 传入（不要把真实 token 写进仓库）。
   若该适配器在 `[[adapter_connections]]` 中登记了连接（`settings.account`、`settings.url`、
   可选 `settings.token`），则从 `[[adapter_rooms]]` 读取各连接绑定的房间清单并忽略
@@ -258,6 +268,9 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   `https://q1.qlogo.cn/g?b=qq&nk=<QQ>&s=<size>`），按 TTL 刷新并用
   `If-None-Match` / `If-Modified-Since` 做条件请求；下载失败保留旧头像或降级为无头像，
   相同头像内容在 core 按 SHA-256 去重。群名/头像变化通过 `update_room` 上报。
+  `--avatar-mode blob` 上报下载到的字节；`public-url` 直接上报上述 qlogo 公网 URL、
+  不做 HTTP 下载；`both` 同时上报两种表示，由消费方按偏好选择。群头像与发送者头像
+  使用同一套表示模型。
   配置 `--state-db` 后可用同一二进制管理按目标房间生效的投递策略（默认 `all`）：
 
   ```bash
@@ -278,13 +291,15 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 - Discord 适配器：`ccb-adapter-discord` 出站走频道 Webhook，入站用 Bot Token 连 Discord
   Gateway WebSocket（`GUILD_MESSAGES` + `MESSAGE_CONTENT` intent）。网关启动适配器时通过
   `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID` 让它只读加载数据库里的 `adapter_connections`
-  （`settings.bot_token`、可选 `settings.avatar_url_template`、R2 图床字段、`settings.timeout_ms`）
+  （`settings.bot_token`、可选 `settings.avatar_url_template`、可选
+  `settings.avatar_preference`、R2 图床字段、`settings.timeout_ms`）
   与 `adapter_rooms`（每房间 `settings.webhook_url`，可映射到不同频道 Webhook），因此一个适配器
   可同时维护多个频道房间；只有该 `adapter_id` 在 `[[adapter_connections]]` 中登记时网关才注入
   这两个环境变量，未登记时适配器回落到启动参数/环境变量。`room_id` 形如
   `discord:channel/<channel_id>`。独立运行/测试时仍可用
   `--adapter-id <id>`、`--rooms <room1,room2>`、`--avatar-url-template <模板>`、
-  `--timeout-ms <毫秒>`（默认 10000），以及环境变量 `CCB_DISCORD_WEBHOOK_URL`（单 Webhook
+  `--avatar-preference <标签列表>`、`--timeout-ms <毫秒>`（默认 10000），以及环境变量
+  `CCB_DISCORD_WEBHOOK_URL`（单 Webhook
   应用于所有 `--rooms`）和 `CCB_DISCORD_BOT_TOKEN`（启用入站）。真实 token/Webhook URL
   不要写进参数、仓库或日志。
   Discord 头像可选走 Cloudflare R2 公共桶：连接 `settings` 配置 `r2_endpoint`
@@ -293,20 +308,28 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
   以及 `r2_access_key_id` / `r2_secret_access_key`；凭证也可用环境变量
   `CCB_DISCORD_R2_ACCESS_KEY_ID` / `CCB_DISCORD_R2_SECRET_ACCESS_KEY` 提供，独立运行时其余
   R2 字段同样支持 `CCB_DISCORD_R2_ENDPOINT`、`CCB_DISCORD_R2_BUCKET`、
-  `CCB_DISCORD_R2_PUBLIC_BASE_URL`。仅配置部分 R2 字段会启动失败。出站消息带
-  `sender_avatar` 时，适配器向网关发 `FetchAvatar` 取字节，按 `avatars/<hash>` 以 SigV4
+  `CCB_DISCORD_R2_PUBLIC_BASE_URL`。仅配置部分 R2 字段会启动失败。消费 `blob` 表示且
+  未配置模板时，适配器向网关发 `FetchAvatar` 取字节，按 `avatars/<hash>` 以 SigV4
   `PUT` 到 R2（`Content-Type` 使用头像 `media_type`），并在内存缓存 `hash -> URL`；
-  上传或取头像失败不阻塞消息，只省略该条 `avatar_url` 并在下次同 hash 投递时重试。
-  配置 `avatar_url_template` 时优先使用模板（手动覆盖 R2）；使用 R2 时不要配置该字段。
+  上传或取头像失败不阻塞消息，继续尝试后续头像偏好，全部失败才省略该条 `avatar_url`，
+  并在下次同 hash 投递时重试未缓存的上传。
+  Discord 按 `avatar_preference` 顺序选择投递请求中已有的头像表示标签，默认
+  `public_url,blob`：`public_url` 直接作为 Webhook 的 `avatar_url`，不触发
+  `FetchAvatar` 或 R2 上传；`blob` 优先套用 `avatar_url_template`，否则走 R2 上传；
+  某表示不可用或上传失败时继续尝试后续偏好，全部失败则省略 `avatar_url`。配置
+  `avatar_url_template` 时它对 `blob` 表示生效（手动覆盖 R2）；只消费 `blob` 时可使用
+  `--avatar-preference blob` / 连接 `settings.avatar_preference = "blob"`。
   R2 侧需先创建 bucket、启用公共访问（Public Development URL 或自定义域绑定）并创建仅限
   该 bucket 的 Object Read & Write API token；这些值只放本地 600 配置文件或环境变量。
   出站把每次 `DeliverRequest` 映射为 Webhook JSON：`username` 用发送者展示名（去掉控制/格式
   字符与 `@#:\`` 等 Discord 禁用字符，清洗后为空或包含 `discord`/`clyde` 时回退 `speaker`
   ID，截断到 Discord 的 80 字符上限，因此每条消息可独立昵称）；`content` 为 `内容
   \n||[房间名(room_id)/发送者名(sender_id)]||`，来源归属另起一行放在末尾并用剧透隐藏（内部 `|` 替换为
-  全角 `｜`；多个共同 MergedRoom 时归属后加 `@M1,M2`），总长截断到 2000 字符且不截断归属；未配置模板且启用 R2 时，消息带 `sender_avatar` 快照则上传并补充 R2 的
-  `avatar_url`；配置模板时按模板占位符 `{sender_id}`、`{avatar_hash}`、
-  `{avatar_media_type}` 生成 `avatar_url`（需指向可公网访问的头像地址）。发送请求带 `?wait=true`，
+  全角 `｜`；多个共同 MergedRoom 时归属后加 `@M1,M2`），总长截断到 2000 字符且不截断归属；
+  头像按偏好消费 `sender_avatar` 表示集合：`public_url` 直接使用；`blob` 在配置模板时按
+  占位符 `{sender_id}`、`{avatar_hash}`、`{avatar_media_type}` 生成 `avatar_url`（需指向
+  可公网访问的头像地址），否则在启用 R2 时向网关 `FetchAvatar` 取字节并上传后补充
+  R2 的 `avatar_url`。发送请求带 `?wait=true`，
   返回消息 `id` 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试
   `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间没有配置 Webhook
   时返回 `Skipped`。示例只支持文本/提及段内容；房间需同时在 `[[rooms]]` 与 mergedroom 中登记，

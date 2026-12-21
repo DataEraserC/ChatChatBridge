@@ -4,7 +4,9 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MessageId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
-use ccb_proto::profile::{AvatarData, RoomProfile, SenderProfile};
+use ccb_proto::profile::{
+    AvatarData, AvatarInput, AvatarRepresentation, AvatarSet, RoomProfile, SenderProfile,
+};
 use ccb_proto::room::Room;
 use serde_json::json;
 
@@ -36,10 +38,15 @@ fn adapter_wire_messages_round_trip() {
         room_profiles: vec![RoomProfile {
             room_id: RoomId::new("fixture:room/1"),
             name: Some("Fixture Room".into()),
-            avatar: Some(AvatarData {
-                media_type: "image/png".into(),
-                data_base64: "aGVsbG8=".into(),
-            }),
+            avatar: Some(AvatarSet::new(vec![
+                AvatarInput::Blob {
+                    media_type: "image/png".into(),
+                    data_base64: "aGVsbG8=".into(),
+                },
+                AvatarInput::PublicUrl {
+                    url: "https://cdn.example/avatar.png".into(),
+                },
+            ])),
         }],
     };
     assert_eq!(roundtrip(&register), register);
@@ -84,10 +91,15 @@ fn adapter_wire_messages_round_trip() {
             speaker: "u1".into(),
             content: json!({"text": "hi"}),
             origin_room_name: Some("Room".into()),
-            origin_room_avatar: Some(ccb_proto::profile::AvatarRef {
-                hash: "h1".into(),
-                media_type: "image/png".into(),
-            }),
+            origin_room_avatar: Some(AvatarSet::new(vec![
+                AvatarRepresentation::PublicUrl {
+                    url: "https://cdn.example/avatar.png".into(),
+                },
+                AvatarRepresentation::Blob {
+                    hash: "h1".into(),
+                    media_type: "image/png".into(),
+                },
+            ])),
             sender_name: Some("Alice".into()),
             sender_avatar: None,
             merged_room_ids: Vec::new(),

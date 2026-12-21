@@ -6,7 +6,7 @@ use ccb_proto::adapter_wire::{
 };
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, InboundEnvelope};
-use ccb_proto::profile::{AvatarData, RoomProfile, SenderProfile};
+use ccb_proto::profile::{AvatarInput, AvatarSet, RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -19,7 +19,8 @@ struct Args {
     sender_id: String,
     room_name: Option<String>,
     sender_name: Option<String>,
-    sender_avatar: Option<AvatarData>,
+    sender_avatar: AvatarSet<AvatarInput>,
+    room_avatar: AvatarSet<AvatarInput>,
     fetch_avatar: Option<String>,
     updates: Vec<(String, String)>,
     text: String,
@@ -41,7 +42,8 @@ fn parse_args() -> Result<Args, String> {
     let mut sender_id = "fixture-user".to_string();
     let mut room_name = None;
     let mut sender_name = None;
-    let mut sender_avatar = None;
+    let mut sender_avatar = Vec::new();
+    let mut room_avatar = Vec::new();
     let mut fetch_avatar = None;
     let mut updates = Vec::new();
     let mut text = "hello".to_string();
@@ -74,10 +76,16 @@ fn parse_args() -> Result<Args, String> {
             "--room-name" => room_name = Some(next()?),
             "--sender-name" => sender_name = Some(next()?),
             "--sender-avatar" => {
-                sender_avatar = Some(AvatarData {
+                sender_avatar.push(AvatarInput::Blob {
                     media_type: "image/png".into(),
                     data_base64: next()?,
                 });
+            }
+            "--sender-avatar-url" => {
+                sender_avatar.push(AvatarInput::public_url(next()?));
+            }
+            "--room-avatar-url" => {
+                room_avatar.push(AvatarInput::public_url(next()?));
             }
             "--fetch-avatar" => fetch_avatar = Some(next()?),
             "--update-room" => {
@@ -137,7 +145,8 @@ fn parse_args() -> Result<Args, String> {
         sender_id,
         room_name,
         sender_name,
-        sender_avatar,
+        sender_avatar: AvatarSet::new(sender_avatar),
+        room_avatar: AvatarSet::new(room_avatar),
         fetch_avatar,
         updates,
         text,
@@ -194,19 +203,25 @@ fn run() -> Result<(), String> {
         file.flush()
             .map_err(|error| format!("flush start capture {path}: {error}"))?;
     }
-    let room_profiles = match (&args.room_name, rooms.first()) {
-        (Some(name), Some(room)) => vec![RoomProfile {
+    let room_profiles = match (&args.room_name, &args.room_avatar, rooms.first()) {
+        (Some(name), avatar, Some(room)) => vec![RoomProfile {
             room_id: room.id.clone(),
             name: Some(name.clone()),
-            avatar: None,
+            avatar: Some(avatar.clone()).filter(|avatar| !avatar.is_empty()),
+        }],
+        (None, avatar, Some(room)) if !avatar.is_empty() => vec![RoomProfile {
+            room_id: room.id.clone(),
+            name: None,
+            avatar: Some(avatar.clone()),
         }],
         _ => Vec::new(),
     };
-    let sender_profile = args.sender_name.as_ref().map(|name| SenderProfile {
-        nickname: Some(name.clone()),
-        card: None,
-        avatar: args.sender_avatar.clone(),
-    });
+    let sender_profile =
+        (args.sender_name.is_some() || !args.sender_avatar.is_empty()).then(|| SenderProfile {
+            nickname: args.sender_name.clone(),
+            card: None,
+            avatar: Some(args.sender_avatar.clone()).filter(|avatar| !avatar.is_empty()),
+        });
     send(
         &mut writer,
         &AdapterToHost::Register {

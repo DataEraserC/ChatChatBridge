@@ -1,7 +1,7 @@
 use crate::action::Action;
 use crate::error::ErrorCode;
 use crate::ids::{ActionId, MergedRoomId, MessageId, RoomId, SenderId};
-use crate::profile::{AvatarRef, SenderProfile};
+use crate::profile::{AvatarRepresentation, AvatarSet, SenderProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -52,11 +52,11 @@ pub struct DeliverRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_room_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_room_avatar: Option<AvatarRef>,
+    pub origin_room_avatar: Option<AvatarSet<AvatarRepresentation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sender_avatar: Option<AvatarRef>,
+    pub sender_avatar: Option<AvatarSet<AvatarRepresentation>>,
     /// 这次投递同时属于的 MergedRoom（来源与目标的共同成员资格，按 ID 排序）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_room_ids: Vec<MergedRoomId>,

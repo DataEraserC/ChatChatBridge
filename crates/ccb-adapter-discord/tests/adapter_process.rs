@@ -1,7 +1,7 @@
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, HostToAdapter, WireResult};
 use ccb_proto::ids::{MessageId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
-use ccb_proto::profile::{AvatarData, AvatarRef};
+use ccb_proto::profile::{AvatarData, AvatarRepresentation, AvatarSet};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -156,10 +156,10 @@ fn request(message_id: &str, sender: &str, speaker: &str, avatar_hash: &str) -> 
         origin_room_name: Some("Room".into()),
         origin_room_avatar: None,
         sender_name: Some(sender.to_string()),
-        sender_avatar: Some(AvatarRef {
+        sender_avatar: Some(AvatarSet::new(vec![AvatarRepresentation::Blob {
             hash: avatar_hash.to_string(),
             media_type: "image/png".into(),
-        }),
+        }])),
         merged_room_ids: Vec::new(),
     }
 }
@@ -317,6 +317,78 @@ fn discord_process_posts_per_message_presentation() {
         "hello\n||[Room(qq:group/9)/Bob(1002)]||"
     );
     server.join().unwrap();
+}
+
+#[test]
+fn discord_process_uses_public_avatar_url_without_fetching_blob() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (headers, body) = read_request(&mut stream);
+        write_response(&mut stream, "200 OK", &json!({"id": "d-pub"}).to_string());
+        (headers, body)
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ccb-adapter-discord"))
+        .args([
+            "--adapter-id",
+            "discord",
+            "--rooms",
+            "discord:channel/1",
+            "--timeout-ms",
+            "5000",
+        ])
+        .env(
+            "CCB_DISCORD_WEBHOOK_URL",
+            format!("http://127.0.0.1:{port}/api/webhooks/1/dummy-token"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let register: AdapterToHost = serde_json::from_str(line.trim()).unwrap();
+    assert!(matches!(register, AdapterToHost::Register { .. }));
+
+    let mut req = request("m-pub", "Alice", "1001", "hash-a");
+    req.sender_avatar = Some(AvatarSet::new(vec![
+        AvatarRepresentation::Blob {
+            hash: "hash-a".into(),
+            media_type: "image/png".into(),
+        },
+        AvatarRepresentation::PublicUrl {
+            url: "https://q1.qlogo.cn/g?b=qq&nk=1001&s=640".into(),
+        },
+    ]));
+    let (fetches, outcome) = deliver_with_avatar(&mut stdin, &mut stdout, 1, req, None);
+    assert_eq!(fetches, 0);
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "d-pub".into()
+        }
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::to_string(&HostToAdapter::Shutdown).unwrap()
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    let (_headers, body) = server.join().unwrap();
+    assert_eq!(
+        body["avatar_url"],
+        "https://q1.qlogo.cn/g?b=qq&nk=1001&s=640"
+    );
 }
 
 #[test]

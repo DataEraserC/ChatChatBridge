@@ -2,7 +2,7 @@ use crate::query::{MessageQuery, MessageQueryResult};
 use ccb_proto::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
 use ccb_proto::message::{Delivery, DeliveryKey, Message, MessageProjection};
 use ccb_proto::permission::{PersistedApprovalState, PersistedJournalRecord};
-use ccb_proto::profile::{AvatarBlob, RoomSnapshot, SenderSnapshot};
+use ccb_proto::profile::{AvatarBlob, AvatarUrl, RoomSnapshot, SenderSnapshot};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -50,6 +50,10 @@ pub trait Repository {
     /// 按内容哈希去重保存头像二进制；已存在返回 `false` 且不覆盖。
     fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool;
     fn get_avatar_blob(&self, hash: &str) -> Option<AvatarBlob>;
+
+    /// 按 URL 内容哈希去重保存公网头像 URL；已存在返回 `false` 且不覆盖。
+    fn put_avatar_url(&mut self, avatar_url: AvatarUrl) -> bool;
+    fn get_avatar_url(&self, hash: &str) -> Option<AvatarUrl>;
 
     /// 保存房间展示快照并更新该房间的最新快照指针。
     fn put_room_snapshot(&mut self, snapshot: RoomSnapshot);
