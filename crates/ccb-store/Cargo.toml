@@ -7,6 +7,11 @@ license.workspace = true
 [dependencies]
 ccb-core = { path = "../ccb-core" }
 ccb-proto = { path = "../ccb-proto" }
+ring = "0.17"
 rusqlite = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[[bin]]
+name = "ccb-config"
+path = "src/bin/ccb-config.rs"

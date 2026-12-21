@@ -461,6 +461,100 @@ OneBot 适配器的投递策略保存在 `--state-db` 指定的自有 SQLite（�
 
 `admins` 的元素是 `{ room_id = "...", sender_id = "..." }`。
 
+## 配置变量与密钥
+
+网关数据库有独立的 `config_vars` 表，用于保存不常变化、需要与拓扑/适配器配置分离的值（如 token、Webhook URL、QQ 号）：
+
+```sql
+CREATE TABLE config_vars (
+  name TEXT PRIMARY KEY,
+  value BLOB NOT NULL,          -- 明文 UTF-8，或 nonce||ciphertext
+  encrypted INTEGER NOT NULL DEFAULT 0,
+  sensitive INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+```
+
+`managed` / `mutable` 的拓扑与 `adapter_connections` / `adapter_rooms` 同步不会清空或替换该表。配置中的字符串可用 `${var:name}` 插值，支持字符串内任意位置、多个引用和前后缀文本；`$${var:name}` 转义为字面量 `${var:name}`；未定义变量显式报错；不递归解析变量值。变量名只允许 ASCII 字母数字、`_`、`-`、`.`；`database_path` 不参与解析。
+
+解析发生在读取边界：
+
+- 网关加载拓扑、适配器进程配置和权限配置时解析；
+- 适配器通过 `load_adapter_config` 从数据库加载连接/房间时解析；
+- `runtime_config("gateway")`、`adapter_connections`、`adapter_rooms` 中始终保存引用原文，不把解析后的值写回普通配置表；
+- 变量表内容摘要进入热更新指纹；变量变化会通知适配器 `reload_config`，拓扑或权限变化会重建对应状态。
+
+管理命令由 `ccb-store` 构建出的 `ccb-config` 提供（`set` 从 stdin 读取值，避免进入进程参数）：
+
+```bash
+printf '%s' "$TOKEN" | ./target/debug/ccb-config --db ~/.local/state/ccb/ccb.sqlite3 \
+  set onebot_token --encrypted --sensitive
+./target/debug/ccb-config --db ~/.local/state/ccb/ccb.sqlite3 list
+./target/debug/ccb-config --db ~/.local/state/ccb/ccb.sqlite3 get onebot_token
+```
+
+配置示例：
+
+```toml
+[[adapter_connections]]
+id = "qq-main"
+adapter_id = "qq"
+settings = { account = "qq", url = "ws://127.0.0.1:${var:onebot_port}/", token = "${var:onebot_token}" }
+```
+
+加密行使用 AES-256-GCM（AEAD，AAD 绑定变量名）。密钥不存放在数据库中，按顺序读取：
+
+- `CCB_CONFIG_KEY_FILE`：文件内容为 32 个原始字节或 64 个十六进制字符；
+- `CCB_CONFIG_KEY`：64 个十六进制字符的环境变量。
+
+密钥环境变量需对网关及其适配器子进程可见（子进程默认继承环境）；也可以用 `--key-file` 传给 `ccb-config`。加密只保护数据库文件与备份，不能防止进程或 root 读取运行期内存；`sensitive` 目前是管理元数据，解析器不会把变量值写入日志。缺少密钥、解密失败或变量未定义都会显式失败，不静默回退。
+
+## 生产环境试运行
+
+真实试运行不要把 token、Webhook 或临时配置放在 `/tmp`。推荐目录：
+
+- 配置：`~/.config/ccb/`（目录 `700`），放 `gateway.toml`、`bootstrap.toml`（`600`）。
+- 状态：`~/.local/state/ccb/`（目录 `700`），放 `ccb.sqlite3`、`agent_sessions.sqlite3`、`onebot.sqlite3` 与 Agent 工作目录。
+- 构建：`cargo build --offline --release --workspace`，配置中的适配器路径指向 `target/release/` 的绝对路径。
+
+凭证来源建议：
+
+- **推荐：`config_vars` + `${var:name}`**。把 token、Webhook URL 等写入 `config_vars`，配置文件与数据库普通配置表只保存引用；敏感行可用 `--encrypted --sensitive`，密钥通过 `CCB_CONFIG_KEY_FILE`（或 `CCB_CONFIG_KEY`）注入。该表不被 `managed` 同步覆盖。
+- **600 配置文件 / agenix**：仍可直接在 `gateway.toml` 写真实值，每次启动同步到数据库；适合简单试运行或由 agenix 直接管理整份配置。
+- **数据库为唯一源**：`config_mode = "mutable"`，首次用 600 配置启动后配置写入数据库，
+  之后修改 `adapter_connections` / `adapter_rooms` 与 `runtime_config("gateway")` JSON 会热更新并跨重启保留；
+  此时文件可以只保留最小启动配置，但数据库是明文 SQLite，必须备份到安全位置，丢失数据库等于丢失凭证。
+  拓扑修改在 `mutable` 模式下也以数据库为准，不再回读文件。
+
+权限建议用 `strict` 并只放行所需字符（例如 `[permission] mode = "strict"`、
+`strict = { allowlist = ["s"] }`；需要查询历史时再加 `"r"`），不要使用尚未有官方插件的 `plugin` 模式。
+日志交给 systemd journal，至少定期备份 SQLite 并观察 `flush sent/failed/unknown/skipped`。
+
+systemd 用户服务示例（NixOS 可写进 nix-config 的 `systemd.user.services`）：
+
+```ini
+[Unit]
+Description=CCB gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/nixos/Documents/code/ChatChatBridge
+ExecStart=/home/nixos/Documents/code/ChatChatBridge/target/release/ccb-gateway --config %h/.config/ccb/gateway.toml --bootstrap %h/.config/ccb/bootstrap.toml
+Environment=CCB_CONFIG_KEY_FILE=%h/.config/ccb/config.key
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+用户未保持登录时需 `loginctl enable-linger nixos`，或改用系统级 service。适配器是网关子进程，
+停止/重启网关会随 cgroup 一起退出；OneBot WebSocket 端口同一时间只能被一个网关进程占用。
+备份示例（输出文件保持 `600`）：`sqlite3 ~/.local/state/ccb/ccb.sqlite3 ".backup /path/to/backup/ccb.sqlite3"`。
+
 ## 启动
 
 ```bash

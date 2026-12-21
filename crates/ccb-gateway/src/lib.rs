@@ -232,12 +232,109 @@ pub struct Gateway {
     last_reload_error: Option<String>,
 }
 
+fn resolve_config_text(input: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
+    ccb_store::resolve_config_string(input, vars).map_err(|error| error.0)
+}
+
+fn resolve_config_value(value: &mut Value, vars: &BTreeMap<String, String>) -> Result<(), String> {
+    ccb_store::resolve_config_json(value, vars).map_err(|error| error.0)
+}
+
+fn resolve_gateway_config(
+    config: &GatewayConfig,
+    vars: &BTreeMap<String, String>,
+) -> Result<GatewayConfig, String> {
+    let mut resolved = config.clone();
+    resolved.bridge_id = resolve_config_text(&resolved.bridge_id, vars)?;
+    if let Some(listen) = &resolved.mcp_listen {
+        resolved.mcp_listen = Some(resolve_config_text(listen, vars)?);
+    }
+    for room in &mut resolved.rooms {
+        room.id = resolve_config_text(&room.id, vars)?;
+        room.adapter_id = resolve_config_text(&room.adapter_id, vars)?;
+        for value in room.capabilities.values_mut() {
+            resolve_config_value(value, vars)?;
+        }
+    }
+    for merged in &mut resolved.merged_rooms {
+        merged.id = resolve_config_text(&merged.id, vars)?;
+        for room_id in &mut merged.rooms {
+            *room_id = resolve_config_text(room_id, vars)?;
+        }
+    }
+    for connection in &mut resolved.adapter_connections {
+        connection.id = resolve_config_text(&connection.id, vars)?;
+        connection.adapter_id = resolve_config_text(&connection.adapter_id, vars)?;
+        resolve_config_value(&mut connection.settings, vars)?;
+    }
+    for room in &mut resolved.adapter_rooms {
+        room.room_id = resolve_config_text(&room.room_id, vars)?;
+        room.adapter_id = resolve_config_text(&room.adapter_id, vars)?;
+        room.connection_id = resolve_config_text(&room.connection_id, vars)?;
+        resolve_config_value(&mut room.settings, vars)?;
+    }
+    for adapter in &mut resolved.adapters {
+        adapter.adapter_id = resolve_config_text(&adapter.adapter_id, vars)?;
+        adapter.command = resolve_config_text(&adapter.command, vars)?;
+        for arg in &mut adapter.args {
+            *arg = resolve_config_text(arg, vars)?;
+        }
+        for value in adapter.env.values_mut() {
+            *value = resolve_config_text(value, vars)?;
+        }
+        if let Some(cwd) = &adapter.cwd {
+            adapter.cwd = Some(resolve_config_text(cwd, vars)?);
+        }
+    }
+    for plugin in &mut resolved.plugins {
+        plugin.plugin_id = resolve_config_text(&plugin.plugin_id, vars)?;
+        plugin.command = resolve_config_text(&plugin.command, vars)?;
+        for arg in &mut plugin.args {
+            *arg = resolve_config_text(arg, vars)?;
+        }
+        for value in plugin.env.values_mut() {
+            *value = resolve_config_text(value, vars)?;
+        }
+        if let Some(cwd) = &plugin.cwd {
+            plugin.cwd = Some(resolve_config_text(cwd, vars)?);
+        }
+    }
+    // database_path 用于打开配置数据库本身，不能依赖数据库里的变量。
+    Ok(resolved)
+}
+
+fn resolve_permission_config(
+    permission: &PermissionConfig,
+    vars: &BTreeMap<String, String>,
+) -> Result<PermissionConfig, String> {
+    let mut resolved = permission.clone();
+    if let Some(authority) = &resolved.authority {
+        resolved.authority = Some(ccb_proto::ids::PluginId::new(resolve_config_text(
+            authority.as_str(),
+            vars,
+        )?));
+    }
+    let allowlist = std::mem::take(&mut resolved.strict.allowlist.0);
+    for permission_char in allowlist {
+        resolved
+            .strict
+            .allowlist
+            .0
+            .insert(resolve_config_text(&permission_char, vars)?);
+    }
+    for admin in &mut resolved.admins {
+        admin.room_id = RoomId::new(resolve_config_text(admin.room_id.as_str(), vars)?);
+        admin.sender_id = SenderId::new(resolve_config_text(admin.sender_id.as_str(), vars)?);
+    }
+    Ok(resolved)
+}
+
 fn resolve_runtime_configs(
     store: &mut SqliteStore,
     config: &GatewayConfig,
     bootstrap: &BootstrapConfig,
-) -> Result<(GatewayConfig, BootstrapConfig, bool), String> {
-    match config.config_mode {
+) -> Result<(GatewayConfig, BootstrapConfig, bool, String), String> {
+    let (raw_config, raw_bootstrap, apply_topology) = match config.config_mode {
         ConfigMode::Managed => {
             store
                 .clear_topology()
@@ -255,7 +352,7 @@ fn resolve_runtime_configs(
             store
                 .set_runtime_config("permission", &permission_json)
                 .map_err(|error| format!("persist permission config: {error}"))?;
-            Ok((config.clone(), bootstrap.clone(), true))
+            (config.clone(), bootstrap.clone(), true)
         }
         ConfigMode::Mutable => {
             let (mut effective_config, apply_topology) = match store
@@ -318,9 +415,25 @@ fn resolve_runtime_configs(
                     bootstrap.clone()
                 }
             };
-            Ok((effective_config, effective_bootstrap, apply_topology))
+            (effective_config, effective_bootstrap, apply_topology)
         }
-    }
+    };
+    let vars = store
+        .load_config_vars()
+        .map_err(|error| format!("load config vars: {error}"))?;
+    let resolved_config = resolve_gateway_config(&raw_config, &vars)?;
+    let resolved_permission = resolve_permission_config(&raw_bootstrap.permission, &vars)?;
+    let vars_digest = store
+        .config_vars_digest()
+        .map_err(|error| format!("digest config vars: {error}"))?;
+    Ok((
+        resolved_config,
+        BootstrapConfig {
+            permission: resolved_permission,
+        },
+        apply_topology,
+        vars_digest,
+    ))
 }
 
 fn validate_adapter_config(config: &GatewayConfig) -> Result<(), String> {
@@ -378,8 +491,12 @@ fn adapter_config_fingerprint(config: &GatewayConfig, adapter_id: &str) -> Strin
     serde_json::to_string(&(connections, rooms)).unwrap_or_default()
 }
 
-fn runtime_config_fingerprint(config: &GatewayConfig, permission: &PermissionConfig) -> String {
-    serde_json::to_string(&(config, permission)).unwrap_or_default()
+fn runtime_config_fingerprint(
+    config: &GatewayConfig,
+    permission: &PermissionConfig,
+    vars_digest: &str,
+) -> String {
+    serde_json::to_string(&(config, permission, vars_digest)).unwrap_or_default()
 }
 
 fn adapter_env(
@@ -418,7 +535,6 @@ fn load_runtime_state(
     config.adapter_rooms = store
         .list_adapter_rooms()
         .map_err(|error| format!("load adapter rooms: {error}"))?;
-    validate_adapter_config(&config)?;
     let permission = match store
         .get_runtime_config("permission")
         .map_err(|error| format!("load permission config: {error}"))?
@@ -434,7 +550,16 @@ fn load_runtime_state(
         }
         None => fallback_permission.clone(),
     };
-    let fingerprint = runtime_config_fingerprint(&config, &permission);
+    let vars = store
+        .load_config_vars()
+        .map_err(|error| format!("load config vars: {error}"))?;
+    let config = resolve_gateway_config(&config, &vars)?;
+    let permission = resolve_permission_config(&permission, &vars)?;
+    validate_adapter_config(&config)?;
+    let vars_digest = store
+        .config_vars_digest()
+        .map_err(|error| format!("digest config vars: {error}"))?;
+    let fingerprint = runtime_config_fingerprint(&config, &permission, &vars_digest);
     Ok((config, permission, fingerprint))
 }
 
@@ -442,7 +567,7 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let mut store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
-        let (config, bootstrap, apply_topology) =
+        let (config, bootstrap, apply_topology, vars_digest) =
             resolve_runtime_configs(&mut store, &config, bootstrap)?;
         validate_adapter_config(&config)?;
         let bootstrap = &bootstrap;
@@ -695,7 +820,8 @@ impl Gateway {
 
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
-        let last_config_fingerprint = runtime_config_fingerprint(&config, &bootstrap.permission);
+        let last_config_fingerprint =
+            runtime_config_fingerprint(&config, &bootstrap.permission, &vars_digest);
         let database_path = config.database_path.clone();
 
         Ok(Self {
@@ -2251,6 +2377,122 @@ rooms = ["P1", "P2"]
         assert_eq!(forbidden["code"], "forbidden");
 
         gateway.shutdown();
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn config_vars_resolve_gateway_config_and_survive_managed_reload() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "ccb-gateway-config-vars-{}-{nonce}.sqlite3",
+            std::process::id()
+        ));
+        {
+            let mut store = ccb_store::SqliteStore::open(&db_path).unwrap();
+            store
+                .set_config_var("room_id", "R1", false, false, None)
+                .unwrap();
+            store
+                .set_config_var("perm", "s", false, false, None)
+                .unwrap();
+        }
+        let config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-vars"
+config_mode = "managed"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "qq:group/${{var:room_id}}"
+adapter_id = "qq"
+
+[[merged_rooms]]
+id = "M"
+rooms = ["qq:group/${{var:room_id}}"]
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let bootstrap = BootstrapConfig::from_toml_str(
+            "[permission]\nmode = \"strict\"\nstrict = { allowlist = [\"${var:perm}\"] }\n",
+        )
+        .unwrap();
+        let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .get_room(&RoomId::new("qq:group/R1"))
+                .is_some()
+        );
+        assert!(
+            gateway
+                .runtime()
+                .bus()
+                .permissions()
+                .config()
+                .strict
+                .allowlist
+                .contains("s")
+        );
+        let store = ccb_store::SqliteStore::open(&db_path).unwrap();
+        let raw = store.get_runtime_config("gateway").unwrap().unwrap();
+        assert!(raw.contains("${var:room_id}"));
+        assert_eq!(store.list_config_vars().unwrap().len(), 2);
+        drop(store);
+
+        let mut store = ccb_store::SqliteStore::open(&db_path).unwrap();
+        store
+            .set_config_var("room_id", "R2", false, false, None)
+            .unwrap();
+        drop(store);
+        assert!(gateway.reload_runtime_config().unwrap());
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .get_room(&RoomId::new("qq:group/R2"))
+                .is_some()
+        );
+        assert!(
+            gateway
+                .runtime()
+                .bridge()
+                .repository()
+                .get_room(&RoomId::new("qq:group/R1"))
+                .is_none()
+        );
+        gateway.shutdown();
+
+        let mut store = ccb_store::SqliteStore::open(&db_path).unwrap();
+        assert!(store.delete_config_var("room_id").unwrap());
+        drop(store);
+        let missing_config = GatewayConfig::from_toml_str(&format!(
+            r#"
+bridge_id = "bridge-vars"
+config_mode = "managed"
+database_path = "{db_path}"
+
+[[rooms]]
+id = "qq:group/${{var:room_id}}"
+adapter_id = "qq"
+"#,
+            db_path = db_path.display()
+        ))
+        .unwrap();
+        let error = match Gateway::new(missing_config, &bootstrap) {
+            Ok(gateway) => {
+                gateway.shutdown();
+                panic!("missing config var must fail startup");
+            }
+            Err(error) => error,
+        };
+        assert!(error.contains("room_id"), "{error}");
         let _ = std::fs::remove_file(&db_path);
     }
 

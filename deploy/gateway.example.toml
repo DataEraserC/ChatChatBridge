@@ -4,6 +4,8 @@
 # 网关是唯一写者，启动时写入数据库；适配器只读加载。settings 对网关不透明，
 # 由对应适配器自己解释。运行期修改数据库中的 runtime_config / 这两张表会触发热更新。
 
+# 字符串值支持 ${var:name} 引用数据库 config_vars 表（见 docs/running.md 的“配置变量与密钥”）；
+# 未按该语法写的内容按字面量使用。敏感变量可用 ccb-config --encrypted 写入。
 bridge_id = "bridge-1"
 # managed：每次启动用本文件覆盖数据库拓扑与适配器配置；mutable：首次写入后以数据库为准。
 config_mode = "managed"

@@ -20,6 +20,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod config_vars;
+pub use config_vars::{
+    ConfigKey, ConfigVarMeta, is_valid_config_var_name, resolve_config_json, resolve_config_string,
+};
+
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
@@ -146,6 +151,13 @@ impl SqliteStore {
                  adapter_id TEXT NOT NULL,
                  connection_id TEXT NOT NULL REFERENCES adapter_connections(id),
                  settings TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS config_vars (
+                 name TEXT PRIMARY KEY,
+                 value BLOB NOT NULL,
+                 encrypted INTEGER NOT NULL DEFAULT 0,
+                 sensitive INTEGER NOT NULL DEFAULT 0,
+                 updated_at INTEGER NOT NULL
              );",
         )
         .map_err(|error| StoreError(format!("init database schema: {error}")))?;
@@ -317,6 +329,7 @@ pub fn load_adapter_config(
             })?;
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|error| db_error("set busy timeout", error))?;
+    let vars = config_vars::load_config_vars_from_conn(&conn)?;
     let mut connection_statement = conn
         .prepare("SELECT id, adapter_id, settings FROM adapter_connections WHERE adapter_id = ?1 ORDER BY id")
         .map_err(|error| db_error("prepare adapter connections", error))?;
@@ -332,12 +345,14 @@ pub fn load_adapter_config(
         .map(|row| {
             let (id, adapter_id, settings) =
                 row.map_err(|error| db_error("read adapter connection", error))?;
-            let settings: serde_json::Value = serde_json::from_str(&settings).map_err(|error| {
-                StoreError(format!("decode adapter connection settings: {error}"))
-            })?;
+            let mut settings: serde_json::Value =
+                serde_json::from_str(&settings).map_err(|error| {
+                    StoreError(format!("decode adapter connection settings: {error}"))
+                })?;
+            config_vars::resolve_config_json(&mut settings, &vars)?;
             Ok(AdapterConnectionConfig {
-                id,
-                adapter_id,
+                id: config_vars::resolve_config_string(&id, &vars)?,
+                adapter_id: config_vars::resolve_config_string(&adapter_id, &vars)?,
                 settings,
             })
         })
@@ -361,12 +376,13 @@ pub fn load_adapter_config(
         .map(|row| {
             let (room_id, adapter_id, connection_id, settings) =
                 row.map_err(|error| db_error("read adapter room", error))?;
-            let settings: serde_json::Value = serde_json::from_str(&settings)
+            let mut settings: serde_json::Value = serde_json::from_str(&settings)
                 .map_err(|error| StoreError(format!("decode adapter room settings: {error}")))?;
+            config_vars::resolve_config_json(&mut settings, &vars)?;
             Ok(AdapterRoomConfig {
-                room_id,
-                adapter_id,
-                connection_id,
+                room_id: config_vars::resolve_config_string(&room_id, &vars)?,
+                adapter_id: config_vars::resolve_config_string(&adapter_id, &vars)?,
+                connection_id: config_vars::resolve_config_string(&connection_id, &vars)?,
                 settings,
             })
         })

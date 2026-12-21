@@ -1,6 +1,6 @@
 # CCB 待办台账
 
-更新：2026-12-21
+更新：2026-12-22
 
 状态说明：`pending` 可排期 / `hold` 需求或设计未明确，先不做 / `drop` 不再做 / `done` 已完成。
 所有标为 `未实现` 的条目都只是提案或待办，不是当前已有行为。
@@ -23,6 +23,7 @@
 | T12 | done | Agent 历史消息查询工具 `ccb:query_messages` | 新增只读内置工具（Neutral / Class A / 权限字符 `r`），按调用者房间的 MergedRoom 成员资格查询投影历史；支持递归 `and`/`or`/`not` 与 `eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`in`/`contains` 过滤、`seq` 游标分页、可选投递详情（含 `skipped`）；core 定义独立查询 AST 与限制（深度 8、节点 64、`in` 32、`contains` 256、limit 1–100），SQLite 以固定字段参数化编译执行，Memory/SQLite 语义一致；跳过投递的消息仍可查询。 |
 | T14 | done | 适配器配置统一入库与运行期热更新 | 所有适配器启动配置统一登记在网关的 `adapter_connections` / `adapter_rooms`（`settings` 对网关不透明，由适配器解释），网关启动时写入数据库并在某 `adapter_id` 登记时注入 `CCB_ADAPTER_CONFIG_DB` / `CCB_ADAPTER_ID`，适配器只读加载，未登记时回落启动参数或 `--config`。协议 v3 新增 `reload_config` / `reloaded`（协议 v4 新增 `fetch_avatar` / `avatar_blob`，协议 v5 头像载荷改为带标签 `AvatarSet` 且 `DeliverRequest` 展开 `AvatarRepresentation`）；网关每个轮询周期按数据库配置指纹检测 `runtime_config`、适配器表变化，通知受影响适配器热重载（OneBot 复用未变连接、Discord 更新 Webhook/房间/Bot Token、ACP 非进程配置就地生效且进程配置变化返回 `restart_required` 由网关重启），重建房间/MergedRoom/MCP sender 拓扑并保留已有房间资料，同时重载权限配置与权限插件句柄；适配器重载失败或被拒绝时关闭并按退避重启。`ccb:dispatch` 暂不处理。 |
 | T13 | done | `ccb:send` 收敛为源房间正常广播 | 移除 MCP/工具公开的 `target_kind`/`target_id`，仅接受 `content`，旧目标参数显式拒绝；core 新增 `send_from_room`，按源房间所属全部 MergedRoom 投影到集合历史，并投递给成员并集减去源房间；源房间不在任何集合时仅保留 canonical 消息、不投影不投递。`ccb:dispatch` 底层按房间定向投递保持独立。 |
+| T15 | done | 配置变量表与可选加密引用 | 新增 `config_vars` 表（`name`/`value`/`encrypted`/`sensitive`/`updated_at`），不被 `managed`/`mutable` 的拓扑与适配器配置同步清空或替换；配置字符串支持 `${var:name}` 插值与 `$${var:name}` 转义，读取边界（网关加载拓扑/适配器/权限配置、适配器 `load_adapter_config`）解析，普通配置表与 `runtime_config` 保持引用原文，未定义变量显式失败，不做递归解析；变量表摘要进入网关热更新指纹并触发适配器重载/拓扑重建。支持 AES-256-GCM 可选加密（密钥来自 `CCB_CONFIG_KEY_FILE`/`CCB_CONFIG_KEY`，AAD 绑定变量名）；新增 `ccb-config` 管理 CLI（`list`/`get`/`set`/`delete`，值从 stdin 读取）。 |
 
 ## 最近已验证
 
@@ -46,3 +47,5 @@
 - 真实链路 `ccb:query_messages` 已通过：测试账号 OneBot 入站含唯一标记的消息 → `ccb-gateway` 投影并投递给真实 ACP Agent → Agent 经 MCP 调用 `ccb:query_messages`（`content.text contains` 过滤、`include_deliveries=true`，返回对应 `seq`、`speaker`、`origin_room_id` 与 `sent` 投递详情）→ 经 `ccb:send` 回复 → 桥接账号在真实群内发出 `QUERY-RESULT`；`strict.allowlist = ["s", "r"]` 下审计记录 `allow`，核心 DB 中投影 `seq=1/2`、两条投递均为 `sent`（2026-12-20）。
 - 协议 v4 与 Discord R2 头像上传已通过单元与进程测试（2026-12-21）：`FetchAvatar`/`AvatarBlob` 序列化往返；网关同步投递中按 hash 从仓库返回头像字节（fixture 端到端）；Discord 适配器从 R2 环境变量解析配置、SigV4 签名、上传 `avatars/<hash>` 并设置 `Content-Type`、Webhook 使用生成的 `avatar_url`，上传 500 时消息仍 `Sent` 且省略头像，下次同 hash 重试成功并命中内存缓存；未做真实 Cloudflare R2 凭证链路验证。
 - 通用头像表示与 URL 去重已通过协议、core、store、OneBot、Discord 与网关测试（2026-12-21）：`AvatarSet`/`AvatarInput`/`AvatarRef`/`AvatarRepresentation` 往返与旧 `{hash, media_type}` 房间数据兼容；房间/发送者相同 `public_url` 共用内容哈希引用、仅变化时生成新快照、投递展开完整 URL；`avatar_urls` 重开保留且按 hash/URL 去重；OneBot `blob`/`public-url`/`both` 模式与不下载 URL 分支；Discord 默认优先 `public_url` 且不发 `FetchAvatar`，模板仅消费 `blob`，偏好可经 CLI/数据库设置解析。
+- 配置变量与可选加密已通过 store/gateway/CLI 与真实链路验证（2026-12-22）：`${var:name}` 插值、前后缀文本、多引用、`$${var:name}` 转义、非法/缺失引用行为；加密行在数据库中不含明文、错误密钥解密失败、`config_vars` 在 `replace_adapter_config`/`clear_topology` 后保留；`managed` 启动时解析拓扑与权限配置、数据库保留引用原文，变量修改触发 `reload_runtime_config` 重建拓扑；`load_adapter_config` 解析连接/房间 settings 与房间 ID 且原始行保持引用；`ccb-config set/list/get/delete` 加密路径冒烟通过；真实 SnowLuma + Discord 链路中 OneBot token、Discord Bot Token/Webhook 加密存于 `config_vars`，房间/适配器/权限配置使用 `${var:...}` 引用，5 条投递全部 `sent` 且 Discord 消息带头像，修改 `agent_room_name` 后网关热重载房间名更新且适配器 PID 不变，临时配置已清理。
+- 非 R2 头像真实链路已通过（2026-12-22）：标准 mergedroom 加 Discord 测试频道，真实 SnowLuma OneBot 入站 → 网关 → Discord Webhook 三种非 R2 链路均 5 条投递 `sent` 且 Discord 消息带头像：`public-url` 直连（`avatar_urls=4`、`avatar_blobs=0`）、`both` + 默认偏好 `public_url,blob`（`avatar_urls=4`、`avatar_blobs=4`，优先使用 `public_url`）、`blob` + `avatar_url_template`（`avatar_blobs=4`、`avatar_urls=0`）；发送者与私聊房间相同头像共用同一 URL hash，临时配置已清理。

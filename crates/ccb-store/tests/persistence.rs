@@ -14,7 +14,7 @@ use ccb_proto::profile::{
     AvatarBlob, AvatarRef, AvatarSet, AvatarUrl, RoomSnapshot, SenderSnapshot,
 };
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, SenderRef};
-use ccb_store::SqliteStore;
+use ccb_store::{ConfigKey, SqliteStore, resolve_config_string};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -483,5 +483,197 @@ fn adapter_config_roundtrips_and_filters_by_adapter() {
         ccb_store::load_adapter_config(&path, "discord").unwrap();
     assert_eq!(loaded_connections, vec![connections[1].clone()]);
     assert_eq!(loaded_rooms, vec![rooms[1].clone()]);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn config_var_interpolation_supports_text_and_escaping() {
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("host".to_string(), "127.0.0.1".to_string());
+    vars.insert("port".to_string(), "53001".to_string());
+    vars.insert("nested".to_string(), "${var:port}".to_string());
+
+    assert_eq!(
+        resolve_config_string("ws://${var:host}:${var:port}/", &vars).unwrap(),
+        "ws://127.0.0.1:53001/"
+    );
+    assert_eq!(
+        resolve_config_string("前缀-${var:host}-后缀", &vars).unwrap(),
+        "前缀-127.0.0.1-后缀"
+    );
+    assert_eq!(
+        resolve_config_string("$${var:host}", &vars).unwrap(),
+        "${var:host}"
+    );
+    assert_eq!(
+        resolve_config_string("${var:nested}", &vars).unwrap(),
+        "${var:port}"
+    );
+    assert_eq!(
+        resolve_config_string("${not-a-var} ${var:} ${var:bad name}", &vars).unwrap(),
+        "${not-a-var} ${var:} ${var:bad name}"
+    );
+    assert!(
+        resolve_config_string("${var:missing}", &vars)
+            .unwrap_err()
+            .0
+            .contains("missing")
+    );
+}
+
+#[test]
+fn config_vars_persist_encrypt_and_are_not_replaced_by_adapter_config() {
+    let path = temp_db_path("config-vars");
+    let key = ConfigKey::from_bytes(&[7u8; 32]).unwrap();
+    let wrong_key = ConfigKey::from_bytes(&[8u8; 32]).unwrap();
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .set_config_var("qq_group", "200000000001", false, false, None)
+            .unwrap();
+        store
+            .set_config_var(
+                "discord_token",
+                "secret-token-value",
+                true,
+                true,
+                Some(&key),
+            )
+            .unwrap();
+        let metadata = store.list_config_vars().unwrap();
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata[0].name, "discord_token");
+        assert!(metadata[0].encrypted);
+        assert!(metadata[0].sensitive);
+        assert_eq!(metadata[1].name, "qq_group");
+        assert!(!metadata[1].encrypted);
+        assert!(!metadata[1].sensitive);
+        let before = store.config_vars_digest().unwrap();
+        store
+            .set_config_var("qq_group", "200000000002", false, false, None)
+            .unwrap();
+        assert_ne!(before, store.config_vars_digest().unwrap());
+        store
+            .replace_adapter_config(
+                &[ccb_proto::room::AdapterConnectionConfig {
+                    id: "qq-main".into(),
+                    adapter_id: "qq".into(),
+                    settings: json!({"token": "${var:discord_token}"}),
+                }],
+                &[ccb_proto::room::AdapterRoomConfig {
+                    room_id: "qq:group/${var:qq_group}".into(),
+                    adapter_id: "qq".into(),
+                    connection_id: "qq-main".into(),
+                    settings: json!({"webhook_url": "${var:discord_token}"}),
+                }],
+            )
+            .unwrap();
+        store.clear_topology().unwrap();
+    }
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let stored: Vec<u8> = raw
+        .query_row(
+            "SELECT value FROM config_vars WHERE name = 'discord_token'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !stored
+            .windows("secret-token-value".len())
+            .any(|window| window == b"secret-token-value")
+    );
+    drop(raw);
+
+    let store = SqliteStore::open(&path).unwrap();
+    let vars = store.load_config_vars_with_key(Some(&key)).unwrap();
+    assert_eq!(vars.get("qq_group").map(String::as_str), Some("200000000002"));
+    assert_eq!(
+        vars.get("discord_token").map(String::as_str),
+        Some("secret-token-value")
+    );
+    assert!(store.load_config_vars_with_key(Some(&wrong_key)).is_err());
+    let raw_connections = store.list_adapter_connections().unwrap();
+    assert_eq!(
+        raw_connections[0].settings,
+        json!({"token": "${var:discord_token}"})
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn adapter_config_load_resolves_plain_config_vars() {
+    let path = temp_db_path("adapter-config-vars");
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store
+            .set_config_var("ws_port", "53001", false, false, None)
+            .unwrap();
+        store
+            .set_config_var("group_id", "200000000001", false, false, None)
+            .unwrap();
+        store
+            .set_config_var(
+                "webhook_url",
+                "https://example.test/hook",
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        store
+            .replace_adapter_config(
+                &[
+                    ccb_proto::room::AdapterConnectionConfig {
+                        id: "qq-main".into(),
+                        adapter_id: "qq".into(),
+                        settings: json!({
+                            "account": "qq",
+                            "url": "ws://127.0.0.1:${var:ws_port}/",
+                            "token": "literal-token"
+                        }),
+                    },
+                    ccb_proto::room::AdapterConnectionConfig {
+                        id: "discord-main".into(),
+                        adapter_id: "discord".into(),
+                        settings: json!({"bot_token": "literal"}),
+                    },
+                ],
+                &[
+                    ccb_proto::room::AdapterRoomConfig {
+                        room_id: "qq:group/${var:group_id}".into(),
+                        adapter_id: "qq".into(),
+                        connection_id: "qq-main".into(),
+                        settings: json!({}),
+                    },
+                    ccb_proto::room::AdapterRoomConfig {
+                        room_id: "discord:channel/1".into(),
+                        adapter_id: "discord".into(),
+                        connection_id: "discord-main".into(),
+                        settings: json!({"webhook_url": "${var:webhook_url}"}),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+    let (connections, rooms) = ccb_store::load_adapter_config(&path, "qq").unwrap();
+    assert_eq!(connections[0].settings["url"], "ws://127.0.0.1:53001/");
+    assert_eq!(connections[0].settings["token"], "literal-token");
+    assert_eq!(rooms[0].room_id, "qq:group/200000000001");
+    let (discord_connections, discord_rooms) =
+        ccb_store::load_adapter_config(&path, "discord").unwrap();
+    assert_eq!(
+        discord_rooms[0].settings["webhook_url"],
+        "https://example.test/hook"
+    );
+    assert_eq!(discord_connections[0].settings["bot_token"], "literal");
+    let store = SqliteStore::open(&path).unwrap();
+    let raw_rooms = store.list_adapter_rooms().unwrap();
+    assert!(
+        raw_rooms
+            .iter()
+            .any(|room| room.room_id == "qq:group/${var:group_id}")
+    );
     let _ = std::fs::remove_file(&path);
 }
