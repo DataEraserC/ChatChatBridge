@@ -811,6 +811,12 @@ unknown_field = 1
                 .map(|condition| condition.contains_any.clone()),
             Some(vec!["doubao".into(), "豆包".into()])
         );
+        assert!(
+            config
+                .wake_condition
+                .as_ref()
+                .is_some_and(|condition| condition.wake_on_reply)
+        );
         let error = ProcessConfig::from_db(path.to_str().unwrap(), "missing").unwrap_err();
         assert!(error.contains("exactly one adapter connection"), "{error}");
         let _ = std::fs::remove_file(&path);
@@ -847,10 +853,12 @@ unknown_field = 1
         config.argv = vec!["agent".into()];
         config.wake_condition = Some(WakeCondition {
             contains_any: Vec::new(),
+            wake_on_reply: true,
         });
         assert!(config.validate().unwrap_err().contains("wake_condition"));
         config.wake_condition = Some(WakeCondition {
             contains_any: vec![" ".into()],
+            wake_on_reply: true,
         });
         assert!(config.validate().unwrap_err().contains("wake_condition"));
     }

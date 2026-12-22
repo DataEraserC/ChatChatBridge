@@ -203,6 +203,7 @@ fn wake_condition_skips_without_creating_session() {
     config.prompt_timeout = Duration::from_secs(10);
     config.wake_condition = Some(WakeCondition {
         contains_any: vec!["doubao".into(), "豆包".into()],
+        wake_on_reply: true,
     });
     config.mcp_server = Some(McpServerSpec {
         name: "ccb".into(),
@@ -296,6 +297,68 @@ fn wake_condition_skips_without_creating_session() {
         .recv_timeout(Duration::from_secs(10))
         .expect("reply-to-agent delivery should reach agent");
     assert_eq!(params["name"], "ccb:send");
+    adapter.shutdown();
+    endpoint.stop();
+}
+
+#[test]
+fn wake_on_reply_false_skips_reply_without_keywords() {
+    let endpoint = fake_endpoint();
+    let mut config = AgentAdapterConfig::with_default_timeouts(
+        "agent:doubao/room-1",
+        "doubao",
+        vec![env!("CARGO_BIN_EXE_ccb-fake-acp").to_string()],
+    );
+    config.initialize_timeout = Duration::from_secs(5);
+    config.session_timeout = Duration::from_secs(5);
+    config.prompt_timeout = Duration::from_secs(10);
+    config.wake_condition = Some(WakeCondition {
+        contains_any: vec!["doubao".into(), "豆包".into()],
+        wake_on_reply: false,
+    });
+    config.mcp_server = Some(McpServerSpec {
+        name: "ccb".into(),
+        command: env!("CARGO_BIN_EXE_ccb-mcp-stdio").into(),
+        args: Vec::new(),
+        env: vec![
+            ("CCB_MCP_ENDPOINT".into(), endpoint.address.clone()),
+            ("CCB_AGENT_ROOM_ID".into(), "agent:doubao/room-1".into()),
+            ("CCB_AGENT_SENDER_ID".into(), "doubao".into()),
+        ],
+    });
+    let store = Arc::new(MemoryAgentSessionStore::new());
+    let adapter = AcpAgentAdapter::start(config, store.clone());
+    let skipped = adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-reply-disabled"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!({"text": "这条只是普通回复"}),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
+        merged_room_ids: Vec::new(),
+        reply_targets: vec![ReplyTarget {
+            message_id: MessageId::new("m-original"),
+            speaker: "doubao".into(),
+            sender_name: Some("豆包".into()),
+            text: Some("之前发出的消息".into()),
+        }],
+    });
+    match skipped {
+        DeliverOutcome::Skipped { reason } => {
+            assert!(reason.contains("reply wake: false"), "{reason}");
+        }
+        other => panic!("expected skipped, got {other:?}"),
+    }
+    assert!(store.load("agent:doubao/room-1").unwrap().is_none());
+    assert!(
+        endpoint
+            .calls
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    );
     adapter.shutdown();
     endpoint.stop();
 }

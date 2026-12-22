@@ -25,11 +25,26 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_wake_on_reply() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WakeCondition {
     #[serde(default)]
     pub contains_any: Vec<String>,
+    #[serde(default = "default_wake_on_reply")]
+    pub wake_on_reply: bool,
+}
+
+impl Default for WakeCondition {
+    fn default() -> Self {
+        Self {
+            contains_any: Vec::new(),
+            wake_on_reply: default_wake_on_reply(),
+        }
+    }
 }
 
 impl WakeCondition {
@@ -47,10 +62,11 @@ impl WakeCondition {
         Ok(())
     }
 
-    /// 回复本 Agent 发出的消息时直接唤醒；否则按消息文本关键词匹配。
+    /// `wake_on_reply` 启用时，回复本 Agent 发出的消息直接唤醒；否则按消息文本关键词匹配。
     pub fn matches(&self, request: &DeliverRequest, sender_id: &str) -> bool {
         let sender_id = sender_id.trim();
-        if !sender_id.is_empty()
+        if self.wake_on_reply
+            && !sender_id.is_empty()
             && request
                 .reply_targets
                 .iter()
@@ -72,6 +88,24 @@ impl WakeCondition {
             .map(|keyword| format!("`{}`", keyword.trim()))
             .collect::<Vec<_>>()
             .join("、")
+    }
+
+    pub fn describe_wake(&self, sender_id: &str) -> String {
+        let keywords = format!(
+            "消息内容包含任意关键词之一才会主动唤醒你：{}",
+            self.describe()
+        );
+        if self.wake_on_reply {
+            format!(
+                "{keywords}；回复本 Agent（`{}`）发出的消息也会直接唤醒你；未唤醒的消息仍可通过 `ccb:query_messages` 主动拉取",
+                sender_id.trim()
+            )
+        } else {
+            format!(
+                "{keywords}；回复本 Agent（`{}`）发出的消息不会单独触发唤醒（`wake_on_reply = false`）；未唤醒的消息仍可通过 `ccb:query_messages` 主动拉取",
+                sender_id.trim()
+            )
+        }
     }
 }
 
@@ -229,10 +263,7 @@ fn render_agent_prompt_template(
             .join("、")
     };
     let wake = match &config.wake_condition {
-        Some(condition) => format!(
-            "消息内容包含任意关键词之一才会主动唤醒你：{}；未唤醒的消息仍可通过 `ccb:query_messages` 主动拉取",
-            condition.describe()
-        ),
+        Some(condition) => condition.describe_wake(&config.sender_id),
         None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
     };
     let instructions_block = config
@@ -1075,8 +1106,8 @@ impl AcpAgentAdapter {
         {
             return DeliverOutcome::Skipped {
                 reason: format!(
-                    "wake condition not matched (not a reply to `{}`, contains_any: {})",
-                    self.sender_id,
+                    "wake condition not matched (reply wake: {}, contains_any: {})",
+                    condition.wake_on_reply,
                     condition.describe()
                 ),
             };
@@ -1239,6 +1270,7 @@ mod tests {
     fn wake_condition_matches_case_insensitive_and_chinese() {
         let condition = WakeCondition {
             contains_any: vec!["doubao".into(), "豆包".into()],
+            wake_on_reply: true,
         };
         condition.validate().unwrap();
         assert!(condition.matches(&request("hey DOUBAO"), "doubao"));
@@ -1266,14 +1298,28 @@ mod tests {
         };
         assert!(condition.matches(&reply_to_me, "doubao"));
         assert!(!condition.matches(&reply_to_me, "other-agent"));
+        let reply_off = WakeCondition {
+            contains_any: vec!["doubao".into(), "豆包".into()],
+            wake_on_reply: false,
+        };
+        assert!(!reply_off.matches(&reply_to_me, "doubao"));
+        assert!(reply_off.matches(&request("hey DOUBAO"), "doubao"));
         assert!(
             WakeCondition {
-                contains_any: vec![" ".into()]
+                contains_any: vec![" ".into()],
+                wake_on_reply: true,
             }
             .validate()
             .is_err()
         );
         assert!(WakeCondition::default().validate().is_err());
+        let legacy: WakeCondition =
+            serde_json::from_value(json!({"contains_any": ["doubao", "豆包"]})).unwrap();
+        assert!(legacy.wake_on_reply);
+        let disabled: WakeCondition =
+            serde_json::from_value(json!({"contains_any": ["doubao"], "wake_on_reply": false}))
+                .unwrap();
+        assert!(!disabled.wake_on_reply);
     }
 
     #[test]
@@ -1309,6 +1355,7 @@ mod tests {
         );
         config.wake_condition = Some(WakeCondition {
             contains_any: vec!["doubao".into(), "豆包".into()],
+            wake_on_reply: true,
         });
         let prompt = render_agent_prompt(&request("@doubao 帮我总结"), &config).unwrap();
         for expected in [

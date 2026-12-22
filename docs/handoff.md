@@ -31,7 +31,7 @@
 ### ACP 唤醒条件与 prompt 注入
 
 - ACP 房间 `settings` 新增：
-  - `wake_condition = { contains_any = ["doubao", "豆包"] }`：大小写不敏感匹配消息内容；不匹配返回 `Skipped`，不创建 ACP 会话、不调用 ACP，但消息仍在 MergedRoom 历史中。
+  - `wake_condition = { contains_any = ["doubao", "豆包"], wake_on_reply = true }`：大小写不敏感匹配消息内容；`wake_on_reply` 默认 `true`，回复本 Agent 的消息也直接唤醒，设为 `false` 可关闭该行为；不匹配返回 `Skipped`，不创建 ACP 会话、不调用 ACP，但消息仍在 MergedRoom 历史中。
   - `instructions`：附加说明。
   - `prompt_file`：运行时读取的 prompt 模板路径；**每次投递重新读取**，改文案无需重编译或重启。
 - 模板文件：`deploy/agent-prompt.md`，支持占位符 `{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、`{{delivery}}`。

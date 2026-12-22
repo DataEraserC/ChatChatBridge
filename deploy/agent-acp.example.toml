@@ -14,9 +14,10 @@ sender_id = "doubao"
 # instructions = "你在房间里负责聊天和自然语言任务处理。"
 # 可选：运行时读取的 prompt 模板路径；每次投递重新读取，改文案无需重编译
 # prompt_file = "/opt/ccb/agent-prompt.md"
-# 可选：只有消息内容包含任意关键词时才唤醒 Agent；不匹配的投递记为 Skipped
+# 可选：只有消息内容包含任意关键词（或开启 wake_on_reply 时回复本 Agent 的消息）才唤醒 Agent；不匹配的投递记为 Skipped
 # [wake_condition]
 # contains_any = ["doubao", "豆包"]
+# wake_on_reply = true
 argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
 cwd = "/tmp/ccb-workspace"
 permission = "allow"
