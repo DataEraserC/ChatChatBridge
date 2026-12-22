@@ -1364,6 +1364,94 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
 }
 
 #[test]
+fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
+    let mut bridge = merged_three_rooms();
+    let qq_message = accepted_id(bridge.ingest(envelope("P1", "qq-7", "original")).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P2" => "discord-7",
+                "P3" => "agent-7",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let generated = bridge
+        .send_from_room(
+            &RoomId::new("P3"),
+            "agent",
+            json!({
+                "text": "ok",
+                "segments": [
+                    {"type": "quote", "message_id": qq_message.as_str()},
+                    {"type": "text", "text": "ok"}
+                ]
+            }),
+        )
+        .unwrap();
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("generated-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let requests = seen.borrow();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.message_id == generated)
+    );
+    let to_p1 = requests
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P1"))
+        .unwrap();
+    assert_eq!(quote_segment(&to_p1.content).unwrap()["message_id"], "qq-7");
+    let to_p2 = requests
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P2"))
+        .unwrap();
+    assert_eq!(
+        quote_segment(&to_p2.content).unwrap()["message_id"],
+        "discord-7"
+    );
+    drop(requests);
+
+    seen.borrow_mut().clear();
+    bridge
+        .send_from_room(
+            &RoomId::new("P3"),
+            "agent",
+            json!({
+                "text": "unknown quote",
+                "segments": [
+                    {"type": "quote", "message_id": "not-a-canonical-id"},
+                    {"type": "text", "text": "unknown quote"}
+                ]
+            }),
+        )
+        .unwrap();
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("generated-unknown-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    for request in seen.borrow().iter() {
+        assert!(quote_segment(&request.content).is_none());
+        assert_eq!(request.content["text"], "unknown quote");
+    }
+}
+
+#[test]
 fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
     let mut bridge = merged_three_rooms();
     let mut inbound = envelope("P1", "qq-2", "reply without known target");

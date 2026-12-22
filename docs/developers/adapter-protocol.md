@@ -111,7 +111,7 @@
 ```
 
 - 来源归属文本使用 `ccb_proto::port::attribution_text(&request)`；适配器先发送独立归属消息，再发送正文/附件。
-- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。支持原生引用的适配器只用 `message_id`（如 OneBot 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 渲染引用块；适配器禁止自行猜测其他平台 ID。
+- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。支持原生引用的适配器只用 `message_id`（如 OneBot 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 渲染引用块；适配器禁止自行猜测其他平台 ID。入站扩展上报 `reply_to_native_id`；Agent/插件生成内容里的 `quote.message_id` 使用 canonical MessageId，由网关解析为各目标房间原生 ID。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
 - 投递结果 `DeliverOutcome`：
   - `{"status":"sent","native_id":"..."}`

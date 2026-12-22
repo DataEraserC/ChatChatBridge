@@ -98,6 +98,17 @@ fn apply_delivery_outcome<R: Repository>(
     }
 }
 
+fn is_quote_segment(segment: &Value) -> bool {
+    segment.get("type").and_then(Value::as_str) == Some("quote")
+}
+
+fn has_quote_segment(content: &Value) -> bool {
+    content
+        .get("segments")
+        .and_then(Value::as_array)
+        .is_some_and(|segments| segments.iter().any(is_quote_segment))
+}
+
 fn replace_quote_segment(content: &Value, quote: Option<Value>) -> Value {
     let (text, mut segments) = match content {
         Value::String(text) => {
@@ -426,52 +437,80 @@ impl<R: Repository> Bridge<R> {
             .filter(|id| !id.trim().is_empty())
     }
 
+    /// 构造投递到目标房间的 `quote` 段；目标房间无法原生引用时返回 `None`。
+    fn quote_segment_for(&self, referenced: &Message, target_room_id: &RoomId) -> Option<Value> {
+        let target_native_id = self.native_message_id_in_room(referenced, target_room_id)?;
+        let sender = referenced
+            .sender_snapshot_id
+            .as_ref()
+            .and_then(|id| self.repo.get_sender_snapshot(id))
+            .and_then(|snapshot| snapshot.display_name().map(str::to_string))
+            .unwrap_or_else(|| referenced.speaker.clone());
+        let preview = ccb_proto::content::quote_preview(&referenced.content);
+        let mut segment = json!({
+            "type": "quote",
+            "message_id": target_native_id,
+            "sender": sender,
+        });
+        if !preview.is_empty() {
+            segment["text"] = json!(preview);
+        }
+        Some(segment)
+    }
+
     /// 为一次具体投递重写正文里的 `quote` 段：
     /// 引用关系只由 core 这一处按目标房间解析成该房间的原生消息 ID，
     /// 适配器不需要知道来源平台，也不会看到目标平台无法解析的外部 ID。
     fn content_for_target(&self, message: &Message, target_room_id: &RoomId) -> Value {
-        // 只有平台入站消息的 reply_to 是跨平台回复关系；CCB 自己生成的命令回复保持原内容。
         if message.native_message_id.is_none() {
-            return message.content.clone();
+            // B 端/插件生成的消息可能用 canonical MessageId 显式写 quote 段；
+            // 逐个解析成目标房间的原生 ID，无法解析的引用不向外透传。
+            return self.rewrite_generated_quotes(&message.content, target_room_id);
         }
         let Some(reply_to) = &message.reply_to else {
-            if message
-                .content
-                .get("segments")
-                .and_then(Value::as_array)
-                .is_some_and(|segments| {
-                    segments
-                        .iter()
-                        .any(|segment| segment.get("type").and_then(Value::as_str) == Some("quote"))
-                })
-            {
+            if has_quote_segment(&message.content) {
                 return replace_quote_segment(&message.content, None);
             }
             return message.content.clone();
         };
-        let mut quote = None;
-        if let Some(referenced) = self.repo.get_message(reply_to)
-            && let Some(target_native_id) =
-                self.native_message_id_in_room(&referenced, target_room_id)
-        {
-            let sender = referenced
-                .sender_snapshot_id
-                .as_ref()
-                .and_then(|id| self.repo.get_sender_snapshot(id))
-                .and_then(|snapshot| snapshot.display_name().map(str::to_string))
-                .unwrap_or_else(|| referenced.speaker.clone());
-            let preview = ccb_proto::content::quote_preview(&referenced.content);
-            let mut segment = json!({
-                "type": "quote",
-                "message_id": target_native_id,
-                "sender": sender,
-            });
-            if !preview.is_empty() {
-                segment["text"] = json!(preview);
-            }
-            quote = Some(segment);
-        }
+        let quote = self
+            .repo
+            .get_message(reply_to)
+            .and_then(|referenced| self.quote_segment_for(&referenced, target_room_id));
         replace_quote_segment(&message.content, quote)
+    }
+
+    fn rewrite_generated_quotes(&self, content: &Value, target_room_id: &RoomId) -> Value {
+        let Some(segments) = content.get("segments").and_then(Value::as_array) else {
+            return content.clone();
+        };
+        if !segments.iter().any(is_quote_segment) {
+            return content.clone();
+        }
+        let rewritten: Vec<Value> = segments
+            .iter()
+            .filter_map(|segment| {
+                if !is_quote_segment(segment) {
+                    return Some(segment.clone());
+                }
+                let quoted_id = segment.get("message_id").and_then(Value::as_str)?;
+                let referenced = self.repo.get_message(&MessageId::new(quoted_id))?;
+                self.quote_segment_for(&referenced, target_room_id)
+            })
+            .collect();
+        let text = content
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if rewritten.is_empty() {
+            json!({"text": text})
+        } else {
+            let mut out = content.clone();
+            if let Some(object) = out.as_object_mut() {
+                object.insert("segments".into(), Value::Array(rewritten));
+            }
+            out
+        }
     }
 
     /// 入站消息：落 canonical Message、按 origin_room 投影并创建投递。
