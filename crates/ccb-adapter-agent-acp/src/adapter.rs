@@ -121,6 +121,8 @@ pub struct AgentAdapterConfig {
     pub wake_condition: Option<WakeCondition>,
     /// 是否在 prompt 中展示上次成功唤醒的消息 ID。
     pub include_last_wake: bool,
+    /// 按名称配置的提示词块，每个块由一个或多个文件按顺序拼接。
+    pub prompt_blocks: BTreeMap<String, Vec<PathBuf>>,
     /// 一次 ACP prompt 最多合并多少条已入队的投递；1 表示不合并。
     pub batch_max_messages: usize,
     pub argv: Vec<String>,
@@ -148,6 +150,7 @@ impl AgentAdapterConfig {
             prompt_file: None,
             wake_condition: None,
             include_last_wake: true,
+            prompt_blocks: BTreeMap::new(),
             batch_max_messages: 20,
             argv,
             cwd: None,
@@ -279,13 +282,7 @@ pub fn render_agent_prompt_batch_with_last_wake(
             rendered.len()
         )
     };
-    Ok(render_agent_prompt_template(
-        &template,
-        config,
-        requests,
-        last_wake_message_id,
-        &delivery,
-    ))
+    render_agent_prompt_template(&template, config, requests, last_wake_message_id, &delivery)
 }
 
 fn render_delivery_line(request: &DeliverRequest, content: &str) -> String {
@@ -347,13 +344,48 @@ fn render_batch_fallback(requests: &[DeliverRequest]) -> String {
     }
 }
 
+fn render_prompt_blocks(
+    template: &str,
+    blocks: &BTreeMap<String, Vec<PathBuf>>,
+) -> Result<String, String> {
+    const PREFIX: &str = "{{block:";
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find(PREFIX) {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let Some(end) = after.find("}}") else {
+            output.push_str(&rest[start..]);
+            return Ok(output);
+        };
+        let name = after[..end].trim();
+        if let Some(paths) = blocks.get(name) {
+            let mut contents = Vec::with_capacity(paths.len());
+            for path in paths {
+                let content = std::fs::read_to_string(path).map_err(|error| {
+                    format!("read prompt block {name} file {}: {error}", path.display())
+                })?;
+                contents.push(
+                    content
+                        .trim_end_matches(|character| character == '\r' || character == '\n')
+                        .to_string(),
+                );
+            }
+            output.push_str(&contents.join("\n\n"));
+        }
+        rest = &after[end + 2..];
+    }
+    output.push_str(rest);
+    Ok(output)
+}
+
 pub fn render_agent_prompt_template(
     template: &str,
     config: &AgentAdapterConfig,
     requests: &[DeliverRequest],
     last_wake_message_id: Option<&str>,
     delivery: &str,
-) -> String {
+) -> Result<String, String> {
     let merged_rooms = merged_rooms_placeholder(requests);
     let wake = match &config.wake_condition {
         Some(condition) => condition.describe_wake(&config.sender_id),
@@ -389,7 +421,7 @@ pub fn render_agent_prompt_template(
         .filter(|name| !name.is_empty())
         .map(|name| format!("（{name}）"))
         .unwrap_or_default();
-    template
+    let rendered = template
         .replace("{{agent_name}}", agent_name)
         .replace("{{room_id}}", &config.room_id)
         .replace("{{sender_id}}", &config.sender_id)
@@ -398,7 +430,8 @@ pub fn render_agent_prompt_template(
         .replace("{{wake}}", &wake)
         .replace("{{last_wake}}", &last_wake)
         .replace("{{instructions_block}}", &instructions_block)
-        .replace("{{delivery}}", delivery)
+        .replace("{{delivery}}", delivery);
+    render_prompt_blocks(&rendered, &config.prompt_blocks)
 }
 
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
@@ -1626,6 +1659,51 @@ mod tests {
             reply_prompt.contains("回复上下文：豆包(doubao): 原始消息"),
             "missing reply context in {reply_prompt}"
         );
+    }
+
+    #[test]
+    fn render_agent_prompt_injects_prompt_blocks_from_multiple_files() {
+        let mut config = AgentAdapterConfig::with_default_timeouts(
+            "agent:doubao/prod-1",
+            "doubao",
+            vec!["agent".into()],
+        );
+        config.prompt_file = Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/agent-prompt.md"),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "ccb-agent-acp-prompt-blocks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.md");
+        let second = dir.join("second.md");
+        std::fs::write(&first, "第一条规则\n").unwrap();
+        std::fs::write(&second, "第二条规则\n").unwrap();
+        config.prompt_blocks.insert(
+            "host_file_policy".into(),
+            vec![first.clone(), second.clone()],
+        );
+
+        let prompt = render_agent_prompt(&request("@doubao 测试"), &config).unwrap();
+        assert!(prompt.contains("第一条规则\n\n第二条规则"), "{prompt}");
+        assert!(!prompt.contains("{{block:host_file_policy}}"));
+
+        config.prompt_blocks.remove("host_file_policy");
+        let prompt = render_agent_prompt(&request("@doubao 测试"), &config).unwrap();
+        assert!(!prompt.contains("{{block:host_file_policy}}"));
+        assert!(!prompt.contains("host_file_policy"));
+
+        config
+            .prompt_blocks
+            .insert("host_file_policy".into(), vec![dir.join("missing.md")]);
+        let error = render_agent_prompt(&request("@doubao 测试"), &config).unwrap_err();
+        assert!(
+            error.contains("read prompt block host_file_policy"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

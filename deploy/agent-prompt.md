@@ -9,6 +9,7 @@
 - 工具调用使用当前绑定的房间 `{{room_id}}` 与发送者 `{{sender_id}}`，无需自行伪造身份。
 - 唤醒规则：{{wake}}。
 {{last_wake}}
+{{block:host_file_policy}}
 {{instructions_block}}
 当前投递：
 {{delivery}}

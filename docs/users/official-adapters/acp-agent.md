@@ -59,6 +59,7 @@ deliver_timeout_secs = 10
 | `sender_name` | 可选，发送者展示名；缺失时显示 `(sender_id)` |
 | `instructions` | 可选，附加到 ACP prompt 的自定义说明 |
 | `prompt_file` | 可选，运行时读取的 prompt 模板路径（例如 `deploy/agent-prompt.md`）；每次投递重新读取，修改文案无需重启 |
+| `prompt_blocks` | 可选，按名称配置的提示词块文件映射。值可以是单文件路径，也可以是文件路径数组（按配置顺序拼接，文件间插入空行）；模板中使用 `{{block:<name>}}` 插入。未配置对应块时占位符渲染为空；配置了块但文件不存在或读取失败时渲染 prompt 失败。每次投递重新读取文件内容，修改文件无需重启；修改路径映射会触发热重载。适合按房间配置仅该房间需要的提示词片段，不应在适配器代码里按“测试/非测试”环境硬编码。 |
 | `wake_condition` | 可选，唤醒条件，例如 `{ contains_any = ["doubao", "豆包"], wake_on_reply = true }`；命中关键词的投递唤醒 Agent。`wake_on_reply` 是可配置开关，默认 `true`：开启时回复本 Agent（`sender_id`）发出的消息，即使正文不含任何关键词也会直接唤醒；设为 `false` 则回复也必须命中关键词。其他不匹配的投递返回 `Skipped`，不创建会话、不调用 ACP，但消息仍保留在 MergedRoom 历史中 |
 | `include_last_wake` | 可选布尔开关，默认 `true`。控制是否在 prompt 模板的 `{{last_wake}}` 位置注入“上次成功唤醒的消息 ID”和相关提示；设为 `false` 时该占位符渲染为空，也不会读取上次唤醒 ID。 |
 | `batch_max_messages` | 可选整数，默认 `20`，必须 `>= 1`。ACP 适配器 worker 在上一轮 `session/prompt` 完成后，会一次性合并当前队列中连续的已入队投递，最多 N 条作为一次 ACP 轮次；设为 `1` 等价于关闭合并。合并只发生在已入队消息之间：有条件唤醒时未命中的 `Skipped` 消息不会入队，也不会被合并进 prompt。 |
@@ -67,7 +68,9 @@ deliver_timeout_secs = 10
 
 投递给 Agent 的文本（`{{delivery}}` / 内置格式）会在消息处于回复关系时附加 `（回复上下文：发送者: 被回复消息摘要）`，其中发送者身份来自 canonical 引用关系，即使目标房间没有平台原生引用也会保留。多条引用目标按顺序展示。
 
-`prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{last_wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
+`prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{last_wake}}`、`{{block:<name>}}`、`{{instructions_block}}`、`{{delivery}}`。未配置 `prompt_file` 时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
+
+`{{block:<name>}}` 会读取房间 `prompt_blocks.<name>` 配置的一个或多个文件，按顺序拼接后插入；未配置该名称时渲染为空，不会报错。提示词文件缺失会导致本次 prompt 渲染报错，避免静默跳过已配置的策略片段。注意这是提示词约束，不是文件系统沙箱或权限隔离；真正的文件访问限制需要宿主/工具层执行。
 
 `{{last_wake}}` 会告诉 Agent 该虚拟房间上次成功唤醒的消息 ID，并提醒它可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息以获取部分上下文；适配器不会自动拉取或嵌入历史消息，也不维护已读/未读状态。上次唤醒 ID 只在 `session/prompt` 成功后更新，首次唤醒或上次提示失败时显示暂无记录；可通过 `include_last_wake = false` 完全关闭这项提示。
 

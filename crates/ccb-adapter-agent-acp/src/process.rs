@@ -38,6 +38,58 @@ pub enum AgentPermission {
     Reject,
 }
 
+fn deserialize_prompt_blocks<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Vec<PathBuf>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    let raw = BTreeMap::<String, OneOrMany>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(name, value)| {
+            let paths = match value {
+                OneOrMany::One(path) => vec![PathBuf::from(path)],
+                OneOrMany::Many(paths) => paths.into_iter().map(PathBuf::from).collect(),
+            };
+            (name, paths)
+        })
+        .collect())
+}
+
+fn validate_prompt_blocks(blocks: &BTreeMap<String, Vec<PathBuf>>) -> Result<(), String> {
+    for (name, paths) in blocks {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character))
+        {
+            return Err(format!(
+                "prompt_blocks name {name:?} is invalid; allowed characters: ASCII letters, digits, '_', '-', '.'"
+            ));
+        }
+        if paths.is_empty() {
+            return Err(format!(
+                "prompt_blocks.{name} must specify at least one file"
+            ));
+        }
+        if paths
+            .iter()
+            .any(|path| path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty())
+        {
+            return Err(format!("prompt_blocks.{name} file path must not be empty"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessConfig {
@@ -75,6 +127,8 @@ pub struct ProcessConfig {
     pub instructions: Option<String>,
     #[serde(default)]
     pub prompt_file: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_prompt_blocks")]
+    pub prompt_blocks: BTreeMap<String, Vec<PathBuf>>,
     #[serde(default)]
     pub wake_condition: Option<WakeCondition>,
     #[serde(default = "default_include_last_wake")]
@@ -135,6 +189,8 @@ struct AcpRoomSettings {
     instructions: Option<String>,
     #[serde(default)]
     prompt_file: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_prompt_blocks")]
+    prompt_blocks: BTreeMap<String, Vec<PathBuf>>,
     #[serde(default)]
     wake_condition: Option<WakeCondition>,
     #[serde(default = "default_include_last_wake")]
@@ -226,6 +282,7 @@ impl ProcessConfig {
             control_socket: connection_settings.control_socket,
             instructions: room_settings.instructions,
             prompt_file: room_settings.prompt_file,
+            prompt_blocks: room_settings.prompt_blocks,
             wake_condition: room_settings.wake_condition,
             include_last_wake: room_settings.include_last_wake,
             batch_max_messages: room_settings.batch_max_messages,
@@ -250,6 +307,7 @@ impl ProcessConfig {
             && self.control_socket == other.control_socket
             && self.instructions == other.instructions
             && self.prompt_file == other.prompt_file
+            && self.prompt_blocks == other.prompt_blocks
             && self.wake_condition == other.wake_condition
             && self.include_last_wake == other.include_last_wake
             && self.batch_max_messages == other.batch_max_messages
@@ -306,6 +364,7 @@ impl ProcessConfig {
         {
             return Err("prompt_file must not be empty".into());
         }
+        validate_prompt_blocks(&self.prompt_blocks)?;
         if let Some(condition) = &self.wake_condition {
             condition.validate()?;
         }
@@ -364,6 +423,7 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     adapter_config.sender_name = config.sender_name.clone();
     adapter_config.instructions = config.instructions.clone();
     adapter_config.prompt_file = config.prompt_file.as_ref().map(PathBuf::from);
+    adapter_config.prompt_blocks = config.prompt_blocks.clone();
     adapter_config.wake_condition = config.wake_condition.clone();
     adapter_config.include_last_wake = config.include_last_wake;
     adapter_config.batch_max_messages = config.batch_max_messages;
@@ -847,6 +907,10 @@ unknown_field = 1
                 "sender_name": "豆包",
                 "instructions": "你是测试 Agent",
                 "prompt_file": "/opt/ccb/agent-prompt.md",
+                "prompt_blocks": {
+                    "host_file_policy": ["/opt/prompts/policy-1.md", "/opt/prompts/policy-2.md"],
+                    "single": "/opt/prompts/single.md"
+                },
                 "wake_condition": {"contains_any": ["doubao", "豆包"]}
             }),
         }];
@@ -873,6 +937,17 @@ unknown_field = 1
         assert_eq!(
             config.prompt_file.as_deref(),
             Some("/opt/ccb/agent-prompt.md")
+        );
+        assert_eq!(
+            config.prompt_blocks.get("host_file_policy"),
+            Some(&vec![
+                PathBuf::from("/opt/prompts/policy-1.md"),
+                PathBuf::from("/opt/prompts/policy-2.md")
+            ])
+        );
+        assert_eq!(
+            config.prompt_blocks.get("single"),
+            Some(&vec![PathBuf::from("/opt/prompts/single.md")])
         );
         assert_eq!(
             config
@@ -914,6 +989,7 @@ unknown_field = 1
             control_socket: None,
             instructions: None,
             prompt_file: None,
+            prompt_blocks: BTreeMap::new(),
             wake_condition: None,
             include_last_wake: true,
             batch_max_messages: 20,
