@@ -311,7 +311,13 @@ fn filter_matches(filter: &QueryFilter, seq: i64, message: &Message) -> bool {
         QueryFilter::In { field, value } => value
             .iter()
             .any(|scalar| scalar_matches(*field, scalar, seq, message)),
-        QueryFilter::Contains { field, value } => field_string(*field, message).contains(value),
+        QueryFilter::Contains { field, value } => {
+            if *field == QueryField::ReplyTo {
+                reply_targets(message).any(|target| target.contains(value))
+            } else {
+                field_string(*field, message).contains(value)
+            }
+        }
     }
 }
 
@@ -339,9 +345,32 @@ fn scalar_matches(field: QueryField, scalar: &QueryScalar, seq: i64, message: &M
         };
     }
     match scalar_string(scalar) {
-        Some(text) => field_string(field, message) == text,
+        Some(text) => {
+            if field == QueryField::ReplyTo {
+                reply_targets(message).any(|target| target == text)
+            } else {
+                field_string(field, message) == text
+            }
+        }
         None => false,
     }
+}
+
+fn reply_targets(message: &Message) -> impl Iterator<Item = &str> {
+    let mut targets: Vec<&str> = Vec::new();
+    if let Some(id) = message.reply_to.as_ref() {
+        targets.push(id.as_str());
+    }
+    for id in &message.reply_to_message_ids {
+        let target = id.as_str();
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        targets.push("");
+    }
+    targets.into_iter()
 }
 
 fn scalar_string(scalar: &QueryScalar) -> Option<&str> {

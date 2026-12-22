@@ -1231,6 +1231,23 @@ fn compile_compare(
     params.push(bind_scalar(value));
 }
 
+const REPLY_TARGETS_SQL: &str = "CASE WHEN json_type(m.data, '$.reply_to_message_ids') = 'array' AND json_array_length(m.data, '$.reply_to_message_ids') > 0 THEN json_extract(m.data, '$.reply_to_message_ids') WHEN json_extract(m.data, '$.reply_to') IS NOT NULL THEN json_array(json_extract(m.data, '$.reply_to')) ELSE json_array('') END";
+
+fn compile_reply_targets_match(
+    value: &QueryScalar,
+    negate: bool,
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+) {
+    if negate {
+        sql.push_str("NOT ");
+    }
+    sql.push_str("EXISTS (SELECT 1 FROM json_each(");
+    sql.push_str(REPLY_TARGETS_SQL);
+    sql.push_str(") WHERE CAST(value AS TEXT) = ?)");
+    params.push(bind_scalar(value));
+}
+
 fn compile_filter(
     filter: &QueryFilter,
     sql: &mut String,
@@ -1245,10 +1262,18 @@ fn compile_filter(
             sql.push(')');
         }
         QueryFilter::Eq { field, value } => {
-            compile_compare(*field, " = ", value, sql, params);
+            if *field == QueryField::ReplyTo {
+                compile_reply_targets_match(value, false, sql, params);
+            } else {
+                compile_compare(*field, " = ", value, sql, params);
+            }
         }
         QueryFilter::Ne { field, value } => {
-            compile_compare(*field, " != ", value, sql, params);
+            if *field == QueryField::ReplyTo {
+                compile_reply_targets_match(value, true, sql, params);
+            } else {
+                compile_compare(*field, " != ", value, sql, params);
+            }
         }
         QueryFilter::Gt { field, value } => {
             compile_compare(*field, " > ", value, sql, params);
@@ -1267,6 +1292,20 @@ fn compile_filter(
                 sql.push('0');
                 return Ok(());
             }
+            if *field == QueryField::ReplyTo {
+                sql.push_str("EXISTS (SELECT 1 FROM json_each(");
+                sql.push_str(REPLY_TARGETS_SQL);
+                sql.push_str(") WHERE CAST(value AS TEXT) IN (");
+                for (index, scalar) in value.iter().enumerate() {
+                    if index > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push('?');
+                    params.push(bind_scalar(scalar));
+                }
+                sql.push_str("))");
+                return Ok(());
+            }
             sql.push_str(field_expr(*field));
             sql.push_str(" IN (");
             for (index, scalar) in value.iter().enumerate() {
@@ -1279,6 +1318,13 @@ fn compile_filter(
             sql.push(')');
         }
         QueryFilter::Contains { field, value } => {
+            if *field == QueryField::ReplyTo {
+                sql.push_str("EXISTS (SELECT 1 FROM json_each(");
+                sql.push_str(REPLY_TARGETS_SQL);
+                sql.push_str(") WHERE instr(CAST(value AS TEXT), ?) > 0)");
+                params.push(SqlValue::Text(value.clone()));
+                return Ok(());
+            }
             sql.push_str("instr(");
             sql.push_str(field_expr(*field));
             sql.push_str(", ?) > 0");

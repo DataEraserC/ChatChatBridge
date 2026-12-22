@@ -5,6 +5,7 @@ use ccb_core::query::{
     MAX_CONTAINS_CHARS, MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_IN_VALUES, MAX_QUERY_LIMIT,
     MessageQuery,
 };
+use ccb_core::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId, SenderId};
 use ccb_proto::message::DeliveryStatus;
@@ -265,6 +266,87 @@ fn query_supports_nested_and_or_not_and_fields() {
     assert_eq!(
         seqs(&bridge.query_messages(&caller, seq_in).unwrap()),
         vec![3, 1]
+    );
+}
+
+#[test]
+fn reply_to_filter_matches_any_canonical_target() {
+    let (mut bridge, ids) = fixture();
+    let reply_id = bridge
+        .publish_reply(
+            &RoomId::new("P1"),
+            "alice",
+            json!({
+                "text": "reply to both",
+                "segments": [
+                    {"type": "quote", "message_id": ids[0].as_str()},
+                    {"type": "quote", "message_id": ids[1].as_str()},
+                    {"type": "text", "text": "reply to both"}
+                ]
+            }),
+            Some(ids[0].clone()),
+        )
+        .unwrap();
+    let stored = bridge.repository().get_message(&reply_id).unwrap();
+    assert_eq!(stored.reply_to, Some(ids[0].clone()));
+    assert_eq!(
+        stored.reply_to_message_ids,
+        vec![ids[0].clone(), ids[1].clone()]
+    );
+
+    let caller = RoomId::new("P1");
+    let by_secondary = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "eq", "field": "reply_to", "value": ids[1].as_str()}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, by_secondary).unwrap()),
+        vec![4]
+    );
+
+    let by_primary = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "eq", "field": "reply_to", "value": ids[0].as_str()}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, by_primary).unwrap()),
+        vec![4, 3]
+    );
+
+    let by_in = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "in", "field": "reply_to", "value": [ids[1].as_str()]}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, by_in).unwrap()),
+        vec![4]
+    );
+
+    let by_contains = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "contains", "field": "reply_to", "value": ids[1].as_str()}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, by_contains).unwrap()),
+        vec![4]
+    );
+
+    let not_secondary = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "ne", "field": "reply_to", "value": ids[1].as_str()}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, not_secondary).unwrap()),
+        vec![3, 2, 1]
+    );
+
+    let no_reply = parse_query(json!({
+        "merged_room_id": "M1",
+        "filter": {"op": "eq", "field": "reply_to", "value": ""}
+    }));
+    assert_eq!(
+        seqs(&bridge.query_messages(&caller, no_reply).unwrap()),
+        vec![2, 1]
     );
 }
 

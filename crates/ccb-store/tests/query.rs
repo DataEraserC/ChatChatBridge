@@ -85,6 +85,43 @@ fn populate<R: Repository>(repo: &mut R) {
         3
     );
 
+    let m4 = Message {
+        id: MessageId::new("m4"),
+        origin_room_id: RoomId::new("P2"),
+        speaker: "bob".into(),
+        content: json!({"text": "multi reply"}),
+        reply_to: Some(MessageId::new("m1")),
+        reply_to_message_ids: vec![MessageId::new("m1"), MessageId::new("m2")],
+        origin_bridge_id: Some("bridge-1".into()),
+        native_message_id: None,
+        origin_room_snapshot_id: None,
+        sender_snapshot_id: None,
+    };
+    repo.insert_message(m4).unwrap();
+    assert_eq!(
+        repo.append_projection(MergedRoomId::new("M1"), MessageId::new("m4")),
+        4
+    );
+
+    // 旧数据兼容：只有主 reply_to，没有 reply_to_message_ids 列表。
+    let m5 = Message {
+        id: MessageId::new("m5"),
+        origin_room_id: RoomId::new("P1"),
+        speaker: "alice".into(),
+        content: json!({"text": "legacy single reply"}),
+        reply_to: Some(MessageId::new("m2")),
+        reply_to_message_ids: Vec::new(),
+        origin_bridge_id: Some("bridge-1".into()),
+        native_message_id: None,
+        origin_room_snapshot_id: None,
+        sender_snapshot_id: None,
+    };
+    repo.insert_message(m5).unwrap();
+    assert_eq!(
+        repo.append_projection(MergedRoomId::new("M1"), MessageId::new("m5")),
+        5
+    );
+
     repo.insert_delivery(Delivery {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("P2"),
@@ -182,6 +219,22 @@ fn sqlite_and_memory_query_semantics_match() {
         })),
         query(json!({
             "merged_room_id": "M1",
+            "filter": {"op": "eq", "field": "reply_to", "value": "m2"}
+        })),
+        query(json!({
+            "merged_room_id": "M1",
+            "filter": {"op": "ne", "field": "reply_to", "value": "m2"}
+        })),
+        query(json!({
+            "merged_room_id": "M1",
+            "filter": {"op": "in", "field": "reply_to", "value": ["m2", "missing"]}
+        })),
+        query(json!({
+            "merged_room_id": "M1",
+            "filter": {"op": "contains", "field": "reply_to", "value": "m2"}
+        })),
+        query(json!({
+            "merged_room_id": "M1",
             "filter": {"op": "in", "field": "seq", "value": [1, 3]},
             "order": "asc"
         })),
@@ -241,6 +294,60 @@ fn sqlite_and_memory_query_semantics_match() {
         .unwrap();
     assert_eq!(seqs(&page), vec![2, 3]);
     assert!(!page.has_more);
+}
+
+#[test]
+fn reply_to_filter_matches_any_canonical_target_across_backends() {
+    let mut memory = MemoryRepository::new();
+    populate(&mut memory);
+    let mut sqlite = SqliteStore::open_in_memory().unwrap();
+    populate(&mut sqlite);
+
+    let cases = [
+        (
+            json!({
+                "merged_room_id": "M1",
+                "filter": {"op": "eq", "field": "reply_to", "value": "m2"}
+            }),
+            vec![5, 4],
+        ),
+        (
+            json!({
+                "merged_room_id": "M1",
+                "filter": {"op": "ne", "field": "reply_to", "value": "m2"}
+            }),
+            vec![3, 2, 1],
+        ),
+        (
+            json!({
+                "merged_room_id": "M1",
+                "filter": {"op": "in", "field": "reply_to", "value": ["missing", "m2"]}
+            }),
+            vec![5, 4],
+        ),
+        (
+            json!({
+                "merged_room_id": "M1",
+                "filter": {"op": "contains", "field": "reply_to", "value": "m2"}
+            }),
+            vec![5, 4],
+        ),
+        (
+            json!({
+                "merged_room_id": "M1",
+                "filter": {"op": "eq", "field": "reply_to", "value": ""}
+            }),
+            vec![2, 1],
+        ),
+    ];
+
+    for (value, expected) in cases {
+        let query = query(value);
+        let memory_result = memory.query_messages(&query).unwrap();
+        let sqlite_result = sqlite.query_messages(&query).unwrap();
+        assert_eq!(seqs(&memory_result), expected);
+        assert_eq!(sqlite_result, memory_result);
+    }
 }
 
 #[test]
