@@ -2,6 +2,19 @@
 
 ## 1. 进程与链路
 
+```mermaid
+flowchart LR
+    P[平台用户 / OneBot / Discord] --> A1[官方平台适配器进程]
+    A1 -->|adapter_wire ingest| G[ccb-gateway]
+    G -->|adapter_wire deliver| A1
+    G --> C[ccb-core: 房间 / MergedRoom / outbox]
+    C --> G
+    G --> X[外部插件进程]
+    G <--> A2[ACP Agent 适配器进程]
+    A2 <-->|JSON-RPC over stdio| B[ACP Agent]
+    B -->|MCP 工具调用| G
+```
+
 一个 `ccb-gateway` 进程拉起若干独立适配器子进程，并提供本地 MCP 回连入口：
 
 1. **平台适配器进程**（OneBot、Discord 等）：通过 `[[adapters]]` 启动，经 `adapter_wire`（stdio 行分隔 JSON）与网关通信。适配器负责平台连接、房间标识、平台资料抓取和自有状态；网关只按 `adapter_id` 路由投递，不依赖具体实现。
@@ -21,6 +34,21 @@
 - **SenderRef**：`(room_id, sender_id)` 发送者引用；用于工具绑定、管理员配置和 MCP 身份校验。
 
 ## 3. 入站与投递流程
+
+```mermaid
+sequenceDiagram
+    participant P as 平台适配器
+    participant G as ccb-gateway
+    participant A as ACP Agent 适配器
+    participant B as ACP Agent
+    P->>G: ingest(InboundEnvelope)
+    G-->>P: Accepted / Duplicate / IgnoredEcho
+    G->>A: deliver(DeliverRequest)
+    A->>B: session/prompt
+    B->>G: MCP ccb:send
+    G->>P: deliver(DeliverRequest)
+    P-->>G: Sent(native_id)
+```
 
 1. 适配器将平台事件标准化为 `InboundEnvelope`（`room_id`、`sender_id`、`native_message_id`、`content`、可选 `reply_to_native_id`、`origin_bridge_id`、`sender_profile`），通过 `ingest` 发给网关。
 2. 网关去重并保存消息与投影，返回 `Accepted` / `Duplicate` / `IgnoredEcho`（适配器回显桥自己的投递应得到 `IgnoredEcho`）。

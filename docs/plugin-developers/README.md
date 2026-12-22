@@ -42,16 +42,24 @@ request_timeout_secs = 5
 
 ## 最小骨架（伪代码）
 
-```text
-启动 → 写一行 {"type":"manifest","version":1,"manifest":{...}}\n
-循环读取 stdin 每行 JSON：
-  evaluate_permission        → 写 evaluate_permission_result
-  request_approval           → 写 request_approval_result
-  validate_approver          → 写 validate_approver_result
-  call_tool                  → 写 call_tool_result
-  invoke_command             → 写 invoke_command_result
-  shutdown                   → 退出
-日志写 stderr；stdout 只写协议 JSON，逐行 flush。
+```mermaid
+flowchart TD
+    A[启动插件进程] --> B[向 stdout 写一行 manifest JSON 并 flush]
+    B --> C[循环读取 stdin 每行 JSON]
+    C --> D{请求类型}
+    D -->|evaluate_permission| R1[写 evaluate_permission_result]
+    D -->|request_approval| R2[写 request_approval_result]
+    D -->|validate_approver| R3[写 validate_approver_result]
+    D -->|call_tool| R4[写 call_tool_result]
+    D -->|invoke_command| R5[写 invoke_command_result]
+    D -->|shutdown| Z[退出进程]
+    R1 --> C
+    R2 --> C
+    R3 --> C
+    R4 --> C
+    R5 --> C
 ```
+
+日志写 stderr；stdout 只写协议 JSON，逐行 flush。
 
 继续阅读 [协议细节](protocol.md)。

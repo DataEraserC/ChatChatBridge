@@ -23,23 +23,21 @@ cargo build --offline --release --workspace
 
 ## 2. 推荐目录
 
-```text
-~/.config/ccb/
-  gateway.toml        # 拓扑与官方适配器连接配置，权限 600
-  bootstrap.toml      # 权限信任根，权限 600
-  config.key          # 可选：32 字节或 64 位 hex 配置变量密钥，权限 600
-~/.local/state/ccb/
-  ccb.sqlite3         # 核心状态数据库
-  agent_sessions.sqlite3 # ACP 适配器会话库（每个 Agent 可单独指定）
-  onebot.sqlite3      # OneBot 适配器投递策略库（可选）
-  workspace/          # ACP Agent 工作目录
-```
+| 路径 | 用途 |
+| --- | --- |
+| `~/.config/ccb/gateway.toml` | 拓扑与官方适配器连接配置，权限 `600` |
+| `~/.config/ccb/bootstrap.toml` | 权限信任根，权限 `600` |
+| `~/.config/ccb/config.key` | 可选：32 字节或 64 位 hex 配置变量密钥，权限 `600` |
+| `~/.local/state/ccb/ccb.sqlite3` | 核心状态数据库 |
+| `~/.local/state/ccb/agent_sessions.sqlite3` | ACP 适配器会话库（每个 Agent 可单独指定） |
+| `~/.local/state/ccb/onebot.sqlite3` | OneBot 适配器投递策略库（可选） |
+| `~/.local/state/ccb/workspace/` | ACP Agent 工作目录 |
 
 目录权限建议 `700`，配置文件与密钥权限 `600`。状态目录可以在 `gateway.toml` 中用绝对路径分别指定。
 
 ## 3. 最小配置
 
-[`deploy/gateway.example.toml`](../../deploy/gateway.example.toml)、[`deploy/agent-acp.example.toml`](../../deploy/agent-acp.example.toml) 和 [`deploy/bootstrap.example.toml`](../../deploy/bootstrap.example.toml) 是完整模板。一个最小拓扑通常是：
+[`deploy/gateway.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/gateway.example.toml)、[`deploy/agent-acp.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/agent-acp.example.toml) 和 [`deploy/bootstrap.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/bootstrap.example.toml) 是完整模板。一个最小拓扑通常是：
 
 ```toml
 bridge_id = "bridge-1"

@@ -1,3 +1,6 @@
 /target
 /state
 *.bak
+/node_modules
+/docs/.vitepress/dist
+/docs/.vitepress/cache

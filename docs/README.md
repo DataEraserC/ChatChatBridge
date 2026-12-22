@@ -1,5 +1,7 @@
 # CCB 文档中心
 
+在线文档（GitHub Pages，VitePress + Mermaid）：<https://DataEraserC.github.io/ChatChatBridge/>
+
 CCB（ChatChatBridge）的文档按**受众和维护边界**分为三类。请先确认你要找的内容属于哪一类，不要把不同角色的文档混用：
 
 | 分类 | 面向谁 | 回答什么问题 | 不包含 |

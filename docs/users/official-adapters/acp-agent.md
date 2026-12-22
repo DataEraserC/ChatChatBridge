@@ -63,7 +63,7 @@ deliver_timeout_secs = 10
 
 `prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
 
-> 未登记 `[[adapter_connections]]` 时，可用 `--config <agent-acp.toml>` 独立运行，模板见 [`deploy/agent-acp.example.toml`](../../../deploy/agent-acp.example.toml)。字段名与上面的 `settings` 基本一致，并额外提供 `adapter_id`、`room_id`、`sender_id` 等单连接 TOML 字段。
+> 未登记 `[[adapter_connections]]` 时，可用 `--config <agent-acp.toml>` 独立运行，模板见 [`deploy/agent-acp.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/agent-acp.example.toml)。字段名与上面的 `settings` 基本一致，并额外提供 `adapter_id`、`room_id`、`sender_id` 等单连接 TOML 字段。
 
 ## 2. 会话、模型与持久化选项
 

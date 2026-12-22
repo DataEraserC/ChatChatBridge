@@ -40,6 +40,10 @@ env -u CCB_ADAPTER_CONFIG_DB -u CCB_ADAPTER_ID \
 ## 4. 文档维护
 
 - 面向用户的文档入口：`docs/users/README.md`。新官方适配器必须新增 `docs/users/official-adapters/<name>.md`，至少覆盖：准备条件、连接/房间配置字段、进程参数、平台差异、故障排查。
+- 在线文档站点使用 VitePress（配置文件 `docs/.vitepress/config.mts`），支持 Mermaid 图表，由 `.github/workflows/deploy-docs.yml` 自动部署到 GitHub Pages（`https://DataEraserC.github.io/ChatChatBridge/`）。
+  - 本地构建：`npm ci && npm run docs:build`；本地预览：`npm run docs:dev`。`node_modules`、`docs/.vitepress/dist`、`docs/.vitepress/cache` 不提交。
+  - 文档保留为仓库内可直接阅读的 Markdown；页面由 `docs/` 生成，站内首页为 `docs/index.md`，`docs/handoff.md` / `docs/plan/` 等内部记录不进入站点。
+  - 图示统一使用 Mermaid（` ```mermaid ` 代码块）或 Markdown 表格，避免字符画/ASCII 图；目录布局用表格而非树状字符画。
 - 插件开发者文档入口：`docs/plugin-developers/README.md`。插件协议字段/能力变化必须更新 `protocol.md` 与 `capabilities.md`。
 - CCB 开发者文档入口：`docs/developers/README.md`。架构、协议版本、数据库 schema、热更新语义变化必须更新对应页面。
 - 根 `README.md` 只放项目简介与三类文档入口，避免把长篇部署细节混回 README。

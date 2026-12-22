@@ -15,6 +15,8 @@
 
 ## 文档入口（按受众分类）
 
+在线文档：<https://DataEraserC.github.io/ChatChatBridge/>
+
 CCB 文档按角色明确分成三类，请按你的身份选择：
 
 | 文档分类 | 面向谁 | 入口 |

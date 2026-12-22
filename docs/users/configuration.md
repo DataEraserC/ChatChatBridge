@@ -4,7 +4,7 @@
 
 ## 1. `gateway.toml` 字段
 
-模板：[`deploy/gateway.example.toml`](../../deploy/gateway.example.toml)。
+模板：[`deploy/gateway.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/gateway.example.toml)。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -98,7 +98,7 @@ settings = { account = "qq", url = "ws://127.0.0.1:${var:onebot_port}/", token =
 
 ## 4. `bootstrap.toml` 与权限
 
-模板：[`deploy/bootstrap.example.toml`](../../deploy/bootstrap.example.toml)。`[permission]` 是权限信任根：
+模板：[`deploy/bootstrap.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/bootstrap.example.toml)。`[permission]` 是权限信任根：
 
 - `mode = "wide"`：审批人只需与被审批动作来自同一发送者（测试/单用户）。
 - `mode = "strict"`：审批人必须来自 `admins`，可用 `strict.allowlist` 只放行必要权限字符（例如 `["s"]`，需要历史查询时再加 `"r"`）。正式环境推荐。
