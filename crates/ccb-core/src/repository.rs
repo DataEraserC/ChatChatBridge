@@ -33,6 +33,31 @@ pub trait Repository {
     fn insert_message(&mut self, message: Message) -> Result<(), StoreError>;
     fn get_message(&self, id: &MessageId) -> Option<Message>;
 
+    /// 原子写入一条新消息及其 MergedRoom 投影和初始投递记录。
+    /// 任何一步失败都不应留下半写入状态；SQLite 实现必须使用单事务。
+    fn commit_new_message(
+        &mut self,
+        message: Message,
+        projection_merged_rooms: &BTreeSet<MergedRoomId>,
+        deliveries: Vec<Delivery>,
+    ) -> Result<(), StoreError> {
+        let message_id = message.id.clone();
+        self.insert_message(message)?;
+        for merged_room_id in projection_merged_rooms {
+            self.append_projection(merged_room_id.clone(), message_id.clone());
+        }
+        for delivery in deliveries {
+            self.insert_delivery(delivery);
+        }
+        Ok(())
+    }
+
+    /// 回填历史消息缺失的 canonical 回复关系（旧数据兼容），返回修改的消息条数。
+    /// 默认实现不做任何事；SQLite 实现应在启动时幂等执行。
+    fn backfill_reply_relations(&mut self) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
     /// 给消息追加 MergedRoom 投影，返回该 MergedRoom 内的 seq。
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64;
     fn projections_for_message(&self, message_id: &MessageId) -> Vec<MessageProjection>;

@@ -16,6 +16,7 @@ use ccb_proto::profile::{
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room, SenderRef};
 use ccb_store::{ConfigKey, SqliteStore, resolve_config_string};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,84 @@ fn temp_db_path(name: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ))
+}
+
+#[test]
+fn commit_new_message_persists_reply_relation_projection_and_deliveries_atomically() {
+    let path = temp_db_path("message-bundle");
+    let room_id = RoomId::new("qq:group/1");
+    let target_room_id = RoomId::new("agent:demo/room-1");
+    let merged_id = MergedRoomId::new("M");
+    let reply_target_id = MessageId::new("m0");
+    let second_reply_target_id = MessageId::new("m2");
+    let message_id = MessageId::new("m1");
+    {
+        let mut store = SqliteStore::open(&path).unwrap();
+        store.upsert_room(Room::new(room_id.clone(), AdapterId::new("qq")));
+        store.upsert_room(Room::new(target_room_id.clone(), AdapterId::new("demo")));
+        store.put_merged_room(MergedRoom {
+            id: merged_id.clone(),
+        });
+        let mut message = Message::new(
+            message_id.clone(),
+            room_id.clone(),
+            "alice".into(),
+            json!({"text": "reply"}),
+        );
+        message.reply_to = Some(reply_target_id.clone());
+        message.reply_to_message_ids =
+            vec![reply_target_id.clone(), second_reply_target_id.clone()];
+        let delivery = Delivery {
+            message_id: message_id.clone(),
+            target_room_id: target_room_id.clone(),
+            status: DeliveryStatus::Pending,
+            native_id: None,
+            error: None,
+            skip_reason: None,
+        };
+        let mut merged_rooms = BTreeSet::new();
+        merged_rooms.insert(merged_id.clone());
+        store
+            .commit_new_message(message.clone(), &merged_rooms, vec![delivery.clone()])
+            .unwrap();
+
+        let stored = store.get_message(&message_id).unwrap();
+        assert_eq!(stored.reply_to, Some(reply_target_id.clone()));
+        assert_eq!(
+            stored.reply_to_message_ids,
+            vec![reply_target_id.clone(), second_reply_target_id.clone()]
+        );
+        assert_eq!(store.projections_for_message(&message_id).len(), 1);
+        assert_eq!(store.get_delivery(&delivery.key()), Some(delivery));
+
+        // 重复提交必须在事务内失败，不能追加 projection 或投递记录。
+        let other_delivery = Delivery {
+            message_id: message_id.clone(),
+            target_room_id: RoomId::new("discord:channel/1"),
+            status: DeliveryStatus::Pending,
+            native_id: None,
+            error: None,
+            skip_reason: None,
+        };
+        assert!(
+            store
+                .commit_new_message(message, &merged_rooms, vec![other_delivery.clone()])
+                .is_err()
+        );
+        assert_eq!(store.projections_for_message(&message_id).len(), 1);
+        assert!(store.get_delivery(&other_delivery.key()).is_none());
+    }
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    let restored = reopened
+        .get_message(&message_id)
+        .expect("message persisted");
+    assert_eq!(restored.reply_to, Some(reply_target_id.clone()));
+    assert_eq!(
+        restored.reply_to_message_ids,
+        vec![reply_target_id, second_reply_target_id]
+    );
+    assert_eq!(reopened.projections_for_message(&message_id).len(), 1);
 }
 
 #[test]
@@ -588,7 +667,10 @@ fn config_vars_persist_encrypt_and_are_not_replaced_by_adapter_config() {
 
     let store = SqliteStore::open(&path).unwrap();
     let vars = store.load_config_vars_with_key(Some(&key)).unwrap();
-    assert_eq!(vars.get("qq_group").map(String::as_str), Some("200000000002"));
+    assert_eq!(
+        vars.get("qq_group").map(String::as_str),
+        Some("200000000002")
+    );
     assert_eq!(
         vars.get("discord_token").map(String::as_str),
         Some("secret-token-value")
@@ -675,5 +757,80 @@ fn adapter_config_load_resolves_plain_config_vars() {
             .iter()
             .any(|room| room.room_id == "qq:group/${var:group_id}")
     );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn backfill_reply_relations_repairs_legacy_generated_and_single_reply_rows() {
+    use ccb_proto::message::Message;
+
+    let path = temp_db_path("reply-backfill");
+    let room_id = RoomId::new("qq:group/1");
+    let target_id = MessageId::new("target-1");
+    let mut store = SqliteStore::open(&path).unwrap();
+    let target = Message::new(
+        target_id.clone(),
+        room_id.clone(),
+        "alice".into(),
+        json!({"text": "original"}),
+    );
+    store.insert_message(target).unwrap();
+
+    let mut legacy_generated = Message::new(
+        MessageId::new("generated-legacy"),
+        room_id.clone(),
+        "assistant".into(),
+        json!({
+            "text": "reply",
+            "segments": [
+                {"type": "quote", "message_id": "target-1"},
+                {"type": "quote", "message_id": "missing-target"}
+            ]
+        }),
+    );
+    legacy_generated.reply_to = None;
+    legacy_generated.reply_to_message_ids.clear();
+
+    let mut legacy_single = Message::new(
+        MessageId::new("single-legacy"),
+        room_id.clone(),
+        "alice".into(),
+        json!({"text": "single"}),
+    );
+    legacy_single.reply_to = Some(target_id.clone());
+    legacy_single.reply_to_message_ids.clear();
+
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for message in [&legacy_generated, &legacy_single] {
+            conn.execute(
+                "INSERT INTO messages(id, origin_room_id, native_message_id, data)
+                 VALUES (?1, ?2, NULL, ?3)",
+                rusqlite::params![
+                    message.id.as_str(),
+                    message.origin_room_id.as_str(),
+                    serde_json::to_string(message).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    assert_eq!(store.backfill_reply_relations().unwrap(), 2);
+    assert_eq!(store.backfill_reply_relations().unwrap(), 0);
+
+    let repaired_generated = store
+        .get_message(&MessageId::new("generated-legacy"))
+        .unwrap();
+    assert_eq!(repaired_generated.reply_to, Some(target_id.clone()));
+    assert_eq!(
+        repaired_generated.reply_to_message_ids,
+        vec![target_id.clone()]
+    );
+
+    let repaired_single = store.get_message(&MessageId::new("single-legacy")).unwrap();
+    assert_eq!(repaired_single.reply_to, Some(target_id.clone()));
+    assert_eq!(repaired_single.reply_to_message_ids, vec![target_id]);
+    drop(store);
     let _ = std::fs::remove_file(&path);
 }

@@ -407,6 +407,98 @@ fn parse_delivery(text: &str) -> Delivery {
     serde_json::from_value(value).expect("decode delivery")
 }
 
+fn insert_message_tx(tx: &rusqlite::Transaction<'_>, message: &Message) -> Result<(), StoreError> {
+    let id_exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+            [message.id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|error| db_error("check message id", error))?;
+    if id_exists != 0 {
+        return Err(StoreError(format!("duplicate message id {}", message.id)));
+    }
+    if let Some(native_id) = &message.native_message_id {
+        let native_exists: i64 = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE origin_room_id = ?1 AND native_message_id = ?2)",
+                params![message.origin_room_id.as_str(), native_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("check native message", error))?;
+        if native_exists != 0 {
+            return Err(StoreError(format!(
+                "duplicate native message {native_id} in {}",
+                message.origin_room_id
+            )));
+        }
+    }
+    let data = to_json("message", message)?;
+    tx.execute(
+        "INSERT INTO messages(id, origin_room_id, native_message_id, data)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            message.id.as_str(),
+            message.origin_room_id.as_str(),
+            message.native_message_id.as_deref(),
+            data
+        ],
+    )
+    .map_err(|error| db_error("insert message", error))?;
+    Ok(())
+}
+
+fn append_projection_tx(
+    tx: &rusqlite::Transaction<'_>,
+    merged_room_id: &MergedRoomId,
+    message_id: &MessageId,
+) -> Result<i64, StoreError> {
+    tx.execute(
+        "INSERT OR IGNORE INTO projection_seq(merged_room_id, seq) VALUES (?1, 0)",
+        [merged_room_id.as_str()],
+    )
+    .map_err(|error| db_error("insert projection seq", error))?;
+    tx.execute(
+        "UPDATE projection_seq SET seq = seq + 1 WHERE merged_room_id = ?1",
+        [merged_room_id.as_str()],
+    )
+    .map_err(|error| db_error("increment projection seq", error))?;
+    let seq: i64 = tx
+        .query_row(
+            "SELECT seq FROM projection_seq WHERE merged_room_id = ?1",
+            [merged_room_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|error| db_error("read projection seq", error))?;
+    tx.execute(
+        "INSERT INTO message_projections(merged_room_id, message_id, seq)
+         VALUES (?1, ?2, ?3)",
+        params![merged_room_id.as_str(), message_id.as_str(), seq],
+    )
+    .map_err(|error| db_error("insert projection", error))?;
+    Ok(seq)
+}
+
+fn insert_delivery_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delivery: &Delivery,
+) -> Result<bool, StoreError> {
+    let data = to_json("delivery", delivery)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO deliveries(message_id, target_room_id, native_id, data)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            delivery.message_id.as_str(),
+            delivery.target_room_id.as_str(),
+            delivery.native_id.as_deref(),
+            data
+        ],
+    )
+    .map_err(|error| db_error("insert delivery", error))
+    .map(|rows| rows > 0)
+}
+
 impl Repository for SqliteStore {
     fn upsert_room(&mut self, room: Room) {
         let data = serde_json::to_string(&room).expect("serialize room");
@@ -545,46 +637,179 @@ impl Repository for SqliteStore {
         let tx = conn
             .transaction()
             .map_err(|error| db_error("begin message transaction", error))?;
-        let id_exists: i64 = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
-                [message.id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|error| db_error("check message id", error))?;
-        if id_exists != 0 {
-            return Err(StoreError(format!("duplicate message id {}", message.id)));
-        }
-        if let Some(native_id) = &message.native_message_id {
-            let native_exists: i64 = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages
-                     WHERE origin_room_id = ?1 AND native_message_id = ?2)",
-                    params![message.origin_room_id.as_str(), native_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| db_error("check native message", error))?;
-            if native_exists != 0 {
-                return Err(StoreError(format!(
-                    "duplicate native message {native_id} in {}",
-                    message.origin_room_id
-                )));
-            }
-        }
-        let data = to_json("message", &message)?;
-        tx.execute(
-            "INSERT INTO messages(id, origin_room_id, native_message_id, data)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                message.id.as_str(),
-                message.origin_room_id.as_str(),
-                message.native_message_id.as_deref(),
-                data
-            ],
-        )
-        .map_err(|error| db_error("insert message", error))?;
+        insert_message_tx(&tx, &message)?;
         tx.commit()
             .map_err(|error| db_error("commit message transaction", error))
+    }
+
+    fn commit_new_message(
+        &mut self,
+        message: Message,
+        projection_merged_rooms: &BTreeSet<MergedRoomId>,
+        deliveries: Vec<Delivery>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError("sqlite store poisoned".into()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| db_error("begin message bundle transaction", error))?;
+        insert_message_tx(&tx, &message)?;
+        for merged_room_id in projection_merged_rooms {
+            append_projection_tx(&tx, merged_room_id, &message.id)?;
+        }
+        for delivery in &deliveries {
+            insert_delivery_tx(&tx, delivery)?;
+        }
+        tx.commit()
+            .map_err(|error| db_error("commit message bundle transaction", error))
+    }
+
+    fn backfill_reply_relations(&mut self) -> Result<usize, StoreError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError("sqlite store poisoned".into()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|error| db_error("begin reply backfill transaction", error))?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, data FROM messages
+                     WHERE (json_extract(data, '$.reply_to') IS NOT NULL
+                              AND (json_type(data, '$.reply_to_message_ids') IS NOT 'array'
+                                   OR json_array_length(data, '$.reply_to_message_ids') = 0))
+                        OR (json_extract(data, '$.reply_to') IS NULL
+                              AND json_type(data, '$.reply_to_message_ids') = 'array'
+                              AND json_array_length(data, '$.reply_to_message_ids') > 0)
+                        OR (json_extract(data, '$.reply_to') IS NULL
+                              AND json_extract(data, '$.native_message_id') IS NULL
+                              AND json_type(data, '$.content.segments') = 'array'
+                              AND EXISTS (
+                                  SELECT 1 FROM json_each(data, '$.content.segments') s
+                                  WHERE json_extract(s.value, '$.type') = 'quote'
+                                    AND json_extract(s.value, '$.message_id') IS NOT NULL
+                              ))
+                     ORDER BY id",
+                )
+                .map_err(|error| db_error("prepare reply backfill query", error))?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| db_error("query reply backfill rows", error))?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row.map_err(|error| db_error("read reply backfill row", error))?);
+            }
+            rows
+        };
+        let mut updated = 0usize;
+        for (id, data) in rows {
+            let mut value: serde_json::Value = serde_json::from_str(&data)
+                .map_err(|error| StoreError(format!("decode message {id}: {error}")))?;
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            let mut targets: Vec<String> = Vec::new();
+            if let Some(primary) = object.get("reply_to").and_then(serde_json::Value::as_str) {
+                targets.push(primary.to_string());
+            }
+            if let Some(list) = object
+                .get("reply_to_message_ids")
+                .and_then(serde_json::Value::as_array)
+            {
+                for target in list.iter().filter_map(serde_json::Value::as_str) {
+                    if !targets.iter().any(|existing| existing == target) {
+                        targets.push(target.to_string());
+                    }
+                }
+            }
+            let is_generated = object
+                .get("native_message_id")
+                .is_none_or(serde_json::Value::is_null);
+            if is_generated
+                && let Some(segments) = object
+                    .get("content")
+                    .and_then(|content| content.get("segments"))
+                    .and_then(serde_json::Value::as_array)
+            {
+                for segment in segments {
+                    let Some(target) = segment
+                        .get("message_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|_| {
+                            segment.get("type").and_then(serde_json::Value::as_str) == Some("quote")
+                        })
+                    else {
+                        continue;
+                    };
+                    if targets.iter().any(|existing| existing == target) {
+                        continue;
+                    }
+                    let exists: i64 = tx
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
+                            [target],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| db_error("check quote target message", error))?;
+                    if exists != 0 {
+                        targets.push(target.to_string());
+                    }
+                }
+            }
+            let old_primary = object
+                .get("reply_to")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let old_list: Vec<String> = object
+                .get("reply_to_message_ids")
+                .and_then(serde_json::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let new_primary = targets.first().cloned();
+            if old_primary == new_primary && old_list == targets {
+                continue;
+            }
+            let Some(object) = value.as_object_mut() else {
+                continue;
+            };
+            object.insert(
+                "reply_to".into(),
+                new_primary
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            );
+            if targets.is_empty() {
+                object.remove("reply_to_message_ids");
+            } else {
+                object.insert(
+                    "reply_to_message_ids".into(),
+                    serde_json::Value::Array(
+                        targets.into_iter().map(serde_json::Value::String).collect(),
+                    ),
+                );
+            }
+            let serialized = serde_json::to_string(&value)
+                .map_err(|error| StoreError(format!("encode message {id}: {error}")))?;
+            tx.execute(
+                "UPDATE messages SET data = ?1 WHERE id = ?2",
+                params![serialized, id],
+            )
+            .map_err(|error| db_error("update backfilled reply relation", error))?;
+            updated += 1;
+        }
+        tx.commit()
+            .map_err(|error| db_error("commit reply backfill transaction", error))?;
+        Ok(updated)
     }
 
     fn get_message(&self, id: &MessageId) -> Option<Message> {
@@ -603,29 +828,8 @@ impl Repository for SqliteStore {
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64 {
         let mut conn = self.lock();
         let tx = conn.transaction().expect("begin projection transaction");
-        tx.execute(
-            "INSERT OR IGNORE INTO projection_seq(merged_room_id, seq) VALUES (?1, 0)",
-            [merged_room_id.as_str()],
-        )
-        .expect("insert projection seq");
-        tx.execute(
-            "UPDATE projection_seq SET seq = seq + 1 WHERE merged_room_id = ?1",
-            [merged_room_id.as_str()],
-        )
-        .expect("increment projection seq");
-        let seq: i64 = tx
-            .query_row(
-                "SELECT seq FROM projection_seq WHERE merged_room_id = ?1",
-                [merged_room_id.as_str()],
-                |row| row.get(0),
-            )
-            .expect("read projection seq");
-        tx.execute(
-            "INSERT INTO message_projections(merged_room_id, message_id, seq)
-             VALUES (?1, ?2, ?3)",
-            params![merged_room_id.as_str(), message_id.as_str(), seq],
-        )
-        .expect("insert projection");
+        let seq =
+            append_projection_tx(&tx, &merged_room_id, &message_id).expect("insert projection");
         tx.commit().expect("commit projection transaction");
         seq
     }
@@ -659,20 +863,11 @@ impl Repository for SqliteStore {
     }
 
     fn insert_delivery(&mut self, delivery: Delivery) -> bool {
-        let data = serde_json::to_string(&delivery).expect("serialize delivery");
-        self.lock()
-            .execute(
-                "INSERT OR IGNORE INTO deliveries(message_id, target_room_id, native_id, data)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    delivery.message_id.as_str(),
-                    delivery.target_room_id.as_str(),
-                    delivery.native_id.as_deref(),
-                    data
-                ],
-            )
-            .expect("insert delivery")
-            > 0
+        let mut conn = self.lock();
+        let tx = conn.transaction().expect("begin delivery transaction");
+        let inserted = insert_delivery_tx(&tx, &delivery).expect("insert delivery");
+        tx.commit().expect("commit delivery transaction");
+        inserted
     }
 
     fn get_delivery(&self, key: &DeliveryKey) -> Option<Delivery> {

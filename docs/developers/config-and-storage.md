@@ -9,6 +9,17 @@
 - **OneBot 策略数据库**（`--state-db`）：`onebot_delivery_policies` 等适配器自有状态，投递时实时读取。
 - 各数据库目录不存在时启动自动创建；备份时分别备份。
 
+### 核心库中的消息、回复关系与 MergedRoom 逻辑房间
+
+- `messages(id, origin_room_id, native_message_id, data)`：每条 canonical 消息只存一份完整 JSON。`data` 中包含 `speaker`、`content` 以及回复关系：
+  - `reply_to`：第一引用目标的 canonical `MessageId`；
+  - `reply_to_message_ids`：完整引用目标列表（有序去重，第一项与 `reply_to` 相同）。
+  - 入站平台回复在 `ingest` 时按当前房间入站消息/历史投递解析成 canonical ID 后写入；`ccb:send` 生成消息中的 canonical `quote.message_id` 在创建时归一化写入；`publish_reply` 的显式回复目标与内容中的 canonical quote 同样合并写入。无法解析到 CCB 已有消息的平台原生回复不会伪造 canonical 关系。
+- `message_projections(merged_room_id, message_id, seq)`：MergedRoom 逻辑房间时间线索引，不存渲染内容。包含源房间的每个 MergedRoom 都会得到一条投影，`seq` 在每个 MergedRoom 内单调递增；`query_messages` 通过 `JOIN messages` 返回完整 canonical 消息（含回复关系）。
+- 写入原子性：`ingest`、`send_from_room`、`publish_reply` 走 `Repository::commit_new_message`，SQLite 在单个事务中写入 `messages` + 全部 `message_projections` + 初始 `deliveries`；冲突/错误整体回滚。投递成功、失败或跳过只改变 `deliveries`，不影响逻辑房间历史。
+- 历史数据回填：网关启动时幂等执行 `backfill_reply_relations`，补齐旧版本遗留的“生成消息仅有 canonical `quote` 段而 `reply_to`/`reply_to_message_ids` 为空”以及“只有 `reply_to` 单值、缺少 `reply_to_message_ids`”的记录；只接受确实存在于 `messages` 的 canonical 目标。回填完成后再接入正常请求。
+- 明确边界：`send_to_room`（`ccb:dispatch` 底层定向投递）不写投影；不在任何 MergedRoom 中的房间没有投影；拓扑新增成员不自动回填加入前的历史消息投影。
+
 ## 2. 网关拓扑与适配器配置表
 
 `gateway.toml` 的主要结构：

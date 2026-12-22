@@ -567,6 +567,14 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let mut store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
+        let backfilled = store
+            .backfill_reply_relations()
+            .map_err(|error| format!("backfill reply relations: {error}"))?;
+        if backfilled > 0 {
+            eprintln!(
+                "ccb-gateway: backfilled canonical reply relations for {backfilled} message(s)"
+            );
+        }
         let (config, bootstrap, apply_topology, vars_digest) =
             resolve_runtime_configs(&mut store, &config, bootstrap)?;
         validate_adapter_config(&config)?;

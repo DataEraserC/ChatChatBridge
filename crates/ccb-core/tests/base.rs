@@ -1394,6 +1394,12 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
             }),
         )
         .unwrap();
+    let stored_generated = bridge.repository().get_message(&generated).unwrap();
+    assert_eq!(stored_generated.reply_to, Some(qq_message.clone()));
+    assert_eq!(
+        stored_generated.reply_to_message_ids,
+        vec![qq_message.clone()]
+    );
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
     bridge
         .flush_outbox(|_, request| {

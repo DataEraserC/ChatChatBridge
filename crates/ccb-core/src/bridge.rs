@@ -17,6 +17,7 @@ use ccb_proto::profile::{
 };
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlushReport {
@@ -619,7 +620,7 @@ impl<R: Repository> Bridge<R> {
             None => self.ensure_sender_snapshot(&room.id, &envelope.sender_id)?,
         };
         let message = Message {
-            id: message_id,
+            id: message_id.clone(),
             origin_room_id: room.id.clone(),
             speaker: envelope.sender_id.to_string(),
             content: envelope.content,
@@ -630,41 +631,17 @@ impl<R: Repository> Bridge<R> {
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
         };
-        self.repo
-            .insert_message(message.clone())
-            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
 
         let origin_memberships = self.repo.memberships_for_room(&room.id);
         let plan = plan_broadcast(&room.id, &origin_memberships, |merged| {
             self.repo.rooms_in_merged_room(merged)
         });
+        let deliveries = self.build_deliveries(&message_id, plan.target_rooms)?;
+        self.repo
+            .commit_new_message(message, &plan.projection_merged_rooms, deliveries)
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
 
-        for merged_room_id in &plan.projection_merged_rooms {
-            self.repo
-                .append_projection(merged_room_id.clone(), message.id.clone());
-        }
-
-        for target_room_id in &plan.target_rooms {
-            let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::TargetNotFound,
-                    format!("membership points to missing room {target_room_id}"),
-                )
-            })?;
-            let delivery = Delivery {
-                message_id: message.id.clone(),
-                target_room_id: target_room.id,
-                status: DeliveryStatus::Pending,
-                native_id: None,
-                error: None,
-                skip_reason: None,
-            };
-            self.repo.insert_delivery(delivery);
-        }
-
-        Ok(IngestOutcome::Accepted {
-            message_id: message.id,
-        })
+        Ok(IngestOutcome::Accepted { message_id })
     }
 
     /// 生成一条 CCB 自己的新消息（如指令的工具返回值）并投递：
@@ -689,9 +666,20 @@ impl<R: Repository> Bridge<R> {
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot =
             self.ensure_sender_snapshot(&room.id, &SenderId::new(speaker.clone()))?;
-        let reply_to_message_ids = reply_to.iter().cloned().collect();
+        let mut reply_to_message_ids: Vec<MessageId> = Vec::new();
+        if let Some(reply_to) = reply_to
+            && !reply_to_message_ids.contains(&reply_to)
+        {
+            reply_to_message_ids.push(reply_to);
+        }
+        for target in self.canonical_quote_targets(&content) {
+            if !reply_to_message_ids.contains(&target) {
+                reply_to_message_ids.push(target);
+            }
+        }
+        let reply_to = reply_to_message_ids.first().cloned();
         let message = Message {
-            id: message_id,
+            id: message_id.clone(),
             origin_room_id: room.id.clone(),
             speaker,
             content,
@@ -702,42 +690,47 @@ impl<R: Repository> Bridge<R> {
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
         };
-        self.repo
-            .insert_message(message.clone())
-            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
 
         let origin_memberships = self.repo.memberships_for_room(&room.id);
         let plan = plan_reply_broadcast(&room.id, &origin_memberships, |merged| {
             self.repo.rooms_in_merged_room(merged)
         });
+        let deliveries = self.build_deliveries(&message_id, plan.target_rooms)?;
+        self.repo
+            .commit_new_message(message, &plan.projection_merged_rooms, deliveries)
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
 
-        for merged_room_id in &plan.projection_merged_rooms {
-            self.repo
-                .append_projection(merged_room_id.clone(), message.id.clone());
-        }
-
-        for target_room_id in &plan.target_rooms {
-            let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::TargetNotFound,
-                    format!("membership points to missing room {target_room_id}"),
-                )
-            })?;
-            let delivery = Delivery {
-                message_id: message.id.clone(),
-                target_room_id: target_room.id,
-                status: DeliveryStatus::Pending,
-                native_id: None,
-                error: None,
-                skip_reason: None,
-            };
-            self.repo.insert_delivery(delivery);
-        }
-
-        Ok(message.id)
+        Ok(message_id)
     }
 
-    fn create_generated_message(
+    /// 把生成内容中的 canonical `quote.message_id` 提取为回复关系；
+    /// 只记录确实存在于 CCB 消息库中的目标，保持出现顺序并去重。
+    fn canonical_quote_targets(&self, content: &Value) -> Vec<MessageId> {
+        let mut targets = Vec::new();
+        let Some(segments) = content.get("segments").and_then(Value::as_array) else {
+            return targets;
+        };
+        for segment in segments {
+            if !is_quote_segment(segment) {
+                continue;
+            }
+            let Some(raw) = segment
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let id = MessageId::new(raw);
+            if !targets.contains(&id) && self.repo.get_message(&id).is_some() {
+                targets.push(id);
+            }
+        }
+        targets
+    }
+
+    fn build_generated_message(
         &mut self,
         origin_room_id: &RoomId,
         speaker: String,
@@ -753,29 +746,28 @@ impl<R: Repository> Bridge<R> {
         let room_snapshot = self.ensure_room_snapshot(origin_room_id)?;
         let sender_snapshot =
             self.ensure_sender_snapshot(origin_room_id, &SenderId::new(speaker.clone()))?;
-        let message = Message {
+        let reply_to_message_ids = self.canonical_quote_targets(&content);
+        let reply_to = reply_to_message_ids.first().cloned();
+        Ok(Message {
             id: message_id,
             origin_room_id: origin_room_id.clone(),
             speaker,
             content,
-            reply_to: None,
-            reply_to_message_ids: Vec::new(),
+            reply_to,
+            reply_to_message_ids,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
-        };
-        self.repo
-            .insert_message(message.clone())
-            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
-        Ok(message)
+        })
     }
 
-    fn enqueue_deliveries(
-        &mut self,
-        message: &Message,
+    fn build_deliveries(
+        &self,
+        message_id: &MessageId,
         target_rooms: impl IntoIterator<Item = RoomId>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Vec<Delivery>, CoreError> {
+        let mut deliveries = Vec::new();
         for target_room_id in target_rooms {
             let target_room = self.repo.get_room(&target_room_id).ok_or_else(|| {
                 CoreError::new(
@@ -783,17 +775,16 @@ impl<R: Repository> Bridge<R> {
                     format!("unknown room {target_room_id}"),
                 )
             })?;
-            let delivery = Delivery {
-                message_id: message.id.clone(),
+            deliveries.push(Delivery {
+                message_id: message_id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
                 native_id: None,
                 error: None,
                 skip_reason: None,
-            };
-            self.repo.insert_delivery(delivery);
+            });
         }
-        Ok(())
+        Ok(deliveries)
     }
 
     /// `ccb:send`：以源房间身份正常发言，按源房间所属 MergedRoom 投影并广播。
@@ -804,17 +795,17 @@ impl<R: Repository> Bridge<R> {
         speaker: impl Into<String>,
         content: Value,
     ) -> Result<MessageId, CoreError> {
-        let message = self.create_generated_message(origin_room_id, speaker.into(), content)?;
+        let message = self.build_generated_message(origin_room_id, speaker.into(), content)?;
         let origin_memberships = self.repo.memberships_for_room(origin_room_id);
         let plan = plan_broadcast(origin_room_id, &origin_memberships, |merged| {
             self.repo.rooms_in_merged_room(merged)
         });
-        for merged_room_id in &plan.projection_merged_rooms {
-            self.repo
-                .append_projection(merged_room_id.clone(), message.id.clone());
-        }
-        self.enqueue_deliveries(&message, plan.target_rooms)?;
-        Ok(message.id)
+        let deliveries = self.build_deliveries(&message.id, plan.target_rooms)?;
+        let message_id = message.id.clone();
+        self.repo
+            .commit_new_message(message, &plan.projection_merged_rooms, deliveries)
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+        Ok(message_id)
     }
 
     /// 底层单房间定向投递（不写投影），仅供 `ccb:dispatch` 等特殊工具使用；
@@ -826,15 +817,14 @@ impl<R: Repository> Bridge<R> {
         speaker: impl Into<String>,
         content: Value,
     ) -> Result<MessageId, CoreError> {
-        let message = self.create_generated_message(source_room_id, speaker.into(), content)?;
-        let target_room = self.repo.get_room(target_room_id).ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::TargetNotFound,
-                format!("unknown room {target_room_id}"),
-            )
-        })?;
-        self.enqueue_deliveries(&message, std::iter::once(target_room.id))?;
-        Ok(message.id)
+        let message = self.build_generated_message(source_room_id, speaker.into(), content)?;
+        let deliveries =
+            self.build_deliveries(&message.id, std::iter::once(target_room_id.clone()))?;
+        let message_id = message.id.clone();
+        self.repo
+            .commit_new_message(message, &BTreeSet::new(), deliveries)
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+        Ok(message_id)
     }
 
     /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
