@@ -73,6 +73,7 @@ fn populate<R: Repository>(repo: &mut R) {
         speaker: "alice".into(),
         content: json!({"text": "beta 100% ' OR 1=1 --"}),
         reply_to: Some(MessageId::new("m1")),
+        reply_to_message_ids: vec![MessageId::new("m1")],
         origin_bridge_id: Some("bridge-1".into()),
         native_message_id: None,
         origin_room_snapshot_id: None,

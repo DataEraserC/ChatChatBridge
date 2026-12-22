@@ -66,6 +66,7 @@ fn adapter_wire_messages_round_trip() {
             native_message_id: "native-1".into(),
             content: json!({"text": "hi"}),
             reply_to_native_id: None,
+            additional_reply_to_native_ids: Vec::new(),
             origin_bridge_id: None,
             sender_profile: None,
         },

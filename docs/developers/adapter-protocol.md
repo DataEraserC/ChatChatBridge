@@ -78,6 +78,7 @@
   "native_message_id": "<platform-message-id>",
   "content": {"text": "你好", "segments": [{"type": "text", "text": "你好"}]},
   "reply_to_native_id": null,
+  "additional_reply_to_native_ids": [],
   "origin_bridge_id": null,
   "sender_profile": {"name": "昵称", "avatar": null}
 }
@@ -89,7 +90,7 @@
 - `Duplicate { message_id }`
 - `IgnoredEcho`（适配器回显桥自己的投递时必须得到该结果，不产生新消息）
 
-`reply_to_native_id` 填写本房间内的平台原生消息 ID（例如 QQ 的 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。网关会同时在房间入站消息和目标房间历史投递里查这个 ID，把回复关系落到 canonical `Message.reply_to`；生成投递时再按目标房间解析成目标平台原生 ID。
+`reply_to_native_id` 填写本房间内的平台原生消息 ID（例如 QQ 的 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。平台支持一条消息同时回复多条时，把第一目标继续放在 `reply_to_native_id`，其余按顺序放入可选的 `additional_reply_to_native_ids`；`InboundEnvelope::reply_to_native_ids()` 会合并、去空并去重，旧适配器只填 `reply_to_native_id` 仍完全兼容。网关会同时在房间入站消息和目标房间历史投递里查这些 ID，把回复关系落到 canonical `Message.reply_to`（第一目标）和 `Message.reply_to_message_ids`（完整列表）；生成投递时再按目标房间逐个解析成目标平台原生 ID。
 
 ## 4. 投递请求
 
@@ -111,7 +112,7 @@
 ```
 
 - 来源归属文本使用 `ccb_proto::port::attribution_text(&request)`；适配器先发送独立归属消息，再发送正文/附件。
-- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。支持原生引用的适配器只用 `message_id`（如 OneBot 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 渲染引用块；适配器禁止自行猜测其他平台 ID。入站扩展上报 `reply_to_native_id`；Agent/插件生成内容里的 `quote.message_id` 使用 canonical MessageId，由网关解析为各目标房间原生 ID。
+- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。一条消息可以按顺序携带多个 `quote` 段（对应多个引用目标）。支持原生引用的适配器只用 `message_id`（如 OneBot 把每个 `quote` 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 逐个渲染引用块；适配器禁止自行猜测其他平台 ID。入站扩展上报 `reply_to_native_id` 与 `additional_reply_to_native_ids`；Agent/插件生成内容里的 `quote.message_id` 使用 canonical MessageId，由网关解析为各目标房间原生 ID。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
 - 投递结果 `DeliverOutcome`：
   - `{"status":"sent","native_id":"..."}`

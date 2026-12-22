@@ -557,6 +557,40 @@ fn room_and_message_accept_legacy_json_without_profile_fields() {
     .unwrap();
     assert_eq!(message.origin_room_snapshot_id, None);
     assert_eq!(message.sender_snapshot_id, None);
+    assert!(message.reply_targets().is_empty());
+    let legacy_reply: Message = serde_json::from_value(json!({
+        "id": "m2",
+        "origin_room_id": "qq:1",
+        "speaker": "u1",
+        "content": {"text": "hi"},
+        "reply_to": "m0",
+        "origin_bridge_id": null,
+        "native_message_id": null
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_reply.reply_targets(),
+        vec![&MessageId::new("m0")],
+        "legacy single reply_to should populate reply_targets"
+    );
+    let multi_reply: Message = serde_json::from_value(json!({
+        "id": "m3",
+        "origin_room_id": "qq:1",
+        "speaker": "u1",
+        "content": {"text": "hi"},
+        "reply_to": "m0",
+        "reply_to_message_ids": ["m0", "m1"],
+        "origin_bridge_id": null,
+        "native_message_id": null
+    }))
+    .unwrap();
+    assert_eq!(
+        multi_reply.reply_targets(),
+        vec![&MessageId::new("m0"), &MessageId::new("m1")]
+    );
+    let serialized = serde_json::to_value(&multi_reply).unwrap();
+    assert_eq!(serialized["reply_to"], "m0");
+    assert_eq!(serialized["reply_to_message_ids"], json!(["m0", "m1"]));
 
     let with_profile = Room {
         name: Some("Room One".into()),
@@ -607,10 +641,24 @@ fn room_and_message_accept_legacy_json_without_profile_fields() {
         "sender_id": "u1",
         "native_message_id": "n1",
         "content": {"text": "hi"},
-        "reply_to_native_id": null
+        "reply_to_native_id": "n0"
     }))
     .unwrap();
     assert_eq!(envelope.sender_profile, None);
+    assert_eq!(envelope.reply_to_native_ids(), vec!["n0"]);
+    assert!(envelope.additional_reply_to_native_ids.is_empty());
+    let serialized = serde_json::to_value(&envelope).unwrap();
+    assert!(serialized.get("additional_reply_to_native_ids").is_none());
+    let multi: ccb_proto::port::InboundEnvelope = serde_json::from_value(json!({
+        "room_id": "qq:1",
+        "sender_id": "u1",
+        "native_message_id": "n1",
+        "content": {"text": "hi"},
+        "reply_to_native_id": "n0",
+        "additional_reply_to_native_ids": ["n1", "n0", " "]
+    }))
+    .unwrap();
+    assert_eq!(multi.reply_to_native_ids(), vec!["n0", "n1"]);
     let request: DeliverRequest = serde_json::from_value(json!({
         "message_id": "m1",
         "target_room_id": "qq:2",

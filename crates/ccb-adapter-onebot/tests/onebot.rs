@@ -214,6 +214,7 @@ fn parse_group_and_private_events() {
     assert_eq!(parsed.envelope.sender_id.as_str(), "42");
     assert_eq!(parsed.envelope.native_message_id, "1001");
     assert_eq!(parsed.envelope.reply_to_native_id.as_deref(), Some("999"));
+    assert!(parsed.envelope.additional_reply_to_native_ids.is_empty());
     assert_eq!(parsed.envelope.content["text"], " /status hi");
     assert_eq!(parsed.envelope.content["segments"][1]["type"], "at");
     assert_eq!(
@@ -277,12 +278,53 @@ fn parse_group_and_private_events() {
 }
 
 #[test]
+fn parse_event_collects_multiple_reply_targets_in_order() {
+    let event = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 12345,
+        "user_id": 42,
+        "self_id": 999,
+        "message_id": 1004,
+        "sender": {"nickname": "Alice"},
+        "message": [
+            {"type": "reply", "data": {"id": "101"}},
+            {"type": "text", "data": {"text": "回复两条"}},
+            {"type": "reply", "data": {"id": "102"}},
+            {"type": "reply", "data": {"id": "101"}},
+            {"type": "reply", "data": {"id": " "}}
+        ]
+    });
+    let parsed = parse_event(&event, "qq").unwrap().unwrap();
+    assert_eq!(parsed.envelope.reply_to_native_id.as_deref(), Some("101"));
+    assert_eq!(
+        parsed.envelope.additional_reply_to_native_ids,
+        vec!["102".to_string()]
+    );
+    assert_eq!(parsed.envelope.reply_to_native_ids(), vec!["101", "102"]);
+    let quotes = parsed.envelope.content["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|segment| segment["type"] == "quote")
+        .collect::<Vec<_>>();
+    assert_eq!(quotes.len(), 3);
+    assert_eq!(
+        quotes
+            .iter()
+            .map(|segment| segment["message_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["101", "102", "101"]
+    );
+}
+
+#[test]
 fn content_conversion_roundtrip() {
     let (content, reply) = content_from_onebot(&json!([
         {"type": "text", "data": {"text": "a"}},
         {"type": "image", "data": {"url": "http://x/y.png"}}
     ]));
-    assert_eq!(reply, None);
+    assert!(reply.is_empty());
     let converted = content_to_onebot(&content).unwrap();
     assert_eq!(
         converted.segments[0],

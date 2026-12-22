@@ -43,7 +43,10 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
         .get("message")
         .or_else(|| event.get("raw_message"))
         .unwrap_or(&Value::Null);
-    let (content, reply_to_native_id) = content_from_onebot(message);
+    let (content, reply_to_native_ids) = content_from_onebot(message);
+    let mut reply_ids = reply_to_native_ids.into_iter();
+    let reply_to_native_id = reply_ids.next();
+    let additional_reply_to_native_ids = reply_ids.collect();
     let sender_profile = sender_profile_from_event(event, message_type);
     Ok(Some(ParsedMessage {
         envelope: InboundEnvelope {
@@ -52,6 +55,7 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
             native_message_id,
             content,
             reply_to_native_id,
+            additional_reply_to_native_ids,
             origin_bridge_id: None,
             sender_profile,
         },
@@ -93,7 +97,7 @@ fn id_string(value: Option<&Value>) -> String {
 }
 
 /// OneBot 消息（段数组或 CQ 串）→ canonical `{text, segments}`。
-pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
+pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
     let items: Vec<Value> = match message {
         Value::Array(items) => items.clone(),
         Value::String(text) => parse_cq(text),
@@ -101,7 +105,7 @@ pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
     };
     let mut text = String::new();
     let mut segments = Vec::new();
-    let mut reply_to = None;
+    let mut reply_ids: Vec<String> = Vec::new();
     for item in items {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let data = item.get("data").cloned().unwrap_or(Value::Null);
@@ -125,8 +129,12 @@ pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
             }
             "reply" => {
                 let id = field("id");
-                if reply_to.is_none() && !id.is_empty() {
-                    reply_to = Some(id.clone());
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if !reply_ids.iter().any(|existing| existing == id) {
+                    reply_ids.push(id.to_string());
                 }
                 segments.push(json!({"type": "quote", "message_id": id}));
             }
@@ -191,7 +199,7 @@ pub fn content_from_onebot(message: &Value) -> (Value, Option<String>) {
             }
         }
     }
-    (json!({"text": text, "segments": segments}), reply_to)
+    (json!({"text": text, "segments": segments}), reply_ids)
 }
 
 fn parse_cq(text: &str) -> Vec<Value> {

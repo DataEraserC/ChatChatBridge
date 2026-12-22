@@ -28,7 +28,7 @@ flowchart LR
 
 - **Room**：一个平台房间或 Agent 虚拟房间，带 `adapter_id` 与房间 ID（如 `qq:group/<group-id>`、`discord:channel/<channel-id>`、`agent:<name>/<room>`）。
 - **MergedRoom**：广播域，成员可混合平台房间与 Agent 房间。Agent 的 `ccb:send` 以调用者源房间所属的全部 MergedRoom 投影到集合历史并广播到成员房间并集（排除源房间自身）。
-- **Message**：规范入站/投影消息，含 `message_id`、来源房间、发送者、规范 `content`、可选 `native_message_id`/`reply_to`。
+- **Message**：规范入站/投影消息，含 `message_id`、来源房间、发送者、规范 `content`、可选 `native_message_id`/`reply_to`（第一引用目标）与 `reply_to_message_ids`（完整引用目标列表，旧数据缺省时按 `reply_to` 单值兼容）。
 - **Delivery**：一次消息到目标房间的投递记录，状态机包含 `pending`、`sent`、`failed`、`unknown`、`skipped`。
 - **Action**：Agent/指令提交的动作，经过权限判定、审批（若需要）后由工具执行器执行。
 - **SenderRef**：`(room_id, sender_id)` 发送者引用；用于工具绑定、管理员配置和 MCP 身份校验。
@@ -50,7 +50,7 @@ sequenceDiagram
     P-->>G: Sent(native_id)
 ```
 
-1. 适配器将平台事件标准化为 `InboundEnvelope`（`room_id`、`sender_id`、`native_message_id`、`content`、可选 `reply_to_native_id`、`origin_bridge_id`、`sender_profile`），通过 `ingest` 发给网关。
+1. 适配器将平台事件标准化为 `InboundEnvelope`（`room_id`、`sender_id`、`native_message_id`、`content`、可选 `reply_to_native_id` 与 `additional_reply_to_native_ids`、`origin_bridge_id`、`sender_profile`），通过 `ingest` 发给网关。
 2. 网关去重并保存消息与投影，返回 `Accepted` / `Duplicate` / `IgnoredEcho`（适配器回显桥自己的投递应得到 `IgnoredEcho`）。
 3. 网关按 MergedRoom 广播生成 outbox `DeliverRequest`，通过 `deliver` 发给目标适配器。
 4. 适配器渲染规范内容并返回 `DeliverOutcome`：`Sent { native_id }`、`Failed { error, retryable }`、`Unknown { error? }` 或 `Skipped { reason }`。
@@ -65,7 +65,7 @@ sequenceDiagram
 [房间名(room_id)/发送者名(sender_id)]@M1,M2
 ```
 
-名称缺失时该侧只显示 `(完整 ID)`；一次投递共同属于多个 MergedRoom 时追加按 ID 排序的 `@M1,M2`，不超过一个时不显示。归属发送失败时不再发送正文/附件。平台展差异只在适配器内部处理（Discord 用 spoiler 遮罩并合并正文/附件；OneBot 拆为归属、正文、逐文件上传）。
+名称缺失时该侧只显示 `(完整 ID)`；一次投递共同属于多个 MergedRoom 时追加按 ID 排序的 `@M1,M2`，不超过一个时不显示。归属发送失败时不再发送正文/附件。平台展示差异只在适配器内部处理（Discord 用 spoiler 遮罩并合并正文/附件；OneBot 拆为归属、正文、逐文件上传）。
 
 ## 4. 规范内容模型
 
@@ -73,7 +73,7 @@ sequenceDiagram
 
 - 纯字符串等价于纯文本；对象形态为 `{"text": "<纯文本摘要>", "segments": [...]}`，`text` 用于查询和纯文本消费者，`segments` 保持原顺序与结构语义。
 - 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`，可选 `sender`/`text` 展示摘要）、`image`（`url` + 可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一 + 可选 `name`/`mime`/`size`）、`opaque`（`platform` + `payload`）。
-- 跨平台引用解析完全由 core 负责：入站适配器只上报本平台原生 `reply_to_native_id`；core 先在该房间的入站消息或历史投递中查到被回复的 canonical `Message`，投递时再按目标房间解析出目标平台的原生消息 ID，写入 `DeliverRequest.content` 的 `quote` 段（同时附带中性的 `sender`/`text` 摘要）。Agent/插件生成的消息若在 `segments` 里显式写入 `quote` 段，`message_id` 按 canonical MessageId 处理并在每次投递时解析。目标平台无法解析时移除源平台的 `quote` 段，绝不把来源平台 ID 或 canonical ID 透传给其他适配器；适配器不需要知道来源平台，也不需要适配器间通信。
+- 跨平台引用解析完全由 core 负责：入站适配器通过 `reply_to_native_id`（第一目标）与可选 `additional_reply_to_native_ids`（额外目标）上报本平台原生消息 ID，`InboundEnvelope::reply_to_native_ids()` 统一合并、去空、按顺序去重。core 先在当前房间的入站消息或历史投递中逐个查到被回复的 canonical `Message`，按解析顺序去重后写入 `Message.reply_to`（第一目标）与 `Message.reply_to_message_ids`（完整列表）；旧适配器和旧消息只填 `reply_to_native_id`/`reply_to` 时行为不变。投递时再为每个引用目标按目标房间解析出目标平台的原生消息 ID，写入 `DeliverRequest.content` 中一个或多个 `quote` 段（保持顺序并附带中性的 `sender`/`text` 摘要）。Agent/插件生成的消息若在 `segments` 里显式写入 `quote` 段，`message_id` 按 canonical MessageId 处理并在每次投递时解析。目标平台无法解析的引用会被移除，绝不把来源平台 ID 或 canonical ID 透传给其他适配器；适配器不需要知道来源平台，也不需要适配器间通信。
 - 顶层对象只接受 `text` / `segments`，未知顶层字段（例如旧误用的 `files`）解析失败；`ccb:send` 在调用时校验内容。
 - 文件契约：`file.url` 必须是 http(s)；`file.path` 必须是适配器本机可读的绝对路径；消费适配器必须自行读取/下载并上传为附件，不能把路径当文本发送。
 - 图片契约：`image.url` 是投递时任意 CCB 适配器可直接 GET 的 http(s) 地址（可用来源平台短期签名 URL）。消费适配器自己下载再上传，不假设目标服务器能抓取来源 URL；平台私有引用（如 QQ `base64://`）保留为 `opaque` 占位。
@@ -84,8 +84,8 @@ sequenceDiagram
 
 | 适配器 | 入站 | 出站 |
 | --- | --- | --- |
-| OneBot | `text`/`at`/`reply`→`quote`/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文（纯文字/提及/回复引用，不含归属、不混文件）；`quote` 映射为 OneBot `reply` 段放在正文消息里；`file` 逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位 |
-| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件；`message_reference/message_id` 上报为 `reply_to_native_id` | 独立归属 spoiler 消息；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个）；`quote` 在正文中以引用块（`> 发送者: 摘要`）呈现（Webhook 不支持原生 `message_reference`）；图片失败回落 embeds，文件失败回落链接/占位 |
+| OneBot | `text`/`at`/多个 `reply`→`quote`（按顺序去重上报回复目标）/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文（纯文字/提及/多个回复引用，不含归属、不混文件）；每个 `quote` 映射为正文消息里的 OneBot `reply` 段；`file` 逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位 |
+| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件；`message_reference/message_id` 上报为 `reply_to_native_id`（平台单条消息仅有一个原生回复目标） | 独立归属 spoiler 消息；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个）；每个 `quote` 在正文中渲染为引用块（`> 发送者: 摘要`）；Discord 原生消息本身支持 `message_reference` 回复，但官方适配器出站走 Webhook Execute，该接口不支持该字段，因此当前用引用块；未来若切换到支持原生回复的发送通路，可直接复用已解析的 `quote.message_id`；图片失败回落 embeds，文件失败回落链接/占位 |
 | ACP Agent | — | `render_text` 作为 prompt 正文；图片 `[图片: url]`；文件 `[文件: 名称 来源]` |
 
 ## 5. 头像与房间资料

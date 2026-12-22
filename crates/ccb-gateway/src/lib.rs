@@ -2324,6 +2324,7 @@ rooms = ["P1", "P2"]
                 native_message_id: "n1".into(),
                 content: json!({"text": "hello via mcp"}),
                 reply_to_native_id: None,
+                additional_reply_to_native_ids: Vec::new(),
                 origin_bridge_id: None,
                 sender_profile: None,
             })

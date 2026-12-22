@@ -773,6 +773,7 @@ impl Inbound {
                 .pointer("/message_reference/message_id")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            additional_reply_to_native_ids: Vec::new(),
             origin_bridge_id: None,
             sender_profile: Some(SenderProfile {
                 nickname: display_name,

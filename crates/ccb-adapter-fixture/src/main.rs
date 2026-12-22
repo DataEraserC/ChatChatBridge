@@ -259,6 +259,7 @@ fn run() -> Result<(), String> {
                         native_message_id: format!("fixture-native-{index}").into(),
                         content: json!({"text": args.text}),
                         reply_to_native_id: None,
+                        additional_reply_to_native_ids: Vec::new(),
                         origin_bridge_id: None,
                         sender_profile: sender_profile.clone(),
                     },

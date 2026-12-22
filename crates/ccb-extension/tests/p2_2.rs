@@ -38,6 +38,7 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
         native_message_id: native_id.into(),
         content: json!({"text": text}),
         reply_to_native_id: None,
+        additional_reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -380,6 +381,7 @@ fn command_engine_registration_and_failure() {
         speaker: "u1".into(),
         content: json!({"text": "/boom"}),
         reply_to: None,
+        reply_to_message_ids: Vec::new(),
         origin_bridge_id: None,
         native_message_id: None,
         origin_room_snapshot_id: None,

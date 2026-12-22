@@ -58,6 +58,7 @@ fn inbound_envelope_and_outcomes_round_trip() {
         native_message_id: "n-1".into(),
         content: json!({"text": "hi"}),
         reply_to_native_id: Some("n-0".into()),
+        additional_reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     };
@@ -158,6 +159,7 @@ fn ports_are_usable_by_fake_implementations() {
             native_message_id: "n-1".into(),
             content: json!({"text": "hi"}),
             reply_to_native_id: None,
+            additional_reply_to_native_ids: Vec::new(),
             origin_bridge_id: None,
             sender_profile: None,
         })
@@ -171,6 +173,7 @@ fn ports_are_usable_by_fake_implementations() {
             native_message_id: "n-2".into(),
             content: json!({"text": "relayed"}),
             reply_to_native_id: None,
+            additional_reply_to_native_ids: Vec::new(),
             origin_bridge_id: Some("self".into()),
             sender_profile: None,
         })

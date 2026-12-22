@@ -25,6 +25,7 @@ fn envelope(
         native_message_id: native_message_id.into(),
         content,
         reply_to_native_id: reply_to_native_id.map(str::to_string),
+        additional_reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }

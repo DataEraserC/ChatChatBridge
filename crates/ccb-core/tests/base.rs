@@ -29,6 +29,7 @@ fn envelope(room_id: &str, native_id: &str, text: &str) -> InboundEnvelope {
         native_message_id: native_id.into(),
         content: json!({"text": text}),
         reply_to_native_id: None,
+        additional_reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -1449,6 +1450,85 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         assert!(quote_segment(&request.content).is_none());
         assert_eq!(request.content["text"], "unknown quote");
     }
+}
+
+#[test]
+fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
+    let mut bridge = merged_three_rooms();
+    let first = accepted_id(bridge.ingest(envelope("P1", "qq-10", "first")).unwrap());
+    let second = accepted_id(bridge.ingest(envelope("P1", "qq-11", "second")).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let index = match request.target_room_id.as_str() {
+                "P2" => {
+                    if request.message_id == first {
+                        "10"
+                    } else {
+                        "11"
+                    }
+                }
+                "P3" => {
+                    if request.message_id == first {
+                        "10"
+                    } else {
+                        "11"
+                    }
+                }
+                other => panic!("unexpected target {other}"),
+            };
+            let prefix = if request.target_room_id.as_str() == "P2" {
+                "discord"
+            } else {
+                "agent"
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("{prefix}-{index}"),
+            })
+        })
+        .unwrap();
+
+    let mut reply = envelope("P3", "agent-reply-1", "reply to both");
+    reply.reply_to_native_id = Some("agent-10".into());
+    reply.additional_reply_to_native_ids =
+        vec!["agent-11".into(), "agent-10".into(), "missing".into()];
+    let reply_id = accepted_id(bridge.ingest(reply).unwrap());
+    let stored = bridge.repository().get_message(&reply_id).unwrap();
+    assert_eq!(stored.reply_to, Some(first.clone()));
+    assert_eq!(
+        stored.reply_to_message_ids,
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        stored.reply_targets(),
+        vec![&first, &second],
+        "full reply_targets should preserve order"
+    );
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("multi-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let quote_ids = |room: &str| -> Vec<String> {
+        let request = seen
+            .iter()
+            .find(|request| request.target_room_id == RoomId::new(room))
+            .unwrap();
+        request.content["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|segment| segment["type"] == "quote")
+            .map(|segment| segment["message_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(quote_ids("P1"), vec!["qq-10", "qq-11"]);
+    assert_eq!(quote_ids("P2"), vec!["discord-10", "discord-11"]);
 }
 
 #[test]

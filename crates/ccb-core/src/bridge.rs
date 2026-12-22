@@ -109,7 +109,7 @@ fn has_quote_segment(content: &Value) -> bool {
         .is_some_and(|segments| segments.iter().any(is_quote_segment))
 }
 
-fn replace_quote_segment(content: &Value, quote: Option<Value>) -> Value {
+fn replace_quote_segments(content: &Value, quotes: Vec<Value>) -> Value {
     let (text, mut segments) = match content {
         Value::String(text) => {
             let segments = if text.is_empty() {
@@ -134,8 +134,8 @@ fn replace_quote_segment(content: &Value, quote: Option<Value>) -> Value {
         }
         _ => return content.clone(),
     };
-    segments.retain(|segment| segment.get("type").and_then(Value::as_str) != Some("quote"));
-    if let Some(quote) = quote {
+    segments.retain(|segment| !is_quote_segment(segment));
+    for quote in quotes.into_iter().rev() {
         segments.insert(0, quote);
     }
     if segments.is_empty() {
@@ -467,17 +467,31 @@ impl<R: Repository> Bridge<R> {
             // 逐个解析成目标房间的原生 ID，无法解析的引用不向外透传。
             return self.rewrite_generated_quotes(&message.content, target_room_id);
         }
-        let Some(reply_to) = &message.reply_to else {
+        let reply_targets = message.reply_targets();
+        if reply_targets.is_empty() {
             if has_quote_segment(&message.content) {
-                return replace_quote_segment(&message.content, None);
+                return replace_quote_segments(&message.content, Vec::new());
             }
             return message.content.clone();
-        };
-        let quote = self
-            .repo
-            .get_message(reply_to)
-            .and_then(|referenced| self.quote_segment_for(&referenced, target_room_id));
-        replace_quote_segment(&message.content, quote)
+        }
+        let mut quotes: Vec<Value> = Vec::new();
+        for target in reply_targets {
+            let Some(quote) = self
+                .repo
+                .get_message(target)
+                .and_then(|referenced| self.quote_segment_for(&referenced, target_room_id))
+            else {
+                continue;
+            };
+            let native_id = quote.get("message_id").and_then(Value::as_str);
+            if !quotes
+                .iter()
+                .any(|existing| existing.get("message_id").and_then(Value::as_str) == native_id)
+            {
+                quotes.push(quote);
+            }
+        }
+        replace_quote_segments(&message.content, quotes)
     }
 
     fn rewrite_generated_quotes(&self, content: &Value, target_room_id: &RoomId) -> Value {
@@ -540,10 +554,15 @@ impl<R: Repository> Bridge<R> {
         }
 
         let message_id = self.allocate_message_id();
-        let reply_to = envelope
-            .reply_to_native_id
-            .as_deref()
-            .and_then(|native| self.resolve_reply_target(&room.id, native));
+        let mut reply_to_message_ids: Vec<MessageId> = Vec::new();
+        for native_id in envelope.reply_to_native_ids() {
+            if let Some(resolved) = self.resolve_reply_target(&room.id, native_id)
+                && !reply_to_message_ids.contains(&resolved)
+            {
+                reply_to_message_ids.push(resolved);
+            }
+        }
+        let reply_to = reply_to_message_ids.first().cloned();
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot = match envelope.sender_profile.clone() {
             Some(profile) => self.apply_sender_profile(&room.id, &envelope.sender_id, profile)?,
@@ -555,6 +574,7 @@ impl<R: Repository> Bridge<R> {
             speaker: envelope.sender_id.to_string(),
             content: envelope.content,
             reply_to,
+            reply_to_message_ids,
             origin_bridge_id: envelope.origin_bridge_id.clone(),
             native_message_id: Some(envelope.native_message_id),
             origin_room_snapshot_id: Some(room_snapshot.id),
@@ -619,12 +639,14 @@ impl<R: Repository> Bridge<R> {
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot =
             self.ensure_sender_snapshot(&room.id, &SenderId::new(speaker.clone()))?;
+        let reply_to_message_ids = reply_to.iter().cloned().collect();
         let message = Message {
             id: message_id,
             origin_room_id: room.id.clone(),
             speaker,
             content,
             reply_to,
+            reply_to_message_ids,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
@@ -687,6 +709,7 @@ impl<R: Repository> Bridge<R> {
             speaker,
             content,
             reply_to: None,
+            reply_to_message_ids: Vec::new(),
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
