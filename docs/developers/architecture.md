@@ -27,7 +27,7 @@ flowchart LR
 ## 2. 核心概念
 
 - **Room**：一个平台房间或 Agent 虚拟房间，带 `adapter_id` 与房间 ID（如 `qq:group/<group-id>`、`discord:channel/<channel-id>`、`agent:<name>/<room>`）。
-- **MergedRoom**：广播域，成员可混合平台房间与 Agent 房间。Agent 的 `ccb:send` 以调用者源房间所属的全部 MergedRoom 投影到集合历史并广播到成员房间并集（排除源房间自身）。
+- **MergedRoom**：广播域，成员可混合平台房间与 Agent 房间。Agent 的 `ccb:send` 以调用者源房间所属的全部 MergedRoom 投影到集合历史并广播到成员房间并集（排除源房间自身）；若生成的 canonical 内容匹配已注册指令（如 `/status ...`），宿主会在消息落库/投影/广播后按与人类入站指令相同的路径执行一次，并把工具回复作为公开消息投递到该广播域（包含源 Agent 虚拟房间）。教学展示不需要特殊消息类型：Agent 正常发送即可；未注册的 `/xxx` 只是普通消息。
 - **Message**：规范入站/投影消息，含 `message_id`、来源房间、发送者、规范 `content`、可选 `native_message_id`/`reply_to`（第一引用目标）与 `reply_to_message_ids`（完整引用目标列表，旧数据缺省时按 `reply_to` 单值兼容）。
 - **Delivery**：一次消息到目标房间的投递记录，状态机包含 `pending`、`sent`、`failed`、`unknown`、`skipped`。
 - **Action**：Agent/指令提交的动作，经过权限判定、审批（若需要）后由工具执行器执行。

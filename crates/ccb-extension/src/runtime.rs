@@ -1,6 +1,6 @@
 use crate::approval::{ApprovalHandle, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS};
 use crate::bus::{ActionBus, ActionResult};
-use crate::commands::{self, CommandEngine, CommandIngest};
+use crate::commands::{self, CommandEngine, CommandIngest, CommandOutcome};
 use crate::dispatch::{self, DispatchBook};
 use crate::query::{self, CCB_QUERY_MESSAGES};
 use crate::send::{
@@ -12,7 +12,7 @@ use ccb_core::error::CoreError;
 use ccb_core::repository::Repository;
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::error::ErrorCode;
-use ccb_proto::ids::{ActionId, ApprovalId, RequestId, TicketId};
+use ccb_proto::ids::{ActionId, ApprovalId, MessageId, RequestId, TicketId};
 use ccb_proto::permission::{ApprovalStatus, PermissionChars};
 use ccb_proto::port::InboundEnvelope;
 use ccb_proto::room::SenderRef;
@@ -36,6 +36,7 @@ pub struct Runtime<R: Repository> {
     bridge: Bridge<R>,
     bus: ActionBus,
     dispatches: DispatchBook,
+    command_engine: Option<CommandEngine>,
 }
 
 impl<R: Repository> Runtime<R> {
@@ -44,7 +45,13 @@ impl<R: Repository> Runtime<R> {
             bridge,
             bus,
             dispatches: DispatchBook::new(),
+            command_engine: None,
         }
+    }
+
+    /// 注入网关构建的指令引擎；注入后 `ccb:send` 生成的指令消息也会像入站消息一样匹配一次。
+    pub fn set_command_engine(&mut self, engine: CommandEngine) {
+        self.command_engine = Some(engine);
     }
 
     pub fn bridge(&self) -> &Bridge<R> {
@@ -86,7 +93,10 @@ impl<R: Repository> Runtime<R> {
     /// 执行已通过权限判定（或审批票据）的动作，不再重复判定外层工具。
     fn execute_authorized_tool(&mut self, action: &Action, now: Instant) -> ActionResult {
         match action.action_type.as_str() {
-            CCB_SEND => send::execute_send(&mut self.bridge, action),
+            CCB_SEND => {
+                let result = send::execute_send(&mut self.bridge, action);
+                self.apply_command_to_sent_message(result)
+            }
             CCB_DISPATCH => dispatch::execute_dispatch(
                 &mut self.bridge,
                 &mut self.bus,
@@ -269,13 +279,7 @@ impl<R: Repository> Runtime<R> {
         }
     }
 
-    /// 命令入站后，把审批拦截器放行的票据对应的原快照动作执行掉（不重问权限）。
-    pub fn ingest_with_commands(
-        &mut self,
-        engine: &CommandEngine,
-        envelope: InboundEnvelope,
-    ) -> Result<RuntimeCommandOutcome, CoreError> {
-        let command = commands::ingest_with_commands(&mut self.bridge, engine, envelope)?;
+    fn take_ready_executions(&mut self) -> Vec<ApprovedExecution> {
         let ready = self.bus.approvals().borrow_mut().take_ready();
         let now = Instant::now();
         let mut approved = Vec::with_capacity(ready.len());
@@ -287,6 +291,78 @@ impl<R: Repository> Runtime<R> {
                 result,
             });
         }
+        approved
+    }
+
+    fn apply_command_to_sent_message(&mut self, result: ActionResult) -> ActionResult {
+        let ActionResult::Succeeded { mut value } = result else {
+            return result;
+        };
+        let Some(message_id) = value
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(MessageId::new)
+        else {
+            return ActionResult::Succeeded { value };
+        };
+        let Some(engine) = self.command_engine.take() else {
+            return ActionResult::Succeeded { value };
+        };
+        let execution = match self.bridge.repository().get_message(&message_id) {
+            Some(message) => {
+                commands::execute_command_for_message(&mut self.bridge, &engine, &message)
+            }
+            None => Ok(None),
+        };
+        self.command_engine = Some(engine);
+        match execution {
+            Ok(Some(outcome)) => {
+                value["command"] = command_outcome_value(&outcome);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                value["command"] = json!({
+                    "status": "error",
+                    "code": format!("{:?}", error.code),
+                    "message": error.message
+                });
+            }
+        }
+        let approved = self.take_ready_executions();
+        if !approved.is_empty() {
+            value["approved_tickets"] = Value::Array(
+                approved
+                    .iter()
+                    .map(|item| Value::String(item.ticket_id.as_str().to_string()))
+                    .collect(),
+            );
+        }
+        ActionResult::Succeeded { value }
+    }
+
+    /// 入站消息走内部指令引擎；与 `ingest_with_commands` 语义一致，供网关直接调用。
+    pub fn ingest_inbound(
+        &mut self,
+        envelope: InboundEnvelope,
+    ) -> Result<RuntimeCommandOutcome, CoreError> {
+        let engine = self.command_engine.take().ok_or_else(|| {
+            CoreError::new(ErrorCode::Internal, "command engine is not configured")
+        })?;
+        let result = commands::ingest_with_commands(&mut self.bridge, &engine, envelope);
+        self.command_engine = Some(engine);
+        let command = result?;
+        let approved = self.take_ready_executions();
+        Ok(RuntimeCommandOutcome { command, approved })
+    }
+
+    /// 命令入站后，把审批拦截器放行的票据对应的原快照动作执行掉（不重问权限）。
+    pub fn ingest_with_commands(
+        &mut self,
+        engine: &CommandEngine,
+        envelope: InboundEnvelope,
+    ) -> Result<RuntimeCommandOutcome, CoreError> {
+        let command = commands::ingest_with_commands(&mut self.bridge, engine, envelope)?;
+        let approved = self.take_ready_executions();
         Ok(RuntimeCommandOutcome { command, approved })
     }
 }
@@ -299,6 +375,24 @@ struct SuInnerAction {
     target_id: String,
     #[serde(default)]
     args: Value,
+}
+
+fn command_outcome_value(outcome: &CommandOutcome) -> Value {
+    match outcome {
+        CommandOutcome::Replied {
+            command,
+            message_id,
+        } => json!({
+            "status": "replied",
+            "command": command,
+            "reply_message_id": message_id
+        }),
+        CommandOutcome::Failed { command, error } => json!({
+            "status": "failed",
+            "command": command,
+            "message": error.message
+        }),
+    }
 }
 
 fn approval_failed(code: ErrorCode, message: impl Into<String>) -> ActionResult {

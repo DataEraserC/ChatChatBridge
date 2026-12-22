@@ -215,7 +215,6 @@ impl PluginSlot {
 
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
-    engine: CommandEngine,
     external_adapters: BTreeMap<String, AdapterSlot>,
     plugins: BTreeMap<String, PluginSlot>,
     mcp_senders: HashMap<String, String>,
@@ -825,6 +824,7 @@ impl Gateway {
         let mut runtime = Runtime::new(bridge, bus);
 
         let engine = build_command_engine(&mut runtime, &plugins, &plugin_manifests)?;
+        runtime.set_command_engine(engine);
 
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
@@ -834,7 +834,6 @@ impl Gateway {
 
         Ok(Self {
             runtime,
-            engine,
             external_adapters,
             plugins,
             mcp_senders,
@@ -988,8 +987,7 @@ impl Gateway {
                         eprintln!(
                             "ccb-gateway: inbound adapter={adapter_id} room={log_room} sender={log_sender}"
                         );
-                        let result = match self.runtime.ingest_with_commands(&self.engine, envelope)
-                        {
+                        let result = match self.runtime.ingest_inbound(envelope) {
                             Ok(outcome) => {
                                 if let Some(CommandOutcome::Failed { command, error }) =
                                     &outcome.command.command

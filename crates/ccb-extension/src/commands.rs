@@ -142,6 +142,34 @@ impl CommandEngine {
     }
 }
 
+/// 对已入库的 canonical 消息匹配一次指令；匹配到则把回复作为公开消息投递到原广播域（含源房间）。
+/// 入站消息和 Agent 通过 `ccb:send` 等生成的指令消息共用此路径。
+pub fn execute_command_for_message<R: Repository>(
+    bridge: &mut Bridge<R>,
+    engine: &CommandEngine,
+    message: &Message,
+) -> Result<Option<CommandOutcome>, CoreError> {
+    let Some(execution) = engine.execute(message) else {
+        return Ok(None);
+    };
+    let command = match execution {
+        CommandExecution::Replied { command, reply } => {
+            let reply_id = bridge.publish_reply(
+                &message.origin_room_id,
+                reply.speaker,
+                reply.content,
+                Some(message.id.clone()),
+            )?;
+            CommandOutcome::Replied {
+                command,
+                message_id: reply_id,
+            }
+        }
+        CommandExecution::Failed { command, error } => CommandOutcome::Failed { command, error },
+    };
+    Ok(Some(command))
+}
+
 /// 入站管线：消息照常入库/广播（指令消息不吞），Accepted 后按 canonical 内容
 /// 匹配一次指令；有回复则作为公开 Message 投递到原广播域（含源房间）。
 pub fn ingest_with_commands<R: Repository>(
@@ -164,32 +192,6 @@ pub fn ingest_with_commands<R: Repository>(
         .repository()
         .get_message(&message_id)
         .ok_or_else(|| CoreError::new(ErrorCode::NotFound, "ingested message missing"))?;
-
-    let Some(execution) = engine.execute(&message) else {
-        return Ok(CommandIngest {
-            ingest,
-            command: None,
-        });
-    };
-
-    let command = match execution {
-        CommandExecution::Replied { command, reply } => {
-            let reply_id = bridge.publish_reply(
-                &message.origin_room_id,
-                reply.speaker,
-                reply.content,
-                Some(message.id.clone()),
-            )?;
-            CommandOutcome::Replied {
-                command,
-                message_id: reply_id,
-            }
-        }
-        CommandExecution::Failed { command, error } => CommandOutcome::Failed { command, error },
-    };
-
-    Ok(CommandIngest {
-        ingest,
-        command: Some(command),
-    })
+    let command = execute_command_for_message(bridge, engine, &message)?;
+    Ok(CommandIngest { ingest, command })
 }

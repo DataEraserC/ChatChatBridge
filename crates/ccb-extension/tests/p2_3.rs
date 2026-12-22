@@ -4,6 +4,7 @@ use ccb_core::memory::MemoryRepository;
 use ccb_core::repository::Repository;
 use ccb_extension::bootstrap::{FallbackMode, PermissionConfig, PermissionMode, StrictConfig};
 use ccb_extension::bus::{ActionBus, ActionResult};
+use ccb_extension::commands::{CommandContext, CommandEngine, CommandFn, CommandReply};
 use ccb_extension::dispatch::DEFAULT_RETRY_TTL_SECS;
 use ccb_extension::permission::{PermissionPlugin, PermissionService};
 use ccb_extension::registry::{ToolFn, ToolRegistry};
@@ -791,4 +792,106 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
             ..
         }
     ));
+}
+
+#[test]
+fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
+    let mut runtime = runtime_wide(
+        vec![room("agent:doubao/new-1", "acp"), room("P1", "a1")],
+        &["agent:doubao/new-1", "P1"],
+    );
+    let calls = Rc::new(Cell::new(0usize));
+    let mut engine = CommandEngine::new();
+    let counter = calls.clone();
+    engine
+        .register(
+            "status",
+            Box::new(CommandFn(move |ctx: &CommandContext<'_>| {
+                counter.set(counter.get() + 1);
+                Ok(CommandReply {
+                    speaker: "tool:status".into(),
+                    content: json!({
+                        "text": "all good",
+                        "args": ctx.command.raw_args,
+                        "from": ctx.message.id.as_str()
+                    }),
+                })
+            })),
+        )
+        .unwrap();
+    runtime.set_command_engine(engine);
+
+    let result = runtime.call_tool(action(
+        "act-send-command",
+        CCB_SEND,
+        "agent:doubao/new-1",
+        "doubao",
+        TargetKind::MergedRoom,
+        "M",
+        json!({"content": {"text": "/status now"}}),
+    ));
+    let value = succeeded_value(result);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(value["command"]["status"], "replied");
+    assert_eq!(value["command"]["command"], "status");
+    let instruction_id = MessageId::new(value["message_id"].as_str().unwrap());
+    let reply_id = MessageId::new(value["command"]["reply_message_id"].as_str().unwrap());
+
+    let instruction = runtime
+        .bridge()
+        .repository()
+        .get_message(&instruction_id)
+        .unwrap();
+    assert_eq!(
+        instruction.origin_room_id,
+        RoomId::new("agent:doubao/new-1")
+    );
+    assert_eq!(instruction.content, json!({"text": "/status now"}));
+    assert_eq!(
+        runtime
+            .bridge()
+            .repository()
+            .projections_for_message(&instruction_id)
+            .len(),
+        1
+    );
+    let instruction_targets: Vec<_> = runtime
+        .bridge()
+        .repository()
+        .all_deliveries()
+        .into_iter()
+        .filter(|d| d.message_id == instruction_id)
+        .map(|d| d.target_room_id)
+        .collect();
+    assert_eq!(instruction_targets, vec![RoomId::new("P1")]);
+
+    let reply = runtime
+        .bridge()
+        .repository()
+        .get_message(&reply_id)
+        .unwrap();
+    assert_eq!(reply.speaker, "tool:status");
+    assert_eq!(reply.reply_to, Some(instruction_id));
+    assert_eq!(
+        runtime
+            .bridge()
+            .repository()
+            .projections_for_message(&reply_id)
+            .len(),
+        1
+    );
+    let mut reply_targets: Vec<_> = runtime
+        .bridge()
+        .repository()
+        .all_deliveries()
+        .into_iter()
+        .filter(|d| d.message_id == reply_id)
+        .map(|d| d.target_room_id)
+        .collect();
+    reply_targets.sort();
+    assert_eq!(
+        reply_targets,
+        vec![RoomId::new("P1"), RoomId::new("agent:doubao/new-1")]
+    );
+    assert_eq!(calls.get(), 1);
 }

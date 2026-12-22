@@ -40,7 +40,7 @@
 ## 3. 指令拦截（`command`）
 
 - manifest 声明 `command` 能力并列出 `commands: [{pattern, handler, description?}]`。`pattern` 是精确指令名（不带 `/`、不含空白、不重复）；宿主把各插件指令注册进 `CommandEngine`，重复指令名会导致启动失败。
-- 收到形如 `/pattern args...` 的消息时，宿主发送 `invoke_command { request_id, invocation }`：
+- 收到形如 `/pattern args...` 的 canonical 消息时（包括人类入站消息和 Agent 通过 `ccb:send` 生成的消息，二者对已注册指令执行一次同一路径并公开回复），宿主发送 `invoke_command { request_id, invocation }`：
   - `invocation.handler`：manifest 中对应该 pattern 的 handler；
   - `invocation.command`：指令名；
   - `invocation.raw_args`：原始参数字符串；
