@@ -59,7 +59,9 @@ deliver_timeout_secs = 10
 | `sender_name` | 可选，发送者展示名；缺失时显示 `(sender_id)` |
 | `instructions` | 可选，附加到 ACP prompt 的自定义说明 |
 | `prompt_file` | 可选，运行时读取的 prompt 模板路径（例如 `deploy/agent-prompt.md`）；每次投递重新读取，修改文案无需重启 |
-| `wake_condition` | 可选，唤醒条件，例如 `{ contains_any = ["doubao", "豆包"] }`；不匹配的投递返回 `Skipped`，不创建会话、不调用 ACP，但消息仍保留在 MergedRoom 历史中 |
+| `wake_condition` | 可选，唤醒条件，例如 `{ contains_any = ["doubao", "豆包"] }`；命中关键词的投递唤醒 Agent。**回复本 Agent 发出的消息时，即使正文不含任何关键词也会直接唤醒**；其他不匹配的投递返回 `Skipped`，不创建会话、不调用 ACP，但消息仍保留在 MergedRoom 历史中 |
+
+投递给 Agent 的文本（`{{delivery}}` / 内置格式）会在消息处于回复关系时附加 `（回复上下文：发送者: 被回复消息摘要）`，其中发送者身份来自 canonical 引用关系，即使目标房间没有平台原生引用也会保留。多条引用目标按顺序展示。
 
 `prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
 
@@ -128,5 +130,5 @@ ACP 会话映射与选项保存在 `session_db_path` 的 `acp_agent_sessions` �
 - **启动失败：未找到 ACP Agent**：检查 `argv[0]` 与 PATH/cwd，确认 `ccb-mcp-stdio` 路径存在且可执行。
 - **模型没有切换**：确认不仅改了 `argv --model`，也对已有会话更新了 `config_options` 或通过控制 socket 执行 `set_config`；检查日志是否出现 `acp session config model=...`。
 - **会话 `broken`**：原会话无法 `session/load`；备份后删除该房间记录（或对应 SQLite 中该行）再投递以新建会话。
-- **Agent 不响应群消息**：检查房间 `wake_condition` 的关键词是否匹配消息文本、MergedRoom 是否包含 Agent 房间，以及 `prompt_timeout_secs` 是否足够长。
+- **Agent 不响应群消息**：检查房间 `wake_condition` 的关键词是否匹配消息文本，或是否直接回复了该 Agent 之前发送的消息；确认 MergedRoom 是否包含 Agent 房间，以及 `prompt_timeout_secs` 是否足够长。若回复的是其他发送者的消息且正文不含关键词，该投递按唤醒条件仍会被跳过。
 - **`permission = "allow"` 风险**：它只自动同意 Agent 内部工具确认；CCB 工具权限仍由 `bootstrap.toml` 决定。需要更保守时用 `session_mode` / `config_options` 限制 Agent 能力或设为 `reject`。

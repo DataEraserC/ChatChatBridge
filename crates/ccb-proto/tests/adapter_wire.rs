@@ -104,6 +104,7 @@ fn adapter_wire_messages_round_trip() {
             sender_name: Some("Alice".into()),
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         },
     };
     assert_eq!(roundtrip(&deliver), deliver);

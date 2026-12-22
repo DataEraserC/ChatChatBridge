@@ -389,6 +389,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             sender_name: Some("小明".into()),
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         },
     });
     let result = io.recv();
@@ -607,6 +608,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             sender_name: None,
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         },
     });
     match io.recv() {
@@ -644,6 +646,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             sender_name: None,
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         },
     });
     match io.recv() {
@@ -824,6 +827,7 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
                 sender_name: None,
                 sender_avatar: None,
                 merged_room_ids: Vec::new(),
+                reply_targets: Vec::new(),
             },
         });
     }
@@ -908,6 +912,7 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
             sender_name: None,
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         },
     });
     loop {

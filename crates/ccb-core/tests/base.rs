@@ -1414,6 +1414,10 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         .find(|request| request.target_room_id == RoomId::new("P1"))
         .unwrap();
     assert_eq!(quote_segment(&to_p1.content).unwrap()["message_id"], "qq-7");
+    assert_eq!(to_p1.reply_targets.len(), 1);
+    assert_eq!(to_p1.reply_targets[0].message_id, qq_message);
+    assert_eq!(to_p1.reply_targets[0].speaker, "u1");
+    assert_eq!(to_p1.reply_targets[0].text.as_deref(), Some("original"));
     let to_p2 = requests
         .iter()
         .find(|request| request.target_room_id == RoomId::new("P2"))
@@ -1529,6 +1533,71 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
     };
     assert_eq!(quote_ids("P1"), vec!["qq-10", "qq-11"]);
     assert_eq!(quote_ids("P2"), vec!["discord-10", "discord-11"]);
+}
+
+#[test]
+fn reply_to_agent_generated_message_carries_reply_target_metadata() {
+    let mut bridge = merged_three_rooms();
+    let agent_message = bridge
+        .send_from_room(
+            &RoomId::new("P3"),
+            "agent",
+            json!({"text": "agent original"}),
+        )
+        .unwrap();
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P1" => "qq-agent-1",
+                "P2" => "discord-agent-1",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let mut reply = envelope("P1", "qq-reply-1", "普通回复，不含关键词");
+    reply.reply_to_native_id = Some("qq-agent-1".into());
+    let reply_id = accepted_id(bridge.ingest(reply).unwrap());
+    let stored = bridge.repository().get_message(&reply_id).unwrap();
+    assert_eq!(stored.reply_to, Some(agent_message.clone()));
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("reply-sent-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let to_agent = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P3"))
+        .unwrap();
+    assert_eq!(to_agent.reply_targets.len(), 1);
+    assert_eq!(to_agent.reply_targets[0].message_id, agent_message);
+    assert_eq!(to_agent.reply_targets[0].speaker, "agent");
+    assert_eq!(
+        to_agent.reply_targets[0].text.as_deref(),
+        Some("agent original")
+    );
+    // 生成消息在自己的源房间没有平台原生消息 ID，因此对 Agent 房间不产生 quote 段，
+    // 但 reply_targets 仍然完整携带原发送者身份。
+    assert!(quote_segment(&to_agent.content).is_none());
+
+    let to_discord = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P2"))
+        .unwrap();
+    assert_eq!(to_discord.reply_targets[0].speaker, "agent");
+    assert_eq!(
+        quote_segment(&to_discord.content).unwrap()["message_id"],
+        "discord-agent-1"
+    );
 }
 
 #[test]

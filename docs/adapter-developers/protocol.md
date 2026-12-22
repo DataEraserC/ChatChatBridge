@@ -2,7 +2,7 @@
 
 本文档面向实现或维护 CCB 适配器的开发者。官方适配器（OneBot/Discord/ACP）也作为独立子进程运行该协议，不链接进 `ccb-gateway`。类型定义见 `crates/ccb-proto/src/adapter_wire.rs`、`port.rs`、`room.rs`、`profile.rs`、`content.rs`。
 
-- 协议版本：`ADAPTER_WIRE_VERSION = 5`
+- 协议版本：`ADAPTER_WIRE_VERSION = 6`
 - 传输：stdio 行分隔 JSON（每行一个完整 JSON 对象），stdout 仅用于协议消息；调试日志写 stderr
 - 启动后**第一条有效消息必须是 `register`**，之后双向收发
 
@@ -28,7 +28,7 @@ sequenceDiagram
 ```json
 {
   "type": "register",
-  "version": 5,
+  "version": 6,
   "adapter_id": "demo",
   "rooms": [
     {"id": "demo:room/<room-id>", "adapter_id": "demo", "capabilities": {}}
@@ -124,7 +124,15 @@ sequenceDiagram
   "origin_room_avatar": null,
   "sender_name": "Demo Agent",
   "sender_avatar": null,
-  "merged_room_ids": ["demo-room"]
+  "merged_room_ids": ["demo-room"],
+  "reply_targets": [
+    {
+      "message_id": "m-original",
+      "speaker": "agent",
+      "sender_name": "Demo Agent",
+      "text": "被回复消息的摘要"
+    }
+  ]
 }
 ```
 
@@ -132,6 +140,7 @@ sequenceDiagram
 
 - 来源归属与消息本体分离，统一使用 `ccb_proto::port::attribution_text(&request)` 生成归属文本；适配器先发送独立归属消息，再发送正文/附件，归属发送失败时不要再发送正文/附件。具体展示差异见 [规范内容与平台渲染](rendering.md)。
 - `content` 的 `quote` 段已经由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender`/`text` 是平台无关摘要。支持原生引用的适配器只使用 `message_id`；不支持原生引用的适配器用 `sender`/`text` 渲染为引用块。一个 `content` 可以按顺序包含多个 `quote` 段，适配器必须按顺序处理全部引用目标，禁止自行猜测其他平台 ID。
+- `reply_targets` 独立于 `content` 中的 `quote` 段，列出本条消息回复的 canonical 目标（按引用顺序去重）：`message_id` 是 canonical `MessageId`，`speaker` 是被回复消息的原发送者 canonical ID（与 `Message.speaker` 一致），可选 `sender_name`/`text` 是展示名与纯文本摘要。平台适配器渲染引用继续只使用 `quote` 段，不得把 canonical ID 透传到平台；需要识别“回复了原发送者”的消费者（如 ACP 适配器唤醒）读取 `speaker`。当目标房间无法解析原生引用（例如 ACP Agent 自己发出的生成消息在源房间没有平台原生消息 ID）时，`quote` 段可能缺席，但 `reply_targets` 仍会携带完整关系；字段为空时省略。
 - 所有 `image`/`file` 媒体必须由适配器自己下载/读取后上传，不能假设目标平台能直接抓取来源 URL；具体规则见 [规范内容与平台渲染](rendering.md)。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
 
@@ -186,6 +195,6 @@ stateDiagram-v2
 
 ## 7. 版本与兼容性
 
-- 当前版本号是 `ADAPTER_WIRE_VERSION = 5`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。
+- 当前版本号是 `ADAPTER_WIRE_VERSION = 6`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。版本 6 为 `DeliverRequest` 增加 `reply_targets`（`deny_unknown_fields` 下旧适配器无法忽略该字段，因此提升版本号；网关与适配器需一起更新）。
 - 协议新增可选字段时旧适配器/旧网关仍按缺省值工作；适配器应忽略未知的非关键展示字段，但不要依赖未文档化的内部字段。
 - 修改 `ccb-proto` 的适配器契约时必须同步更新本页、[规范内容与平台渲染](rendering.md)、[示例与测试](testing.md)，并更新受影响的网关与适配器测试。

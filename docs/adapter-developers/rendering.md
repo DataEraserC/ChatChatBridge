@@ -65,6 +65,7 @@ flowchart LR
 - 不支持原生引用的平台按顺序渲染引用块，例如 `> 发送者: 摘要`；摘要缺失时使用 `[引用消息 <message_id>]` 占位。注意像 Discord 平台本身支持原生 `message_reference` 回复，但官方适配器当前走 Webhook Execute，该接口不支持此字段，因此官方实现用引用块；其他适配器若有支持原生引用的发送通路，应直接复用 `quote.message_id`。
 - 多个 `quote` 不得合并丢失目标；若平台一条消息只能引用一个，适配器按平台能力选择拆分正文或全部以引用块呈现，但不得把多个目标拼成伪造的原生引用。
 - Agent/插件生成内容中的 `quote.message_id` 可能是 canonical MessageId；网关会在每次投递前按目标房间解析并替换，适配器不应再解析 canonical ID。
+- `DeliverRequest.reply_targets` 是与 `quote` 渲染独立的 canonical 引用元数据（`message_id`、`speaker`、可选 `sender_name`/`text`）：平台适配器不要把它渲染成平台消息或透传 canonical ID；需要识别“回复了原发送者”的消费者（如 ACP 唤醒“回复我”的消息）读取其中的 `speaker`。部分目标（例如 ACP Agent 自己发出的生成消息在其源房间没有平台原生 ID）可能没有对应 `quote` 段，但 `reply_targets` 仍完整存在。
 
 ## 4. 图片与文件
 

@@ -1564,6 +1564,7 @@ mod tests {
             sender_name: sender_name.map(str::to_string),
             sender_avatar: None,
             merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
         }
     }
 

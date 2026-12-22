@@ -161,6 +161,7 @@ fn request(message_id: &str, sender: &str, speaker: &str, avatar_hash: &str) -> 
             media_type: "image/png".into(),
         }])),
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     }
 }
 

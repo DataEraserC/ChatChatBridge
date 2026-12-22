@@ -4,7 +4,7 @@ use ccb_adapter_agent_acp::{
     SessionConfigOptionKind, SessionConfigValue, SharedAgentSessionStore, WakeCondition,
 };
 use ccb_proto::ids::{MessageId, RoomId};
-use ccb_proto::port::{DeliverOutcome, DeliverRequest};
+use ccb_proto::port::{DeliverOutcome, DeliverRequest, ReplyTarget};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -165,6 +165,7 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     assert_eq!(
         outcome,
@@ -226,6 +227,7 @@ fn wake_condition_skips_without_creating_session() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     match skipped {
         DeliverOutcome::Skipped { reason } => assert!(reason.contains("wake condition")),
@@ -250,6 +252,7 @@ fn wake_condition_skips_without_creating_session() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     assert_eq!(
         sent,
@@ -261,6 +264,37 @@ fn wake_condition_skips_without_creating_session() {
         .calls
         .recv_timeout(Duration::from_secs(10))
         .expect("matching delivery should reach agent");
+    assert_eq!(params["name"], "ccb:send");
+
+    // 回复本 Agent 的消息时，即使正文不含唤醒关键词也应唤醒。
+    let reply_sent = adapter.push(DeliverRequest {
+        message_id: MessageId::new("m-reply"),
+        target_room_id: RoomId::new("agent:doubao/room-1"),
+        origin_room_id: RoomId::new("qq:group/1"),
+        speaker: "u1".into(),
+        content: json!({"text": "这条只是普通回复"}),
+        origin_room_name: None,
+        origin_room_avatar: None,
+        sender_name: None,
+        sender_avatar: None,
+        merged_room_ids: Vec::new(),
+        reply_targets: vec![ReplyTarget {
+            message_id: MessageId::new("m-original"),
+            speaker: "doubao".into(),
+            sender_name: Some("豆包".into()),
+            text: Some("之前发出的消息".into()),
+        }],
+    });
+    assert_eq!(
+        reply_sent,
+        DeliverOutcome::Sent {
+            native_id: "m-reply".into()
+        }
+    );
+    let params = endpoint
+        .calls
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reply-to-agent delivery should reach agent");
     assert_eq!(params["name"], "ccb:send");
     adapter.shutdown();
     endpoint.stop();
@@ -458,6 +492,7 @@ fn collect_adapter_logs(
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut lines = Vec::new();
@@ -522,6 +557,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:fast:ask_always:false")
@@ -621,6 +657,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -642,6 +679,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:true")
@@ -693,6 +731,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:default")
@@ -743,6 +782,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -764,6 +804,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:false")
@@ -815,6 +856,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason auto-mode:default")
@@ -851,6 +893,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason auto-config:model")
@@ -892,6 +935,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason mode:plan")
@@ -913,6 +957,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let lines = collect_until(&rx, Duration::from_secs(10), |line| {
         line.contains("stopReason config:smart:ask_always:true")
@@ -1084,6 +1129,7 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_plan = false;
@@ -1126,6 +1172,7 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_reject = false;
@@ -1274,6 +1321,7 @@ fn background_session_load_failure_reports_delivery_update() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     });
     assert_eq!(
         outcome,

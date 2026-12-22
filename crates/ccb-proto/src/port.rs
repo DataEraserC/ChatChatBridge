@@ -62,6 +62,21 @@ pub struct PortError {
     pub retryable: bool,
 }
 
+/// 一条被回复消息的 canonical 摘要，供需要识别“回复了谁”的消费者使用。
+/// `message_id` 是 canonical `MessageId`，不是任何平台原生消息 ID。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyTarget {
+    pub message_id: MessageId,
+    /// 被回复消息的 canonical 发送者 ID（与 `Message.speaker` 一致）。
+    pub speaker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    /// 被回复消息的纯文本摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// CCB → 适配器的一次投递：规范内容与逻辑来源，展示由适配器自行决定。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +97,11 @@ pub struct DeliverRequest {
     /// 这次投递同时属于的 MergedRoom（来源与目标的共同成员资格，按 ID 排序）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged_room_ids: Vec<MergedRoomId>,
+    /// 本条消息回复的 canonical 目标（按引用顺序去重）。
+    /// `content` 中的 `quote` 段用于平台展示；本字段独立携带原发送者身份，
+    /// 用于唤醒/识别被回复者，不代表平台原生消息 ID。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_targets: Vec<ReplyTarget>,
 }
 
 /// 投递来源归属文本：`[房间名(id)/发送者名(id)]@M1,M2`（不含尾随空格）。

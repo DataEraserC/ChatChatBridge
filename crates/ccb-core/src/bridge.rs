@@ -8,7 +8,9 @@ use ccb_proto::ids::{
     AdapterId, MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId,
 };
 use ccb_proto::message::{Delivery, DeliveryKey, DeliveryStatus, Message};
-use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
+use ccb_proto::port::{
+    DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError, ReplyTarget,
+};
 use ccb_proto::profile::{
     AvatarData, AvatarInput, AvatarRef, AvatarRepresentation, AvatarSet, AvatarUrl, RoomSnapshot,
     SenderProfile, SenderSnapshot,
@@ -458,6 +460,54 @@ impl<R: Repository> Bridge<R> {
         Some(segment)
     }
 
+    /// 收集本次投递应携带的 canonical 回复目标摘要。
+    /// 入站消息用已解析的 reply_to 关系；生成消息还会解析 `quote.message_id`
+    /// （契约规定为 canonical MessageId），这样即使目标房间没有平台原生消息 ID
+    /// （例如 ACP Agent 自己的房间），消费者仍能识别被回复的原发送者。
+    fn reply_targets_for(&self, message: &Message) -> Vec<ReplyTarget> {
+        let mut ids: Vec<MessageId> = message.reply_targets().into_iter().cloned().collect();
+        if message.native_message_id.is_none()
+            && let Some(segments) = message.content.get("segments").and_then(Value::as_array)
+        {
+            for segment in segments {
+                if !is_quote_segment(segment) {
+                    continue;
+                }
+                let Some(raw) = segment
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let id = MessageId::new(raw);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let mut targets = Vec::new();
+        for id in ids {
+            let Some(referenced) = self.repo.get_message(&id) else {
+                continue;
+            };
+            let sender_name = referenced
+                .sender_snapshot_id
+                .as_ref()
+                .and_then(|snapshot_id| self.repo.get_sender_snapshot(snapshot_id))
+                .and_then(|snapshot| snapshot.display_name().map(str::to_string));
+            let preview = ccb_proto::content::quote_preview(&referenced.content);
+            targets.push(ReplyTarget {
+                message_id: referenced.id,
+                speaker: referenced.speaker,
+                sender_name,
+                text: (!preview.is_empty()).then_some(preview),
+            });
+        }
+        targets
+    }
+
     /// 为一次具体投递重写正文里的 `quote` 段：
     /// 引用关系只由 core 这一处按目标房间解析成该房间的原生消息 ID，
     /// 适配器不需要知道来源平台，也不会看到目标平台无法解析的外部 ID。
@@ -832,6 +882,7 @@ impl<R: Repository> Bridge<R> {
                 .cloned()
                 .collect();
             let content = self.content_for_target(&message, &delivery.target_room_id);
+            let reply_targets = self.reply_targets_for(&message);
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
                 target_room_id: delivery.target_room_id.clone(),
@@ -853,6 +904,7 @@ impl<R: Repository> Bridge<R> {
                         .and_then(|snapshot| snapshot.avatar.as_ref()),
                 ),
                 merged_room_ids,
+                reply_targets,
             };
             report.attempted += 1;
 

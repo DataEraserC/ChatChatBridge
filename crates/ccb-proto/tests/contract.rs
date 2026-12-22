@@ -112,6 +112,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     };
     let request_json = serde_json::to_value(&request).unwrap();
     assert_eq!(request_json["content"], json!({"text": "/status"}));
@@ -119,6 +120,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
     assert_eq!(request_json["speaker"], "u1");
     assert!(request_json.get("rendered_content").is_none());
     assert!(request_json.get("merged_room_ids").is_none());
+    assert!(request_json.get("reply_targets").is_none());
 
     let shared = DeliverRequest {
         merged_room_ids: vec![
@@ -132,6 +134,23 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
     assert_eq!(
         serde_json::from_value::<DeliverRequest>(shared_json).unwrap(),
         shared
+    );
+
+    let with_reply = DeliverRequest {
+        reply_targets: vec![ccb_proto::port::ReplyTarget {
+            message_id: MessageId::new("m0"),
+            speaker: "agent".into(),
+            sender_name: Some("Agent".into()),
+            text: Some("original".into()),
+        }],
+        ..shared
+    };
+    let with_reply_json = serde_json::to_value(&with_reply).unwrap();
+    assert_eq!(with_reply_json["reply_targets"][0]["message_id"], "m0");
+    assert_eq!(with_reply_json["reply_targets"][0]["speaker"], "agent");
+    assert_eq!(
+        serde_json::from_value::<DeliverRequest>(with_reply_json).unwrap(),
+        with_reply
     );
 }
 

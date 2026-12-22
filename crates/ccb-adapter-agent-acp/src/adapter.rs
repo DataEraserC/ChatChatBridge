@@ -47,7 +47,17 @@ impl WakeCondition {
         Ok(())
     }
 
-    pub fn matches(&self, request: &DeliverRequest) -> bool {
+    /// 回复本 Agent 发出的消息时直接唤醒；否则按消息文本关键词匹配。
+    pub fn matches(&self, request: &DeliverRequest, sender_id: &str) -> bool {
+        let sender_id = sender_id.trim();
+        if !sender_id.is_empty()
+            && request
+                .reply_targets
+                .iter()
+                .any(|target| target.speaker.trim() == sender_id)
+        {
+            return true;
+        }
         let text = render_delivery(&request.content).to_lowercase();
         self.contains_any
             .iter()
@@ -122,6 +132,31 @@ fn display_side(name: Option<&str>, id: &str) -> String {
     }
 }
 
+/// 被回复消息的展示摘要，供 ACP prompt 告诉 Agent 这条消息在回复谁。
+fn reply_context(request: &DeliverRequest) -> Option<String> {
+    if request.reply_targets.is_empty() {
+        return None;
+    }
+    let targets = request
+        .reply_targets
+        .iter()
+        .map(|target| {
+            let sender = display_side(target.sender_name.as_deref(), &target.speaker);
+            match target
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                Some(text) => format!("{sender}: {text}"),
+                None => sender,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    Some(targets)
+}
+
 /// 投给 agent 的文本带上逻辑来源归属，保留完整原始 ID。
 pub fn render_delivery_request(request: &DeliverRequest) -> String {
     let content = render_delivery(&request.content);
@@ -133,7 +168,10 @@ pub fn render_delivery_request(request: &DeliverRequest) -> String {
         request.origin_room_id.as_str(),
     );
     let sender = display_side(request.sender_name.as_deref(), &request.speaker);
-    format!("[{room}/{sender}] {content}")
+    let reply = reply_context(request)
+        .map(|context| format!("（回复上下文：{context}）"))
+        .unwrap_or_default();
+    format!("[{room}/{sender}] {content}{reply}")
 }
 
 /// 构造投给 ACP Agent 的完整 prompt：从 `prompt_file` 读取模板并在每次投递时渲染。
@@ -204,7 +242,10 @@ fn render_agent_prompt_template(
         .filter(|text| !text.is_empty())
         .map(|extra| format!("\n补充说明：\n{extra}\n"))
         .unwrap_or_default();
-    let delivery = format!("[{room}/{sender}] {content}");
+    let delivery = match reply_context(request) {
+        Some(reply) => format!("[{room}/{sender}] {content}（回复上下文：{reply}）"),
+        None => format!("[{room}/{sender}] {content}"),
+    };
     template
         .replace("{{agent_name}}", agent_name)
         .replace("{{room_id}}", &config.room_id)
@@ -972,6 +1013,7 @@ pub struct AcpAgentAdapter {
     tx: Option<Sender<WorkerCommand>>,
     join: Option<JoinHandle<()>>,
     control_timeout: Duration,
+    sender_id: String,
     wake_condition: Option<WakeCondition>,
 }
 
@@ -1012,6 +1054,7 @@ impl AcpAgentAdapter {
             + config.prompt_timeout
             + Duration::from_secs(1);
         let wake_condition = config.wake_condition.clone();
+        let sender_id = config.sender_id.clone();
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
         let join = std::thread::spawn(move || worker(config, store, rx, worker_tx, log, update));
@@ -1019,6 +1062,7 @@ impl AcpAgentAdapter {
             tx: Some(tx),
             join: Some(join),
             control_timeout,
+            sender_id,
             wake_condition,
         }
     }
@@ -1027,11 +1071,12 @@ impl AcpAgentAdapter {
     /// 不满足唤醒条件时直接返回 `Skipped`，不创建会话也不调用 ACP。
     pub fn push(&self, request: DeliverRequest) -> DeliverOutcome {
         if let Some(condition) = &self.wake_condition
-            && !condition.matches(&request)
+            && !condition.matches(&request, &self.sender_id)
         {
             return DeliverOutcome::Skipped {
                 reason: format!(
-                    "wake condition not matched (contains_any: {})",
+                    "wake condition not matched (not a reply to `{}`, contains_any: {})",
+                    self.sender_id,
                     condition.describe()
                 ),
             };
@@ -1171,6 +1216,7 @@ fn worker(
 mod tests {
     use super::*;
     use ccb_proto::ids::{MergedRoomId, MessageId, RoomId};
+    use ccb_proto::port::ReplyTarget;
     use serde_json::json;
 
     fn request(text: &str) -> DeliverRequest {
@@ -1185,6 +1231,7 @@ mod tests {
             sender_name: Some("用户".into()),
             sender_avatar: None,
             merged_room_ids: vec![MergedRoomId::new("prod-verify")],
+            reply_targets: Vec::new(),
         }
     }
 
@@ -1194,16 +1241,31 @@ mod tests {
             contains_any: vec!["doubao".into(), "豆包".into()],
         };
         condition.validate().unwrap();
-        assert!(condition.matches(&request("hey DOUBAO")));
-        assert!(condition.matches(&request("@豆包，说话")));
-        assert!(!condition.matches(&request("普通消息")));
-        assert!(!condition.matches(&DeliverRequest {
-            content: json!({"text": "", "segments": [
-                {"type": "image", "url": "https://cdn.example/cat.png"},
-                {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
-            ]}),
+        assert!(condition.matches(&request("hey DOUBAO"), "doubao"));
+        assert!(condition.matches(&request("@豆包，说话"), "doubao"));
+        assert!(!condition.matches(&request("普通消息"), "doubao"));
+        assert!(!condition.matches(
+            &DeliverRequest {
+                content: json!({"text": "", "segments": [
+                    {"type": "image", "url": "https://cdn.example/cat.png"},
+                    {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
+                ]}),
+                ..request("")
+            },
+            "doubao"
+        ));
+        let reply_to_me = DeliverRequest {
+            content: json!({"text": "普通回复"}),
+            reply_targets: vec![ReplyTarget {
+                message_id: MessageId::new("m0"),
+                speaker: "doubao".into(),
+                sender_name: Some("豆包".into()),
+                text: Some("原始消息".into()),
+            }],
             ..request("")
-        }));
+        };
+        assert!(condition.matches(&reply_to_me, "doubao"));
+        assert!(!condition.matches(&reply_to_me, "other-agent"));
         assert!(
             WakeCondition {
                 contains_any: vec![" ".into()]
@@ -1266,5 +1328,23 @@ mod tests {
                 "missing {expected:?} in {prompt}"
             );
         }
+        let reply_prompt = render_agent_prompt(
+            &DeliverRequest {
+                content: json!({"text": "这条是回复"}),
+                reply_targets: vec![ReplyTarget {
+                    message_id: MessageId::new("m0"),
+                    speaker: "doubao".into(),
+                    sender_name: Some("豆包".into()),
+                    text: Some("原始消息".into()),
+                }],
+                ..request("")
+            },
+            &config,
+        )
+        .unwrap();
+        assert!(
+            reply_prompt.contains("回复上下文：豆包(doubao): 原始消息"),
+            "missing reply context in {reply_prompt}"
+        );
     }
 }

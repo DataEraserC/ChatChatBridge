@@ -191,6 +191,7 @@ fn ports_are_usable_by_fake_implementations() {
         sender_name: None,
         sender_avatar: None,
         merged_room_ids: Vec::new(),
+        reply_targets: Vec::new(),
     };
     assert_eq!(
         adapter.push(req.clone()).unwrap(),
