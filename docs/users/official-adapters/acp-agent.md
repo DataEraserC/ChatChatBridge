@@ -1,0 +1,132 @@
+# 官方 ACP Agent 适配器
+
+`ccb-adapter-agent-acp` 是官方通用 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio，`protocolVersion = 1`）适配器，用于把 ACP Agent（例如 `doubao acp serve`）接入 CCB。适配器为每个 Agent 维护独立的连接、虚拟房间和会话数据库。
+
+## 1. 网关托管配置
+
+每个 ACP 适配器必须恰好有一条连接，并且恰好有一个绑定到该连接的房间：
+
+```toml
+[[rooms]]
+id = "agent:doubao/room-1"
+adapter_id = "doubao"
+
+[[adapter_connections]]
+id = "doubao-main"
+adapter_id = "doubao"
+settings = {
+  argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"],
+  cwd = "/home/you/.local/state/ccb/workspace",
+  permission = "allow",
+  mcp_command = "/opt/ccb/ccb-mcp-stdio",
+  session_db_path = "/home/you/.local/state/ccb/agent_sessions.sqlite3"
+}
+
+[[adapter_rooms]]
+room_id = "agent:doubao/room-1"
+adapter_id = "doubao"
+connection_id = "doubao-main"
+settings = { sender_id = "doubao", room_name = "豆包房间", sender_name = "豆包" }
+
+[[adapters]]
+adapter_id = "doubao"
+command = "/opt/ccb/ccb-adapter-agent-acp"
+startup_timeout_secs = 5
+deliver_timeout_secs = 10
+```
+
+### 连接 `settings` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `argv` | 启动 ACP Agent 的命令与参数，例如 `["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]`；可追加 Agent 支持的原生参数如 `--model` |
+| `cwd` | 可选，Agent 工作目录 |
+| `env` | 可选，传给 Agent 子进程的环境变量映射 |
+| `permission` | `allow` 或 `reject`，自动同意或拒绝 ACP 的 `session/request_permission`（只影响 Agent 内部工具确认，不改变 CCB 对 `ccb:*` 的权限判定） |
+| `mcp_command` | `ccb-mcp-stdio` 路径；缺省在适配器二进制同目录、上一层目录或 `PATH` 查找 |
+| `session_db_path` | ACP 会话映射与选项 SQLite 路径，默认 `state/agent_sessions.sqlite3` |
+| `initialize_timeout_secs` | 可选，ACP `initialize` 超时，默认 30s |
+| `session_timeout_secs` | 可选，`session/new` / `load` / 选项设置超时，默认 120s |
+| `prompt_timeout_secs` | 可选，`session/prompt` 超时，默认 300s |
+| `control_socket` | 可选，在线控制 Unix socket 路径（启动时创建，权限 0600，退出清理） |
+
+### 房间 `settings` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `sender_id` | 该 Agent 通过 MCP 调用工具时的发送者身份 |
+| `room_name` | 可选，虚拟房间展示名；缺失时投递来源显示 `(room_id)` |
+| `sender_name` | 可选，发送者展示名；缺失时显示 `(sender_id)` |
+| `instructions` | 可选，附加到 ACP prompt 的自定义说明 |
+| `prompt_file` | 可选，运行时读取的 prompt 模板路径（例如 `deploy/agent-prompt.md`）；每次投递重新读取，修改文案无需重启 |
+| `wake_condition` | 可选，唤醒条件，例如 `{ contains_any = ["doubao", "豆包"] }`；不匹配的投递返回 `Skipped`，不创建会话、不调用 ACP，但消息仍保留在 MergedRoom 历史中 |
+
+`prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
+
+> 未登记 `[[adapter_connections]]` 时，可用 `--config <agent-acp.toml>` 独立运行，模板见 [`deploy/agent-acp.example.toml`](../../../deploy/agent-acp.example.toml)。字段名与上面的 `settings` 基本一致，并额外提供 `adapter_id`、`room_id`、`sender_id` 等单连接 TOML 字段。
+
+## 2. 会话、模型与持久化选项
+
+ACP 会话映射与选项保存在 `session_db_path` 的 `acp_agent_sessions` 表（每个虚拟房间 `room_id` 一行），**不写在 `gateway.toml` 或 `agent-acp.toml` 中**；与 CCB 核心数据库物理分离。主要列：`room_id`、`session_id`、`status`（`active`/`broken`）、`error`、`session_mode`、`config_options`（JSON）。
+
+### 设置模型
+
+有两种方式，建议同时配置以保证新会话和已有会话一致：
+
+1. **启动参数**：在连接 `settings.argv` 中给 ACP Agent 加原生参数。以 Doubao CLI 为例：
+
+   ```toml
+   argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"]
+   ```
+
+   具体模型 ID 以 `doubao acp serve --help` / `doubao model list` 输出为准。
+
+2. **持久化会话选项 `config_options`**：`session/load` 时会话可能恢复为原模型，仅改启动参数不足以改变已有会话。把期望配置写入对应会话库：
+
+   ```sql
+   -- 示例：先停网关或确认适配器空闲，再修改对应 session_db_path 的 SQLite
+   UPDATE acp_agent_sessions
+   SET config_options = '{"model":"person-deepseek-v4-1-flash-261017"}'
+   WHERE room_id = 'agent:doubao/room-1';
+   ```
+
+   也可以配置 `control_socket` 后通过在线控制命令修改（见下节）。`config_options` 的值类型为字符串（select）或布尔（boolean）；key 必须是 Agent 声明的选项，select 值必须在可选项内。模型选择项（`model` 或 category 为 `model`）会先于其它选项应用。
+
+### 会话生命周期
+
+- 首次投递没有会话记录时调用 `session/new` 并把返回的 `sessionId` 写入记录；之后进程重启/重连时用 `session/load` 续接同一会话。
+- `session/prompt` 前若检测到 ACP 连接已关闭（例如 Agent 空闲退出），适配器丢弃旧连接、重新初始化并 `session/load` 后重试该次 prompt；收到 `connection closed` 时同样重连重试一次，仍失败才把投递标为失败。
+- 若 Agent 未声明 `loadSession = true` 或 `session/load` 返回会话不存在/不可恢复，适配器把记录标为 `broken` 并保持原 `session_id`，不会静默新建会话。确认需要重开时，删除该 `room_id` 的记录后再投递才会重新 `session/new`。
+- `session_mode` 必须是 Agent 声明的 mode；配置错误会报错并断开该会话，不会静默回退默认模式。
+- 适配器跟踪 Agent 的 `current_mode_update` / `config_option_update`，若与持久化期望配置不一致会自动重设；失败则断开当前连接，下次投递重连后重试应用。
+- 会话选项日志示例：`acp session options: modes ...; config [...]`；修改/应用时可能看到 `acp session config model=...`。
+
+## 3. 在线控制 socket
+
+配置 `control_socket` 后，适配器用同一个 worker 串行处理 Unix socket 请求（每行一个 JSON），也可以用适配器二进制发请求：
+
+```bash
+./target/release/ccb-adapter-agent-acp --control /path/to/control.sock '{"command":"get"}'
+./target/release/ccb-adapter-agent-acp --control /path/to/control.sock '{"command":"set_mode","mode":"plan"}'
+./target/release/ccb-adapter-agent-acp --control /path/to/control.sock '{"command":"set_config","id":"model","value":"person-deepseek-v4-1-flash-261017"}'
+./target/release/ccb-adapter-agent-acp --control /path/to/control.sock '{"command":"set_config","id":"trace","value":true}'
+```
+
+- 请求排在当前 `session/prompt` 回合之后，不中断进行中的回合；成功返回 `{"ok":true,"state":...}`，失败返回 `{"ok":false,"error":"..."}`。
+- `get` 不会为尚无会话的房间新建 ACP 会话；`set_mode` / `set_config` 会在需要时建立会话，先按服务端声明校验并在线应用，成功后才写回 SQLite。
+- `state` 同时列出持久化的期望配置（`session_mode` / `config_options`）和当前会话实时状态（`modes` / `current_config_options`）。
+
+## 4. Agent 工具与消息
+
+- `ccb:send` 只接收 `content`（规范消息内容），不暴露目标参数：网关以调用者绑定的 `room_id` 为源房间，按所属全部 MergedRoom 投影到集合历史，并投递给成员房间并集（排除源房间自身）。
+- `ccb:query_messages` 可按 MergedRoom 查询历史消息（支持过滤、分页、是否包含投递状态）；权限字符为 `r`，`strict` 模式需在 `strict.allowlist` 放行。
+- 工具调用只允许适配器注册的 `(room_id, sender_id)` 绑定；绑定到未注册房间、空 sender 或重复绑定会导致网关启动失败。
+- Agent 投递正文由 `render_text` 生成：图片以 `[图片: url]` 告知 Agent，文件以 `[文件: 名称 来源]` 告知 Agent；Agent 不能只把本地路径当文本发送，需要通过 `ccb:send` 的规范内容段表达附件。
+
+## 5. 常见问题
+
+- **启动失败：未找到 ACP Agent**：检查 `argv[0]` 与 PATH/cwd，确认 `ccb-mcp-stdio` 路径存在且可执行。
+- **模型没有切换**：确认不仅改了 `argv --model`，也对已有会话更新了 `config_options` 或通过控制 socket 执行 `set_config`；检查日志是否出现 `acp session config model=...`。
+- **会话 `broken`**：原会话无法 `session/load`；备份后删除该房间记录（或对应 SQLite 中该行）再投递以新建会话。
+- **Agent 不响应群消息**：检查房间 `wake_condition` 的关键词是否匹配消息文本、MergedRoom 是否包含 Agent 房间，以及 `prompt_timeout_secs` 是否足够长。
+- **`permission = "allow"` 风险**：它只自动同意 Agent 内部工具确认；CCB 工具权限仍由 `bootstrap.toml` 决定。需要更保守时用 `session_mode` / `config_options` 限制 Agent 能力或设为 `reject`。
