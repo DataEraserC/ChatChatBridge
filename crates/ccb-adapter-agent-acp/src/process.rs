@@ -73,6 +73,18 @@ pub struct ProcessConfig {
     pub prompt_file: Option<String>,
     #[serde(default)]
     pub wake_condition: Option<WakeCondition>,
+    #[serde(default = "default_include_last_wake")]
+    pub include_last_wake: bool,
+    #[serde(default = "default_batch_max_messages")]
+    pub batch_max_messages: usize,
+}
+
+fn default_include_last_wake() -> bool {
+    true
+}
+
+fn default_batch_max_messages() -> usize {
+    20
 }
 
 fn default_session_db_path() -> String {
@@ -117,6 +129,10 @@ struct AcpRoomSettings {
     prompt_file: Option<String>,
     #[serde(default)]
     wake_condition: Option<WakeCondition>,
+    #[serde(default = "default_include_last_wake")]
+    include_last_wake: bool,
+    #[serde(default = "default_batch_max_messages")]
+    batch_max_messages: usize,
 }
 
 /// 适配器配置来源：独立运行时读 TOML，网关托管时读数据库。
@@ -201,6 +217,8 @@ impl ProcessConfig {
             instructions: room_settings.instructions,
             prompt_file: room_settings.prompt_file,
             wake_condition: room_settings.wake_condition,
+            include_last_wake: room_settings.include_last_wake,
+            batch_max_messages: room_settings.batch_max_messages,
         };
         config.validate()?;
         Ok(config)
@@ -223,6 +241,8 @@ impl ProcessConfig {
             && self.instructions == other.instructions
             && self.prompt_file == other.prompt_file
             && self.wake_condition == other.wake_condition
+            && self.include_last_wake == other.include_last_wake
+            && self.batch_max_messages == other.batch_max_messages
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -279,6 +299,9 @@ impl ProcessConfig {
         if let Some(condition) = &self.wake_condition {
             condition.validate()?;
         }
+        if self.batch_max_messages == 0 {
+            return Err("batch_max_messages must be at least 1".into());
+        }
         Ok(())
     }
 }
@@ -330,6 +353,8 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     adapter_config.instructions = config.instructions.clone();
     adapter_config.prompt_file = config.prompt_file.as_ref().map(PathBuf::from);
     adapter_config.wake_condition = config.wake_condition.clone();
+    adapter_config.include_last_wake = config.include_last_wake;
+    adapter_config.batch_max_messages = config.batch_max_messages;
     adapter_config.cwd = config.cwd.as_ref().map(PathBuf::from);
     adapter_config.envs = config
         .env
@@ -843,6 +868,8 @@ unknown_field = 1
             instructions: None,
             prompt_file: None,
             wake_condition: None,
+            include_last_wake: true,
+            batch_max_messages: 20,
         };
         config.validate().unwrap();
         config.sender_id.clear();

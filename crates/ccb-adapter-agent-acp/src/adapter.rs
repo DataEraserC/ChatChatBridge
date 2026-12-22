@@ -15,13 +15,14 @@ use crate::acp::{
     SessionConfigOptionKind, SessionConfigValue, SessionModes, SessionUpdate,
 };
 use crate::session::{AgentSessionRecord, AgentSessionStatus, SharedAgentSessionStore};
+use ccb_proto::ids::MergedRoomId;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -118,6 +119,10 @@ pub struct AgentAdapterConfig {
     pub instructions: Option<String>,
     pub prompt_file: Option<PathBuf>,
     pub wake_condition: Option<WakeCondition>,
+    /// 是否在 prompt 中展示上次成功唤醒的消息 ID。
+    pub include_last_wake: bool,
+    /// 一次 ACP prompt 最多合并多少条已入队的投递；1 表示不合并。
+    pub batch_max_messages: usize,
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub envs: Vec<(String, String)>,
@@ -142,6 +147,8 @@ impl AgentAdapterConfig {
             instructions: None,
             prompt_file: None,
             wake_condition: None,
+            include_last_wake: true,
+            batch_max_messages: 20,
             argv,
             cwd: None,
             envs: Vec::new(),
@@ -223,36 +230,152 @@ pub fn render_agent_prompt_with_last_wake(
     config: &AgentAdapterConfig,
     last_wake_message_id: Option<&str>,
 ) -> Result<String, String> {
-    let content = render_delivery(&request.content);
-    if content.is_empty() {
-        return Ok(content);
+    render_agent_prompt_batch_with_last_wake(
+        std::slice::from_ref(request),
+        config,
+        last_wake_message_id,
+    )
+}
+
+/// 把一批已合并的投递渲染为一次 ACP prompt。
+pub fn render_agent_prompt_batch_with_last_wake(
+    requests: &[DeliverRequest],
+    config: &AgentAdapterConfig,
+    last_wake_message_id: Option<&str>,
+) -> Result<String, String> {
+    let rendered: Vec<(&DeliverRequest, String)> = requests
+        .iter()
+        .filter_map(|request| {
+            let content = render_delivery(&request.content);
+            if content.is_empty() {
+                None
+            } else {
+                Some((request, content))
+            }
+        })
+        .collect();
+    if rendered.is_empty() {
+        return Ok(String::new());
     }
     let Some(prompt_file) = &config.prompt_file else {
-        return Ok(render_delivery_request(request));
+        return Ok(render_batch_fallback(requests));
     };
     let template = std::fs::read_to_string(prompt_file)
         .map_err(|error| format!("read agent prompt file {}: {error}", prompt_file.display()))?;
+    let delivery = if rendered.len() == 1 {
+        let (request, content) = &rendered[0];
+        render_delivery_line(request, content)
+    } else {
+        let lines = rendered
+            .iter()
+            .enumerate()
+            .map(|(index, (request, content))| {
+                format!("{}. {}", index + 1, render_delivery_line(request, content))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "（本次合并投递 {} 条消息，按顺序处理）\n{lines}",
+            rendered.len()
+        )
+    };
     Ok(render_agent_prompt_template(
         &template,
-        request,
         config,
-        &content,
+        requests,
         last_wake_message_id,
+        &delivery,
     ))
 }
 
-fn render_agent_prompt_template(
-    template: &str,
-    request: &DeliverRequest,
-    config: &AgentAdapterConfig,
-    content: &str,
-    last_wake_message_id: Option<&str>,
-) -> String {
+fn render_delivery_line(request: &DeliverRequest, content: &str) -> String {
     let room = display_side(
         request.origin_room_name.as_deref(),
         request.origin_room_id.as_str(),
     );
     let sender = display_side(request.sender_name.as_deref(), &request.speaker);
+    match reply_context(request) {
+        Some(reply) => format!("[{room}/{sender}] {content}（回复上下文：{reply}）"),
+        None => format!("[{room}/{sender}] {content}"),
+    }
+}
+
+fn merged_rooms_placeholder(requests: &[DeliverRequest]) -> String {
+    let mut merged_rooms: Vec<&MergedRoomId> = Vec::new();
+    for request in requests {
+        for merged_room_id in &request.merged_room_ids {
+            if !merged_rooms.contains(&merged_room_id) {
+                merged_rooms.push(merged_room_id);
+            }
+        }
+    }
+    if merged_rooms.is_empty() {
+        "无（当前投递不属于任何 MergedRoom，ccb:send 不会广播）".to_string()
+    } else {
+        merged_rooms
+            .iter()
+            .map(|id| format!("`{}`", id.as_str()))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+fn render_batch_fallback(requests: &[DeliverRequest]) -> String {
+    let rendered: Vec<String> = requests
+        .iter()
+        .filter_map(|request| {
+            let content = render_delivery(&request.content);
+            if content.is_empty() {
+                None
+            } else {
+                Some(render_delivery_line(request, &content))
+            }
+        })
+        .collect();
+    match rendered.len() {
+        0 => String::new(),
+        1 => rendered.into_iter().next().unwrap_or_default(),
+        count => format!(
+            "（本次合并投递 {count} 条消息，按顺序处理）\n{}",
+            rendered
+                .iter()
+                .enumerate()
+                .map(|(index, line)| format!("{}. {line}", index + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }
+}
+
+pub fn render_agent_prompt_template(
+    template: &str,
+    config: &AgentAdapterConfig,
+    requests: &[DeliverRequest],
+    last_wake_message_id: Option<&str>,
+    delivery: &str,
+) -> String {
+    let merged_rooms = merged_rooms_placeholder(requests);
+    let wake = match &config.wake_condition {
+        Some(condition) => condition.describe_wake(&config.sender_id),
+        None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
+    };
+    let last_wake = if !config.include_last_wake {
+        String::new()
+    } else {
+        match last_wake_message_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(message_id) => format!(
+                "- 唤醒上下文：上次成功唤醒的消息 ID：`{message_id}`。本次不会自动附上历史消息；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。"
+            ),
+            None => "- 唤醒上下文：这是该房间的首次唤醒，暂无上次唤醒消息 ID；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。".to_string(),
+        }
+    };
+    let instructions_block = config
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|extra| format!("\n补充说明：\n{extra}\n"))
+        .unwrap_or_default();
     let agent_name = config
         .sender_name
         .as_deref()
@@ -266,37 +389,6 @@ fn render_agent_prompt_template(
         .filter(|name| !name.is_empty())
         .map(|name| format!("（{name}）"))
         .unwrap_or_default();
-    let merged_rooms = if request.merged_room_ids.is_empty() {
-        "无（当前投递不属于任何 MergedRoom，ccb:send 不会广播）".to_string()
-    } else {
-        request
-            .merged_room_ids
-            .iter()
-            .map(|id| format!("`{}`", id.as_str()))
-            .collect::<Vec<_>>()
-            .join("、")
-    };
-    let wake = match &config.wake_condition {
-        Some(condition) => condition.describe_wake(&config.sender_id),
-        None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
-    };
-    let last_wake = match last_wake_message_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(message_id) => format!(
-            "上次成功唤醒的消息 ID：`{message_id}`。本次不会自动附上历史消息；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。"
-        ),
-        None => "这是该房间的首次唤醒，暂无上次唤醒消息 ID；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。".to_string(),
-    };
-    let instructions_block = config
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|extra| format!("\n补充说明：\n{extra}\n"))
-        .unwrap_or_default();
-    let delivery = match reply_context(request) {
-        Some(reply) => format!("[{room}/{sender}] {content}（回复上下文：{reply}）"),
-        None => format!("[{room}/{sender}] {content}"),
-    };
     template
         .replace("{{agent_name}}", agent_name)
         .replace("{{room_id}}", &config.room_id)
@@ -306,7 +398,7 @@ fn render_agent_prompt_template(
         .replace("{{wake}}", &wake)
         .replace("{{last_wake}}", &last_wake)
         .replace("{{instructions_block}}", &instructions_block)
-        .replace("{{delivery}}", &delivery)
+        .replace("{{delivery}}", delivery)
 }
 
 pub type DeliveryUpdateSink = Arc<dyn Fn(&DeliverRequest, DeliverOutcome) + Send + Sync>;
@@ -556,10 +648,10 @@ impl WorkerState {
         }
     }
 
-    fn remember_successful_wake(&self, request: &DeliverRequest) {
+    fn remember_successful_wake(&self, message_id: &str) {
         if let Err(error) = self
             .store
-            .save_last_wake_message_id(&self.config.room_id, request.message_id.as_str())
+            .save_last_wake_message_id(&self.config.room_id, message_id)
         {
             (self.log)(&format!(
                 "failed to persist last wake message id for {}: {error}",
@@ -568,22 +660,25 @@ impl WorkerState {
         }
     }
 
-    fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
+    fn run_delivery_batch(&mut self, requests: &[DeliverRequest]) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
-        let last_wake_message_id = match self.store.load_last_wake_message_id(&self.config.room_id)
-        {
-            Ok(message_id) => message_id,
-            Err(error) => {
-                (self.log)(&format!(
-                    "failed to load last wake message id for {}: {error}",
-                    self.config.room_id
-                ));
-                None
+        let last_wake_message_id = if self.config.include_last_wake {
+            match self.store.load_last_wake_message_id(&self.config.room_id) {
+                Ok(message_id) => message_id,
+                Err(error) => {
+                    (self.log)(&format!(
+                        "failed to load last wake message id for {}: {error}",
+                        self.config.room_id
+                    ));
+                    None
+                }
             }
+        } else {
+            None
         };
-        let text = render_agent_prompt_with_last_wake(
-            request,
+        let text = render_agent_prompt_batch_with_last_wake(
+            requests,
             &self.config,
             last_wake_message_id.as_deref(),
         )
@@ -608,7 +703,9 @@ impl WorkerState {
         match self.prompt_once(&text) {
             Ok(stop_reason) => {
                 self.reconcile_or_drop()?;
-                self.remember_successful_wake(request);
+                if let Some(last) = requests.last() {
+                    self.remember_successful_wake(last.message_id.as_str());
+                }
                 Ok(stop_reason)
             }
             Err(AcpError::Closed) => {
@@ -624,7 +721,9 @@ impl WorkerState {
                 match self.prompt_once(&text) {
                     Ok(stop_reason) => {
                         self.reconcile_or_drop()?;
-                        self.remember_successful_wake(request);
+                        if let Some(last) = requests.last() {
+                            self.remember_successful_wake(last.message_id.as_str());
+                        }
                         Ok(stop_reason)
                     }
                     Err(error) => {
@@ -1233,6 +1332,27 @@ fn send_control(
     }
 }
 
+fn collect_delivery_batch(
+    first: DeliverRequest,
+    rx: &Receiver<WorkerCommand>,
+    pending: &mut VecDeque<WorkerCommand>,
+    max_batch: usize,
+) -> Vec<DeliverRequest> {
+    let mut batch = vec![first];
+    let max_batch = max_batch.max(1);
+    while batch.len() < max_batch {
+        match rx.try_recv() {
+            Ok(WorkerCommand::Deliver(request)) => batch.push(request),
+            Ok(other) => {
+                pending.push_back(other);
+                break;
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    batch
+}
+
 fn worker(
     config: AgentAdapterConfig,
     store: SharedAgentSessionStore,
@@ -1241,6 +1361,7 @@ fn worker(
     log: Arc<dyn Fn(&str) + Send + Sync>,
     update: DeliveryUpdateSink,
 ) {
+    let max_batch = config.batch_max_messages;
     let mut state = WorkerState {
         config,
         store,
@@ -1252,29 +1373,43 @@ fn worker(
         update,
         notify,
     };
-    while let Ok(command) = rx.recv() {
+    let mut pending = VecDeque::new();
+    loop {
+        let Some(command) = pending.pop_front().or_else(|| rx.recv().ok()) else {
+            break;
+        };
         match command {
-            WorkerCommand::Deliver(request) => match state.run_delivery(&request) {
-                Ok(stop_reason) => {
-                    if stop_reason != "end_turn" && stop_reason != "empty" {
-                        (state.log)(&format!(
-                            "acp prompt for {} ended with stopReason {stop_reason}",
-                            request.message_id
-                        ));
+            WorkerCommand::Deliver(first) => {
+                let batch = collect_delivery_batch(first, &rx, &mut pending, max_batch);
+                let message_ids = batch
+                    .iter()
+                    .map(|request| request.message_id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                match state.run_delivery_batch(&batch) {
+                    Ok(stop_reason) => {
+                        if stop_reason != "end_turn" && stop_reason != "empty" {
+                            (state.log)(&format!(
+                                "acp prompt for [{message_ids}] ({} messages) ended with stopReason {stop_reason}",
+                                batch.len()
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("acp prompt for [{message_ids}] failed: {error}");
+                        (state.log)(&message);
+                        for request in &batch {
+                            (state.update)(
+                                request,
+                                DeliverOutcome::Failed {
+                                    error: message.clone(),
+                                    retryable: false,
+                                },
+                            );
+                        }
                     }
                 }
-                Err(error) => {
-                    let message = format!("acp prompt for {} failed: {error}", request.message_id);
-                    (state.log)(&message);
-                    (state.update)(
-                        &request,
-                        DeliverOutcome::Failed {
-                            error: message,
-                            retryable: false,
-                        },
-                    );
-                }
-            },
+            }
             WorkerCommand::Control { request, reply } => {
                 let result = state
                     .handle_control(request)
@@ -1438,6 +1573,41 @@ mod tests {
         assert!(previous.contains("ccb:query_messages"));
         assert!(!previous.contains("{{last_wake}}"));
         assert!(prompt.contains("这是该房间的首次唤醒"));
+        assert!(prompt.contains("- 唤醒上下文："));
+        let mut no_last_wake = config.clone();
+        no_last_wake.include_last_wake = false;
+        let hidden = render_agent_prompt_with_last_wake(
+            &request("@doubao 继续"),
+            &no_last_wake,
+            Some("msg-previous"),
+        )
+        .unwrap();
+        assert!(!hidden.contains("msg-previous"));
+        assert!(!hidden.contains("唤醒上下文"));
+        let batch = render_agent_prompt_batch_with_last_wake(
+            &[
+                request("@doubao 第一条"),
+                DeliverRequest {
+                    message_id: MessageId::new("m2"),
+                    content: json!({"text": "@doubao 第二条"}),
+                    speaker: "100000000002".into(),
+                    sender_name: Some("另一个用户".into()),
+                    ..request("")
+                },
+            ],
+            &config,
+            Some("msg-previous"),
+        )
+        .unwrap();
+        assert!(batch.contains("本次合并投递 2 条消息"));
+        assert!(
+            batch.contains("1. [测试群(qq:group/200000000003)/用户(100000000001)] @doubao 第一条")
+        );
+        assert!(batch.contains(
+            "2. [测试群(qq:group/200000000003)/另一个用户(100000000002)] @doubao 第二条"
+        ));
+        assert!(batch.contains("`msg-previous`"));
+        assert_eq!(batch.matches("`prod-verify`").count(), 1);
         let reply_prompt = render_agent_prompt(
             &DeliverRequest {
                 content: json!({"text": "这条是回复"}),
@@ -1456,5 +1626,79 @@ mod tests {
             reply_prompt.contains("回复上下文：豆包(doubao): 原始消息"),
             "missing reply context in {reply_prompt}"
         );
+    }
+
+    #[test]
+    fn collects_consecutive_deliveries_without_consuming_control() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerCommand::Deliver(DeliverRequest {
+            message_id: MessageId::new("m2"),
+            ..request("第二条")
+        }))
+        .unwrap();
+        tx.send(WorkerCommand::Deliver(DeliverRequest {
+            message_id: MessageId::new("m3"),
+            ..request("第三条")
+        }))
+        .unwrap();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        tx.send(WorkerCommand::Control {
+            request: ControlRequest::Get,
+            reply: reply_tx,
+        })
+        .unwrap();
+        tx.send(WorkerCommand::Deliver(DeliverRequest {
+            message_id: MessageId::new("m4"),
+            ..request("第四条")
+        }))
+        .unwrap();
+        let mut pending = VecDeque::new();
+        let batch = collect_delivery_batch(
+            DeliverRequest {
+                message_id: MessageId::new("m1"),
+                ..request("第一条")
+            },
+            &rx,
+            &mut pending,
+            20,
+        );
+        assert_eq!(
+            batch
+                .iter()
+                .map(|request| request.message_id.to_string())
+                .collect::<Vec<_>>(),
+            ["m1", "m2", "m3"]
+        );
+        assert!(matches!(
+            pending.front(),
+            Some(WorkerCommand::Control { .. })
+        ));
+        match rx.recv().unwrap() {
+            WorkerCommand::Deliver(request) => {
+                assert_eq!(request.message_id.as_str(), "m4");
+            }
+            _ => panic!("expected deferred delivery m4"),
+        }
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(WorkerCommand::Deliver(DeliverRequest {
+            message_id: MessageId::new("m2"),
+            ..request("第二条")
+        }))
+        .unwrap();
+        let capped = collect_delivery_batch(
+            DeliverRequest {
+                message_id: MessageId::new("m1"),
+                ..request("第一条")
+            },
+            &rx,
+            &mut VecDeque::new(),
+            1,
+        );
+        assert_eq!(capped.len(), 1);
+        match rx.try_recv().unwrap() {
+            WorkerCommand::Deliver(request) => assert_eq!(request.message_id.as_str(), "m2"),
+            _ => panic!("expected queued delivery m2 to remain"),
+        }
     }
 }

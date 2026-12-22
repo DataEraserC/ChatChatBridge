@@ -16,8 +16,8 @@ pub use acp::{
 pub use adapter::{
     AcpAgentAdapter, AcpControlHandle, AgentAdapterConfig, ControlRequest, DeliveryUpdateSink,
     SessionConfigOptionView, SessionModesView, SessionStateView, WakeCondition,
-    render_agent_prompt, render_agent_prompt_with_last_wake, render_delivery,
-    render_delivery_request,
+    render_agent_prompt, render_agent_prompt_batch_with_last_wake,
+    render_agent_prompt_with_last_wake, render_delivery, render_delivery_request,
 };
 pub use mcp::{McpBackend, McpServer};
 pub use remote::RemoteMcpBackend;
