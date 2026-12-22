@@ -62,6 +62,8 @@ deliver_timeout_secs = 10
 | `wake_condition` | 可选，唤醒条件，例如 `{ contains_any = ["doubao", "豆包"], wake_on_reply = true }`；命中关键词的投递唤醒 Agent。`wake_on_reply` 是可配置开关，默认 `true`：开启时回复本 Agent（`sender_id`）发出的消息，即使正文不含任何关键词也会直接唤醒；设为 `false` 则回复也必须命中关键词。其他不匹配的投递返回 `Skipped`，不创建会话、不调用 ACP，但消息仍保留在 MergedRoom 历史中 |
 | `include_last_wake` | 可选布尔开关，默认 `true`。控制是否在 prompt 模板的 `{{last_wake}}` 位置注入“上次成功唤醒的消息 ID”和相关提示；设为 `false` 时该占位符渲染为空，也不会读取上次唤醒 ID。 |
 | `batch_max_messages` | 可选整数，默认 `20`，必须 `>= 1`。ACP 适配器 worker 在上一轮 `session/prompt` 完成后，会一次性合并当前队列中连续的已入队投递，最多 N 条作为一次 ACP 轮次；设为 `1` 等价于关闭合并。合并只发生在已入队消息之间：有条件唤醒时未命中的 `Skipped` 消息不会入队，也不会被合并进 prompt。 |
+| `room_avatar_url` | 可选，房间头像的 http(s) 公网地址；注册/热重载时作为 `RoomProfile.avatar` 的 `public_url` 表示上报，核心会按 URL 内容去重保存。省略时房间无头像。 |
+| `sender_avatar_url` | 可选，Agent/发送者头像的 http(s) 公网地址；注册/热重载时作为 `SenderProfile.avatar` 的 `public_url` 表示上报，用于投递到支持发送者头像的平台（如 Discord Webhook）。省略时发送者无头像。 |
 
 投递给 Agent 的文本（`{{delivery}}` / 内置格式）会在消息处于回复关系时附加 `（回复上下文：发送者: 被回复消息摘要）`，其中发送者身份来自 canonical 引用关系，即使目标房间没有平台原生引用也会保留。多条引用目标按顺序展示。
 

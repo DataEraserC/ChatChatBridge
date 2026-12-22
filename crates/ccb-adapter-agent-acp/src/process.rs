@@ -15,7 +15,7 @@ use ccb_proto::adapter_wire::{
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId, SenderId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
-use ccb_proto::profile::{RoomProfile, SenderProfile};
+use ccb_proto::profile::{AvatarInput, AvatarSet, RoomProfile, SenderProfile};
 use ccb_proto::room::Room;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -48,6 +48,10 @@ pub struct ProcessConfig {
     pub room_name: Option<String>,
     #[serde(default)]
     pub sender_name: Option<String>,
+    #[serde(default)]
+    pub room_avatar_url: Option<String>,
+    #[serde(default)]
+    pub sender_avatar_url: Option<String>,
     pub argv: Vec<String>,
     #[serde(default)]
     pub cwd: Option<String>,
@@ -123,6 +127,10 @@ struct AcpRoomSettings {
     room_name: Option<String>,
     #[serde(default)]
     sender_name: Option<String>,
+    #[serde(default)]
+    room_avatar_url: Option<String>,
+    #[serde(default)]
+    sender_avatar_url: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
     #[serde(default)]
@@ -204,6 +212,8 @@ impl ProcessConfig {
             sender_id: room_settings.sender_id,
             room_name: room_settings.room_name,
             sender_name: room_settings.sender_name,
+            room_avatar_url: room_settings.room_avatar_url,
+            sender_avatar_url: room_settings.sender_avatar_url,
             argv: connection_settings.argv,
             cwd: connection_settings.cwd,
             env: connection_settings.env,
@@ -299,6 +309,8 @@ impl ProcessConfig {
         if let Some(condition) = &self.wake_condition {
             condition.validate()?;
         }
+        validate_avatar_url("room_avatar_url", self.room_avatar_url.as_deref())?;
+        validate_avatar_url("sender_avatar_url", self.sender_avatar_url.as_deref())?;
         if self.batch_max_messages == 0 {
             return Err("batch_max_messages must be at least 1".into());
         }
@@ -488,26 +500,59 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     Ok(())
 }
 
+fn validate_avatar_url(field: &str, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if !(value.starts_with("http://") || value.starts_with("https://")) {
+        return Err(format!("{field} must be an http(s) URL"));
+    }
+    Ok(())
+}
+
+fn avatar_set_from_url(url: &Option<String>) -> Option<AvatarSet<AvatarInput>> {
+    url.as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| AvatarSet::new(vec![AvatarInput::public_url(url)]))
+}
+
 fn registration_for(config: &ProcessConfig) -> AdapterRegistration {
     let adapter_id = AdapterId::new(config.adapter_id.clone());
     let room_id = RoomId::new(config.room_id.clone());
     let sender_id = SenderId::new(config.sender_id.clone());
-    let room_profiles = config
-        .room_name
-        .as_ref()
-        .map(|name| {
-            vec![RoomProfile {
-                room_id: room_id.clone(),
-                name: Some(name.trim().to_string()),
-                avatar: None,
-            }]
+    let room_avatar = avatar_set_from_url(&config.room_avatar_url);
+    let sender_avatar = avatar_set_from_url(&config.sender_avatar_url);
+    let room_profiles = if config.room_name.is_some() || room_avatar.is_some() {
+        vec![RoomProfile {
+            room_id: room_id.clone(),
+            name: config
+                .room_name
+                .as_ref()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty()),
+            avatar: room_avatar,
+        }]
+    } else {
+        Vec::new()
+    };
+    let sender_profile = if config.sender_name.is_some() || sender_avatar.is_some() {
+        Some(SenderProfile {
+            nickname: config
+                .sender_name
+                .as_ref()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty()),
+            card: None,
+            avatar: sender_avatar,
         })
-        .unwrap_or_default();
-    let sender_profile = config.sender_name.as_ref().map(|name| SenderProfile {
-        nickname: Some(name.trim().to_string()),
-        card: None,
-        avatar: None,
-    });
+    } else {
+        None
+    };
     AdapterRegistration {
         rooms: vec![Room::new(room_id.clone(), adapter_id)],
         senders: vec![SenderBinding {
@@ -855,6 +900,8 @@ unknown_field = 1
             sender_id: "doubao".into(),
             room_name: None,
             sender_name: None,
+            room_avatar_url: None,
+            sender_avatar_url: None,
             argv: vec!["agent".into()],
             cwd: None,
             env: BTreeMap::new(),
@@ -888,5 +935,29 @@ unknown_field = 1
             wake_on_reply: true,
         });
         assert!(config.validate().unwrap_err().contains("wake_condition"));
+        config.wake_condition = None;
+        config.room_avatar_url = Some("ftp://example/avatar.png".into());
+        assert!(config.validate().unwrap_err().contains("room_avatar_url"));
+        config.room_avatar_url = Some("https://example.com/avatar.png".into());
+        config.sender_avatar_url = Some("https://example.com/avatar.png".into());
+        config.validate().unwrap();
+        let registration = registration_for(&config);
+        let room_avatar = registration.room_profiles[0]
+            .avatar
+            .as_ref()
+            .expect("room avatar");
+        assert!(matches!(
+            room_avatar.representations.as_slice(),
+            [AvatarInput::PublicUrl { url }] if url == "https://example.com/avatar.png"
+        ));
+        let sender_avatar = registration.senders[0]
+            .profile
+            .as_ref()
+            .and_then(|profile| profile.avatar.as_ref())
+            .expect("sender avatar");
+        assert!(matches!(
+            sender_avatar.representations.as_slice(),
+            [AvatarInput::PublicUrl { url }] if url == "https://example.com/avatar.png"
+        ));
     }
 }
