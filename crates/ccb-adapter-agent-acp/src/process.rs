@@ -38,30 +38,14 @@ pub enum AgentPermission {
     Reject,
 }
 
-fn deserialize_prompt_blocks<'de, D>(
-    deserializer: D,
-) -> Result<BTreeMap<String, Vec<PathBuf>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
+fn validate_prompt_file_paths(label: &str, paths: &[PathBuf]) -> Result<(), String> {
+    if paths
+        .iter()
+        .any(|path| path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty())
+    {
+        return Err(format!("{label} file path must not be empty"));
     }
-
-    let raw = BTreeMap::<String, OneOrMany>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .map(|(name, value)| {
-            let paths = match value {
-                OneOrMany::One(path) => vec![PathBuf::from(path)],
-                OneOrMany::Many(paths) => paths.into_iter().map(PathBuf::from).collect(),
-            };
-            (name, paths)
-        })
-        .collect())
+    Ok(())
 }
 
 fn validate_prompt_blocks(blocks: &BTreeMap<String, Vec<PathBuf>>) -> Result<(), String> {
@@ -80,12 +64,7 @@ fn validate_prompt_blocks(blocks: &BTreeMap<String, Vec<PathBuf>>) -> Result<(),
                 "prompt_blocks.{name} must specify at least one file"
             ));
         }
-        if paths
-            .iter()
-            .any(|path| path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty())
-        {
-            return Err(format!("prompt_blocks.{name} file path must not be empty"));
-        }
+        validate_prompt_file_paths(&format!("prompt_blocks.{name}"), paths)?;
     }
     Ok(())
 }
@@ -124,10 +103,10 @@ pub struct ProcessConfig {
     #[serde(default)]
     pub control_socket: Option<String>,
     #[serde(default)]
-    pub instructions: Option<String>,
+    pub instructions: Vec<PathBuf>,
     #[serde(default)]
     pub prompt_file: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_prompt_blocks")]
+    #[serde(default)]
     pub prompt_blocks: BTreeMap<String, Vec<PathBuf>>,
     #[serde(default)]
     pub wake_condition: Option<WakeCondition>,
@@ -186,10 +165,10 @@ struct AcpRoomSettings {
     #[serde(default)]
     sender_avatar_url: Option<String>,
     #[serde(default)]
-    instructions: Option<String>,
+    instructions: Vec<PathBuf>,
     #[serde(default)]
     prompt_file: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_prompt_blocks")]
+    #[serde(default)]
     prompt_blocks: BTreeMap<String, Vec<PathBuf>>,
     #[serde(default)]
     wake_condition: Option<WakeCondition>,
@@ -351,19 +330,13 @@ impl ProcessConfig {
             return Err("control_socket must not be empty".into());
         }
         if self
-            .instructions
-            .as_deref()
-            .is_some_and(|text| text.trim().is_empty())
-        {
-            return Err("instructions must not be empty".into());
-        }
-        if self
             .prompt_file
             .as_deref()
             .is_some_and(|path| path.trim().is_empty())
         {
             return Err("prompt_file must not be empty".into());
         }
+        validate_prompt_file_paths("instructions", &self.instructions)?;
         validate_prompt_blocks(&self.prompt_blocks)?;
         if let Some(condition) = &self.wake_condition {
             condition.validate()?;
@@ -905,11 +878,11 @@ unknown_field = 1
                 "sender_id": "doubao",
                 "room_name": "豆包房间",
                 "sender_name": "豆包",
-                "instructions": "你是测试 Agent",
+                "instructions": ["/opt/prompts/instructions.md"],
                 "prompt_file": "/opt/ccb/agent-prompt.md",
                 "prompt_blocks": {
                     "host_file_policy": ["/opt/prompts/policy-1.md", "/opt/prompts/policy-2.md"],
-                    "single": "/opt/prompts/single.md"
+                    "extra": ["/opt/prompts/extra.md"]
                 },
                 "wake_condition": {"contains_any": ["doubao", "豆包"]}
             }),
@@ -933,7 +906,10 @@ unknown_field = 1
         );
         assert_eq!(config.session_db_path, "/tmp/sessions.sqlite3");
         assert_eq!(config.prompt_timeout_secs, Some(42));
-        assert_eq!(config.instructions.as_deref(), Some("你是测试 Agent"));
+        assert_eq!(
+            config.instructions,
+            vec![PathBuf::from("/opt/prompts/instructions.md")]
+        );
         assert_eq!(
             config.prompt_file.as_deref(),
             Some("/opt/ccb/agent-prompt.md")
@@ -946,8 +922,8 @@ unknown_field = 1
             ])
         );
         assert_eq!(
-            config.prompt_blocks.get("single"),
-            Some(&vec![PathBuf::from("/opt/prompts/single.md")])
+            config.prompt_blocks.get("extra"),
+            Some(&vec![PathBuf::from("/opt/prompts/extra.md")])
         );
         assert_eq!(
             config
@@ -987,7 +963,7 @@ unknown_field = 1
             session_timeout_secs: None,
             prompt_timeout_secs: None,
             control_socket: None,
-            instructions: None,
+            instructions: Vec::new(),
             prompt_file: None,
             prompt_blocks: BTreeMap::new(),
             wake_condition: None,
@@ -1035,5 +1011,35 @@ unknown_field = 1
             sender_avatar.representations.as_slice(),
             [AvatarInput::PublicUrl { url }] if url == "https://example.com/avatar.png"
         ));
+    }
+
+    #[test]
+    fn prompt_file_settings_only_accept_arrays() {
+        let single_instructions = serde_json::json!({
+            "sender_id": "doubao",
+            "instructions": "/opt/prompts/instructions.md"
+        });
+        assert!(serde_json::from_value::<AcpRoomSettings>(single_instructions).is_err());
+
+        let single_block = serde_json::json!({
+            "sender_id": "doubao",
+            "prompt_blocks": {"host_file_policy": "/opt/prompts/policy.md"}
+        });
+        assert!(serde_json::from_value::<AcpRoomSettings>(single_block).is_err());
+
+        let arrays = serde_json::json!({
+            "sender_id": "doubao",
+            "instructions": ["/opt/prompts/instructions.md"],
+            "prompt_blocks": {"host_file_policy": ["/opt/prompts/policy.md"]}
+        });
+        let settings = serde_json::from_value::<AcpRoomSettings>(arrays).unwrap();
+        assert_eq!(
+            settings.instructions,
+            vec![PathBuf::from("/opt/prompts/instructions.md")]
+        );
+        assert_eq!(
+            settings.prompt_blocks.get("host_file_policy"),
+            Some(&vec![PathBuf::from("/opt/prompts/policy.md")])
+        );
     }
 }

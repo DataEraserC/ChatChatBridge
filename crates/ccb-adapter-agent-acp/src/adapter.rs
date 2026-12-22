@@ -116,7 +116,7 @@ pub struct AgentAdapterConfig {
     pub sender_id: String,
     pub room_name: Option<String>,
     pub sender_name: Option<String>,
-    pub instructions: Option<String>,
+    pub instructions: Vec<PathBuf>,
     pub prompt_file: Option<PathBuf>,
     pub wake_condition: Option<WakeCondition>,
     /// 是否在 prompt 中展示上次成功唤醒的消息 ID。
@@ -146,7 +146,7 @@ impl AgentAdapterConfig {
             sender_id: sender_id.into(),
             room_name: None,
             sender_name: None,
-            instructions: None,
+            instructions: Vec::new(),
             prompt_file: None,
             wake_condition: None,
             include_last_wake: true,
@@ -344,6 +344,20 @@ fn render_batch_fallback(requests: &[DeliverRequest]) -> String {
     }
 }
 
+fn read_prompt_files(label: &str, paths: &[PathBuf]) -> Result<String, String> {
+    let mut contents = Vec::with_capacity(paths.len());
+    for path in paths {
+        let content = std::fs::read_to_string(path)
+            .map_err(|error| format!("read {label} file {}: {error}", path.display()))?;
+        contents.push(
+            content
+                .trim_end_matches(|character| character == '\r' || character == '\n')
+                .to_string(),
+        );
+    }
+    Ok(contents.join("\n\n"))
+}
+
 fn render_prompt_blocks(
     template: &str,
     blocks: &BTreeMap<String, Vec<PathBuf>>,
@@ -360,18 +374,7 @@ fn render_prompt_blocks(
         };
         let name = after[..end].trim();
         if let Some(paths) = blocks.get(name) {
-            let mut contents = Vec::with_capacity(paths.len());
-            for path in paths {
-                let content = std::fs::read_to_string(path).map_err(|error| {
-                    format!("read prompt block {name} file {}: {error}", path.display())
-                })?;
-                contents.push(
-                    content
-                        .trim_end_matches(|character| character == '\r' || character == '\n')
-                        .to_string(),
-                );
-            }
-            output.push_str(&contents.join("\n\n"));
+            output.push_str(&read_prompt_files(&format!("prompt block {name}"), paths)?);
         }
         rest = &after[end + 2..];
     }
@@ -401,13 +404,12 @@ pub fn render_agent_prompt_template(
             None => "- 唤醒上下文：这是该房间的首次唤醒，暂无上次唤醒消息 ID；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。".to_string(),
         }
     };
-    let instructions_block = config
-        .instructions
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|extra| format!("\n补充说明：\n{extra}\n"))
-        .unwrap_or_default();
+    let instructions_text = read_prompt_files("instructions", &config.instructions)?;
+    let instructions_block = if instructions_text.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n补充说明：\n{instructions_text}\n")
+    };
     let agent_name = config
         .sender_name
         .as_deref()
@@ -1568,7 +1570,12 @@ mod tests {
         );
         config.room_name = Some("豆包生产房间".into());
         config.sender_name = Some("豆包".into());
-        config.instructions = Some("你是聊天与自然语言任务处理 Agent。".into());
+        let instructions_path = std::env::temp_dir().join(format!(
+            "ccb-agent-acp-instructions-{}.md",
+            std::process::id()
+        ));
+        std::fs::write(&instructions_path, "你是聊天与自然语言任务处理 Agent。").unwrap();
+        config.instructions = vec![instructions_path.clone()];
         config.prompt_file = Some(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/agent-prompt.md"),
         );
@@ -1659,6 +1666,7 @@ mod tests {
             reply_prompt.contains("回复上下文：豆包(doubao): 原始消息"),
             "missing reply context in {reply_prompt}"
         );
+        let _ = std::fs::remove_file(&instructions_path);
     }
 
     #[test]

@@ -36,9 +36,9 @@ prompt_timeout_secs = 300
 #   连接 settings: argv / cwd / env / permission / mcp_command / session_db_path /
 #                  initialize_timeout_secs / session_timeout_secs / prompt_timeout_secs /
 #                  control_socket
-#   房间 settings: sender_id / room_name / sender_name / instructions / prompt_file / wake_condition
-#   （可选：room_avatar_url / sender_avatar_url = http(s) 图片地址；include_last_wake = true/false，默认 true；batch_max_messages = 20，默认 20，1 表示不合并队列；
-#    prompt_blocks = { <name> = "/path/a.md" 或 ["/path/a.md", "/path/b.md"] }，模板中用 {{block:<name>}} 插入）
+#   房间 settings: sender_id / room_name / sender_name / prompt_file / wake_condition
+#   （可选：instructions = ["/path/instructions.md", ...]；room_avatar_url / sender_avatar_url = http(s) 图片地址；include_last_wake = true/false，默认 true；batch_max_messages = 20，默认 20，1 表示不合并队列；
+#    prompt_blocks = { <name> = ["/path/a.md", "/path/b.md"] }，仅支持文件路径数组，模板中用 {{block:<name>}} 插入）
 # 每个 ACP 适配器必须恰好有一条连接与一个绑定到该连接下的房间。
 
 # ACP 的 session_mode 与 config_options 不在此文件里：
