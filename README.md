@@ -17,11 +17,12 @@
 
 在线文档：<https://DataEraserC.github.io/ChatChatBridge/>
 
-CCB 文档按角色明确分成三类，请按你的身份选择：
+CCB 文档按角色明确分成四类，请按你的身份选择：
 
 | 文档分类 | 面向谁 | 入口 |
 | --- | --- | --- |
 | **用户文档** | 部署/运维 CCB、使用**官方适配器**（OneBot、Discord、ACP Agent）的人 | [`docs/users/README.md`](docs/users/README.md) |
+| **适配器开发者文档** | 接入新聊天平台或 Agent、实现外部适配器进程的开发者 | [`docs/adapter-developers/README.md`](docs/adapter-developers/README.md) |
 | **插件开发者文档** | 编写外部插件进程（权限/工具/指令）的开发者 | [`docs/plugin-developers/README.md`](docs/plugin-developers/README.md) |
 | **CCB 开发者文档** | 修改 CCB 核心、网关或官方适配器的贡献者 | [`docs/developers/README.md`](docs/developers/README.md) |
 

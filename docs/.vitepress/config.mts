@@ -13,12 +13,14 @@ export default withMermaid(
     srcExclude: ['README.md', 'running.md', 'handoff.md', 'plan/**'],
     rewrites: {
       'users/README.md': 'users/index.md',
+      'adapter-developers/README.md': 'adapter-developers/index.md',
       'plugin-developers/README.md': 'plugin-developers/index.md',
       'developers/README.md': 'developers/index.md'
     },
     themeConfig: {
       nav: [
         { text: '用户文档', link: '/users/' },
+        { text: '适配器开发者', link: '/adapter-developers/' },
         { text: '插件开发者', link: '/plugin-developers/' },
         { text: 'CCB 开发者', link: '/developers/' },
         {
@@ -49,6 +51,17 @@ export default withMermaid(
             items: [{ text: '运行、验证与排查', link: '/users/operations' }]
           }
         ],
+        '/adapter-developers/': [
+          {
+            text: '适配器开发者文档',
+            items: [
+              { text: '文档首页', link: '/adapter-developers/' },
+              { text: '协议与生命周期', link: '/adapter-developers/protocol' },
+              { text: '规范内容与平台渲染', link: '/adapter-developers/rendering' },
+              { text: '示例、测试与接入', link: '/adapter-developers/testing' }
+            ]
+          }
+        ],
         '/plugin-developers/': [
           {
             text: '插件开发者文档',
@@ -66,7 +79,6 @@ export default withMermaid(
             items: [
               { text: '文档首页', link: '/developers/' },
               { text: '架构与消息模型', link: '/developers/architecture' },
-              { text: '外部适配器协议', link: '/developers/adapter-protocol' },
               { text: '配置、数据库与热更新', link: '/developers/config-and-storage' },
               { text: '开发与发布流程', link: '/developers/contributing' }
             ]

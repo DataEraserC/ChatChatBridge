@@ -24,7 +24,8 @@ env -u CCB_ADAPTER_CONFIG_DB -u CCB_ADAPTER_ID \
 - 跨进程/跨 crate 数据统一使用 `ccb-proto` 类型和规范内容模型，禁止适配器私自消费其他平台私有 JSON 结构。
 - 来源归属与消息本体分离，归属文本统一用 `ccb_proto::port::attribution_text`；新的适配器必须遵循该约定（平台差异只在展示/发送拆分上，如 Discord spoiler、OneBot 拆消息）。
 - 文件契约：`file.path` 是适配器本机路径，适配器负责读取/中继；`file.url` 原样透传；文件准备失败不得发送部分消息或报告成功。
-- 用户文档（`docs/users/`）只覆盖官方适配器使用；内部协议、数据库私表、实验性字段放在 `docs/developers/`。修改对外配置字段或官方适配器行为时同步更新 `docs/users/` 和示例配置。
+- 用户文档（`docs/users/`）只覆盖官方适配器使用；内部实现、数据库私表、实验性字段放在 `docs/developers/`。修改对外配置字段或官方适配器行为时同步更新 `docs/users/` 和示例配置。
+- 修改适配器协议时同步更新 `docs/adapter-developers/`（`protocol.md`、`rendering.md`、`testing.md`）和 `crates/ccb-proto/src/adapter_wire.rs` / `port.rs` / `content.rs` 测试。
 - 修改插件契约时同步更新 `docs/plugin-developers/` 和 `crates/ccb-proto/src/plugin*.rs` 测试。
 - 不在仓库提交真实 `gateway.toml`、`bootstrap.toml`、`config.key`、SQLite 状态、token、Webhook URL、R2 密钥，也不要在测试/文档中写真实 QQ 号、群号、Discord 频道/消息 ID；必须示例时使用明显合成的占位值。
 - 文档和测试中的占位符统一用 `<...>` 或明显合成 ID；不要复制生产日志。
@@ -44,6 +45,7 @@ env -u CCB_ADAPTER_CONFIG_DB -u CCB_ADAPTER_ID \
   - 本地构建：`npm ci && npm run docs:build`；本地预览：`npm run docs:dev`。`node_modules`、`docs/.vitepress/dist`、`docs/.vitepress/cache` 不提交。
   - 文档保留为仓库内可直接阅读的 Markdown；页面由 `docs/` 生成，站内首页为 `docs/index.md`，`docs/handoff.md` / `docs/plan/` 等内部记录不进入站点。
   - 图示统一使用 Mermaid（` ```mermaid ` 代码块）或 Markdown 表格，避免字符画/ASCII 图；目录布局用表格而非树状字符画。
+- 适配器开发者文档入口：`docs/adapter-developers/README.md`。适配器协议字段、宿主交互或内容渲染契约变化必须更新 `protocol.md` 与 `rendering.md`，并检查 `testing.md`。
 - 插件开发者文档入口：`docs/plugin-developers/README.md`。插件协议字段/能力变化必须更新 `protocol.md` 与 `capabilities.md`。
-- CCB 开发者文档入口：`docs/developers/README.md`。架构、协议版本、数据库 schema、热更新语义变化必须更新对应页面。
-- 根 `README.md` 只放项目简介与三类文档入口，避免把长篇部署细节混回 README。
+- CCB 开发者文档入口：`docs/developers/README.md`。架构、数据库 schema、热更新语义变化必须更新对应页面。
+- 根 `README.md` 只放项目简介与四类文档入口，避免把长篇部署细节混回 README。

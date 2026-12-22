@@ -1,0 +1,132 @@
+# 规范内容与平台渲染
+
+适配器不直接转发平台私有消息结构，而是把入站事件转换成 `ccb-proto::content` 的规范内容，并把出站 `DeliverRequest.content` 渲染为目标平台消息。本页说明跨平台必须遵守的语义和常见平台差异的处理方式；协议字段与生命周期见 [适配器协议与生命周期](protocol.md)。
+
+## 1. 出站渲染总原则
+
+1. **来源归属与消息本体分离**：先发送独立归属消息，再发送正文/附件；不要把归属文本拼进正文，也不要把它当成内容段。
+2. **平台差异留在适配器内部**：分条、合并、spoiler、引用块/原生引用、上传接口等差异由适配器决定；适配器之间不直接通信，也不感知来源平台。
+3. **不把内部标识透传给平台**：`quote.message_id` 已经是 core 按目标房间解析好的原生 ID；其他平台的原生 ID、canonical MessageId、内部数据库 ID 不得出现在平台消息中。
+4. **未知内容安全降级**：无法表达的段用文本占位或引用块降级，不要让整次投递抛异常；但也不能把未发送报告为成功。
+
+### 来源归属
+
+归属文本由 `ccb_proto::port::attribution_text(&request)` 统一生成：
+
+```text
+[房间名(room_id)/发送者名(sender_id)]@M1,M2
+```
+
+名称缺失时对应部分只显示 `(完整 ID)`；`merged_room_ids` 超过一个时追加按 ID 排序的 `@M1,M2`，不超过一个时不显示。适配器可以按平台能力选择展示方式（例如 Discord 用 spoiler `||...||` 遮罩独立消息，OneBot 发独立纯文本消息），但必须保持“独立归属消息 + 独立正文/附件消息”的顺序。归属发送失败时不再发送正文/附件。
+
+## 2. 规范内容段
+
+`Message.content` / `DeliverRequest.content` 的规范形态：
+
+- 纯字符串等价于纯文本；
+- 对象形态为 `{"text": "<纯文本摘要>", "segments": [...]}`；`text` 用于查询和纯文本消费者，`segments` 保持原顺序和结构语义；
+- 顶层对象只接受 `text` / `segments`，未知顶层字段（例如旧误用的 `files`）解析失败。
+
+| 段类型 | 关键字段 | 出站渲染要求 |
+| --- | --- | --- |
+| `text` | `text` | 原样输出文本 |
+| `at` | `target` 或 `all: true` | 按平台能力渲染为提及；无法提及时降级为可见文本（如 `@all` / `@<id>`） |
+| `quote` | `message_id`，可选 `sender` / `text` | 见下方“引用与回复”；可同时出现多个，按顺序处理 |
+| `image` | `url`（http/https），可选 `name` / `mime` / `width` / `height` / `size` | 适配器自行下载并作为图片上传/发送；失败按平台能力回落链接或占位 |
+| `file` | `url`（http/https）或 `path`（适配器本机绝对路径），可选 `name` / `mime` / `size` | 适配器自行读取/下载并上传为文件；不能把 `path` 直接当文本发送 |
+| `opaque` | `platform`、`payload` | 仅来源平台适配器可以还原；其他适配器降级为 `[<platform> 消息段: <type>]` 占位 |
+
+未知段必须降级为文本占位（例如 `[未知消息段: video]`），不能让整条投递失败。
+
+纯文本消费者（Agent prompt、唤醒匹配、日志）使用 `ccb_proto::content::render_text`：图片显示为 `[图片: url]`，引用显示为 `[引用: id]`，不透明/未知段使用占位文字。
+
+## 3. 引用与回复
+
+跨平台引用解析**完全由 core 负责**，适配器只负责上报入站原生目标和渲染出站已解析结果。
+
+```mermaid
+flowchart LR
+    I[入站平台消息] -->|reply_to_native_id + additional_reply_to_native_ids| N[core 解析当前房间入站消息 / 历史投递]
+    N --> M[canonical Message.reply_to + reply_to_message_ids]
+    M -->|按目标房间解析| Q[DeliverRequest.content 中一个或多个 quote 段]
+    Q --> A[适配器按自身平台能力渲染]
+```
+
+入站侧：
+
+- 适配器只上报本房间内的平台原生消息 ID（第一目标 `reply_to_native_id`，额外目标按顺序放入 `additional_reply_to_native_ids`），不需要判断被回复的是本平台用户消息还是桥接投递。
+- 一条消息含多个回复目标时，全部按顺序上报；适配器也可以在 `content.segments` 中放入对应的 `quote` 占位段，但 core 入站时会根据解析结果重建引用段并丢弃无法解析的来源平台 ID。
+- 平台只支持单引用（例如 Discord 的 `message_reference.message_id`）时只填第一目标即可，剩余字段留空。
+
+出站侧：
+
+- `quote.message_id` 已是目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是 core 生成的中性摘要。
+- 支持原生引用的平台（如 OneBot 的 `reply` 段）只使用 `message_id`，多个 `quote` 按顺序映射为多个原生回复段放在正文消息中。
+- 不支持原生引用的平台按顺序渲染引用块，例如 `> 发送者: 摘要`；摘要缺失时使用 `[引用消息 <message_id>]` 占位。注意像 Discord 平台本身支持原生 `message_reference` 回复，但官方适配器当前走 Webhook Execute，该接口不支持此字段，因此官方实现用引用块；其他适配器若有支持原生引用的发送通路，应直接复用 `quote.message_id`。
+- 多个 `quote` 不得合并丢失目标；若平台一条消息只能引用一个，适配器按平台能力选择拆分正文或全部以引用块呈现，但不得把多个目标拼成伪造的原生引用。
+- Agent/插件生成内容中的 `quote.message_id` 可能是 canonical MessageId；网关会在每次投递前按目标房间解析并替换，适配器不应再解析 canonical ID。
+
+## 4. 图片与文件
+
+### 图片 `image.url`
+
+- `image.url` 必须是投递时任意适配器可直接 GET 的 http(s) 地址，可能是来源平台短期签名 URL。
+- 消费适配器必须自己下载再上传/发送，不假设目标平台服务器能访问来源 URL。
+- 图片下载或上传失败时按平台能力降级（例如 Discord 回落 embeds，其他平台回落文本链接/占位），不能谎报成功。
+- 平台私有引用（如 QQ `base64://`）在入站时应保留为 `opaque`，不要硬塞进 `image.url`；其他平台看到 `opaque` 会降级为占位。
+
+### 文件 `file.url` / `file.path`
+
+- `file.url` 必须是 http(s)，适配器自行下载后上传。
+- `file.path` 是**适配器所在执行环境**可读的绝对路径；消费适配器必须自行读取并上传为文件，不能把路径当文本发送。
+- 如果适配器运行在容器/Podman 等与网关不同文件系统的环境，不能假设 `file.path` 在容器内可见。推荐在适配器内部提供按连接配置的只读 HTTP 文件中继（类似 OneBot 的 `settings.file_relay_base`）：适配器把本地路径复制到中继目录并替换为容器内可访问的短期 URL，再交给平台上传接口。该差异属于适配器配置与实现，不需要 core 感知容器。
+- 官方 OneBot 的约定：发布前先准备全部文件；任一文件读取/中继失败则整次投递失败且不发送任何已准备消息，避免只发文字却报告成功。其他适配器也应保证“准备失败不会留下半截投递却返回 sent”。
+
+### 出站媒体准备顺序
+
+建议在发送任何平台动作前完成所有媒体下载/读取/校验，再按“归属消息 → 正文（含引用/提及/文本） → 附件/文件”发送；具体能否文字与文件混发由各平台决定：
+
+- OneBot 不支持文字与文件混发：文字/提及/引用正文一条消息，每个文件一条独立上传消息。
+- Discord 支持 multipart：正文与附件合并为单条消息（受平台大小/数量限制），图片失败可回落 embeds，文件失败回落链接/占位。
+
+## 5. 头像与房间资料
+
+### 入站上报
+
+适配器可以在注册、入站和 `update_room` 中上报展示资料：
+
+- `RoomProfile { name?, avatar? }`；
+- `SenderProfile { nickname?, card?, name?, avatar? }` 等字段以 `ccb_proto::profile` 结构为准；
+- `AvatarSet<AvatarInput>` 支持两种表示：`blob { media_type, data_base64 }` 与 `public_url { url }`。
+
+网关会将房间名/头像和发送者资料保存快照并按内容哈希去重；缺失时回退到完整 ID/`sender_id`。适配器应尽量上报展示名，避免跨平台消息全是数字 ID。
+
+### 出站使用
+
+`DeliverRequest` 中已展开为：
+
+- `origin_room_name` / `sender_name`：用于归属文本和平台展示名；
+- `origin_room_avatar` / `sender_avatar`：`AvatarSet<AvatarRepresentation>`，其中 `blob` 只给 `hash` 与 `media_type`，`public_url` 给 URL。
+
+适配器按自身能力选一种：
+
+- 直接使用 `public_url`；
+- 或对 `blob.hash` 发送 `fetch_avatar { request_id, hash }` 向网关取字节快照（投递期间同步请求，需正确处理 `avatar_blob` 响应），再上传到平台或套用可访问模板；
+- 全部失败时省略头像，不要因此让整条消息失败。
+
+平台允许更新房间资料时，可在运行期发送 `update_room`，但只能更新本适配器注册的房间。
+
+## 6. 平台差异与降级清单
+
+| 场景 | 推荐处理 |
+| --- | --- |
+| 平台不支持原生引用 | 引用块渲染；多个 quote 按顺序渲染 |
+| 平台一条消息只能引用一个目标 | 按平台能力拆分正文或全部降级为引用块，不能伪造原生引用 |
+| 平台支持原生引用但发送接口不支持（如 Webhook） | 明确实现降级为引用块，保留 `quote.message_id` 供未来切换发送通路复用 |
+| 平台不支持文字与文件混发 | 归属消息、正文消息、文件消息拆分发送，顺序稳定 |
+| 媒体准备失败 | 按平台能力回落占位/链接；不得部分发送却报告完整成功 |
+| 未知段 / 非本平台 opaque | 文本占位降级，不导致整条失败 |
+| 头像获取失败 | 省略头像/使用默认名，不阻塞消息 |
+| 平台私有限制（提及策略、静音、长度截断） | 在适配器内实现并在用户文档说明，超限时按平台规则截断或拆分，保持结果真实 |
+
+实现完成后，回到 [示例、测试与接入](testing.md) 检查测试覆盖与提交清单。

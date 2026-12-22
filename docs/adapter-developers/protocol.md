@@ -1,10 +1,25 @@
-# 外部适配器协议 `adapter_wire`
+# 适配器协议与生命周期 `adapter_wire`
 
-本文档面向实现或维护 CCB 适配器的开发者。官方适配器（OneBot/Discord/ACP）均使用该协议作为独立子进程运行，不链接进 `ccb-gateway`。类型定义见 `crates/ccb-proto/src/adapter_wire.rs`、`port.rs`、`room.rs`、`profile.rs`、`content.rs`。
+本文档面向实现或维护 CCB 适配器的开发者。官方适配器（OneBot/Discord/ACP）也作为独立子进程运行该协议，不链接进 `ccb-gateway`。类型定义见 `crates/ccb-proto/src/adapter_wire.rs`、`port.rs`、`room.rs`、`profile.rs`、`content.rs`。
 
 - 协议版本：`ADAPTER_WIRE_VERSION = 5`
 - 传输：stdio 行分隔 JSON（每行一个完整 JSON 对象），stdout 仅用于协议消息；调试日志写 stderr
 - 启动后**第一条有效消息必须是 `register`**，之后双向收发
+
+```mermaid
+sequenceDiagram
+    participant A as 适配器进程
+    participant G as ccb-gateway
+    A->>G: register(version, adapter_id, rooms, senders, room_profiles)
+    G-->>A: registered / 校验失败关闭进程
+    A->>G: ingest(request_id, envelope)
+    G-->>A: ingest_result(request_id, Accepted/Duplicate/IgnoredEcho)
+    G->>A: deliver(request_id, DeliverRequest)
+    A-->>G: deliver_result(request_id, Sent/Failed/Unknown/Skipped)
+    G->>A: reload_config(request_id)
+    A-->>G: reloaded(request_id, AdapterReloadOutcome)
+    G->>A: shutdown
+```
 
 ## 1. 注册
 
@@ -14,21 +29,21 @@
 {
   "type": "register",
   "version": 5,
-  "adapter_id": "qq",
+  "adapter_id": "demo",
   "rooms": [
-    {"id": "qq:group/<group-id>", "adapter_id": "qq", "capabilities": {}}
+    {"id": "demo:room/<room-id>", "adapter_id": "demo", "capabilities": {}}
   ],
   "senders": [
     {
-      "room_id": "agent:doubao/room-1",
-      "sender_id": "doubao",
-      "profile": {"name": "豆包", "avatar": null}
+      "room_id": "agent:demo/room-1",
+      "sender_id": "demo",
+      "profile": {"name": "Demo Agent", "avatar": null}
     }
   ],
   "room_profiles": [
     {
-      "room_id": "qq:group/<group-id>",
-      "name": "测试群",
+      "room_id": "demo:room/<room-id>",
+      "name": "示例房间",
       "avatar": null
     }
   ]
@@ -73,8 +88,8 @@
 
 ```json
 {
-  "room_id": "qq:group/<group-id>",
-  "sender_id": "<qq-user-id>",
+  "room_id": "demo:room/<room-id>",
+  "sender_id": "<platform-user-id>",
   "native_message_id": "<platform-message-id>",
   "content": {"text": "你好", "segments": [{"type": "text", "text": "你好"}]},
   "reply_to_native_id": null,
@@ -92,34 +107,47 @@
 
 `reply_to_native_id` 填写本房间内的平台原生消息 ID（例如 QQ 的 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。平台支持一条消息同时回复多条时，把第一目标继续放在 `reply_to_native_id`，其余按顺序放入可选的 `additional_reply_to_native_ids`；`InboundEnvelope::reply_to_native_ids()` 会合并、去空并去重，旧适配器只填 `reply_to_native_id` 仍完全兼容。网关会同时在房间入站消息和目标房间历史投递里查这些 ID，把回复关系落到 canonical `Message.reply_to`（第一目标）和 `Message.reply_to_message_ids`（完整列表）；生成投递时再按目标房间逐个解析成目标平台原生 ID。
 
-## 4. 投递请求
+`origin_bridge_id` 用于标识消息/投递是否由本桥自身产生，避免回环；`sender_profile` 用于展示发送者名称和头像，缺失时网关回退到 `sender_id`。
+
+## 4. 投递契约
 
 `DeliverRequest`：
 
 ```json
 {
   "message_id": "msg-1",
-  "target_room_id": "qq:group/<group-id>",
-  "origin_room_id": "agent:doubao/room-1",
-  "speaker": "doubao",
+  "target_room_id": "demo:room/<room-id>",
+  "origin_room_id": "agent:demo/room-1",
+  "speaker": "demo",
   "content": {"text": "...", "segments": [{"type": "text", "text": "..."}]},
-  "origin_room_name": "豆包房间",
+  "origin_room_name": "示例房间",
   "origin_room_avatar": null,
-  "sender_name": "豆包",
+  "sender_name": "Demo Agent",
   "sender_avatar": null,
   "merged_room_ids": ["demo-room"]
 }
 ```
 
-- 来源归属文本使用 `ccb_proto::port::attribution_text(&request)`；适配器先发送独立归属消息，再发送正文/附件。
-- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。一条消息可以按顺序携带多个 `quote` 段（对应多个引用目标）。支持原生引用的适配器只用 `message_id`（如 OneBot 把每个 `quote` 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 逐个渲染引用块；适配器禁止自行猜测其他平台 ID。入站扩展上报 `reply_to_native_id` 与 `additional_reply_to_native_ids`；Agent/插件生成内容里的 `quote.message_id` 使用 canonical MessageId，由网关解析为各目标房间原生 ID。
+适配器需要遵守的契约：
+
+- 来源归属与消息本体分离，统一使用 `ccb_proto::port::attribution_text(&request)` 生成归属文本；适配器先发送独立归属消息，再发送正文/附件，归属发送失败时不要再发送正文/附件。具体展示差异见 [规范内容与平台渲染](rendering.md)。
+- `content` 的 `quote` 段已经由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender`/`text` 是平台无关摘要。支持原生引用的适配器只使用 `message_id`；不支持原生引用的适配器用 `sender`/`text` 渲染为引用块。一个 `content` 可以按顺序包含多个 `quote` 段，适配器必须按顺序处理全部引用目标，禁止自行猜测其他平台 ID。
+- 所有 `image`/`file` 媒体必须由适配器自己下载/读取后上传，不能假设目标平台能直接抓取来源 URL；具体规则见 [规范内容与平台渲染](rendering.md)。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
-- 投递结果 `DeliverOutcome`：
-  - `{"status":"sent","native_id":"..."}`
-  - `{"status":"failed","error":"...","retryable":true|false}`
-  - `{"status":"unknown","error":null}`
-  - `{"status":"skipped","reason":"..."}`
-- `Failed` 是否可重试由适配器判断；`Unknown` 表示丢确认，不自动重试；`Skipped` 必须带原因，是终态。
+
+投递结果 `DeliverOutcome`：
+
+- `{"status":"sent","native_id":"..."}`：已发送，`native_id` 必须是该目标房间内非空且不重复的消息 ID；
+- `{"status":"failed","error":"...","retryable":true|false}`：发送失败，是否可重试由适配器判断；
+- `{"status":"unknown","error":null}`：发送结果不确定（例如丢确认、超时），不自动重试，避免重复发送；
+- `{"status":"skipped","reason":"..."}`：按策略跳过，必须带原因，是终态。
+
+状态机语义（由网关保证，适配器只需返回结果）：
+
+- `pending` → `sent` / `failed` / `unknown` / `skipped`；终态不会自动重试。
+- 返回 `Sent` 后如果后台发送才失败，适配器可发送 `delivery_update` 纠正为 `failed`/`unknown`/`skipped`；网关校验目标房间归属后更新。
+- `unknown` 可由操作者通过 `ccb:retry_delivery` 显式重新入队为 `pending`；`skipped` 与已确认终态不会被自动重试。
+- `Sent` 之后异步失败不会自动重试，避免重复投递。
 
 ## 5. 配置加载与热更新
 
@@ -135,23 +163,29 @@
 - 可热更新的配置就地生效（例如 OneBot 复用 URL/token 未变的连接，重建变化的连接；Discord 更新房间/Webhook/超时；ACP 更新非进程配置）；
 - 进程级配置变化（如 ACP `argv`/`cwd`/`env`）返回 `restart_required = true`，网关关闭旧进程按新配置重启；
 - 重载失败或注册被拒绝时，网关关闭适配器并按退避策略重启（初始 500ms，每次失败翻倍，上限 10s；成功后重置）；
-- 适配器进程退出检测后按同样退避重启；重启窗口内路由到该适配器的投递保持 `pending`，重启成功后 flush；请求写入后进程退出/断开/超时则结果记 `unknown` 不自动重试。
+- 不通过 `CCB_ADAPTER_CONFIG_DB` 托管的适配器应使用自己的独立参数/配置，并在 `reload_config` 中返回当前注册信息或 `restart_required`。
 
-## 6. 官方适配器示例与测试
+## 6. 进程生命周期与监督
 
-- `crates/ccb-adapter-fixture`：测试用假适配器进程，验证 stdio 协议、注册校验、投递结果、重启/热更新行为。
-- `crates/ccb-adapter-onebot`：官方 OneBot 适配器；`tests/onebot.rs` 含假 OneBot WS 与 relay 上传测试。注意文件中继按连接 `settings.file_relay_base` 启用，服务端参数 `--file-relay-listen`/`--file-relay-dir`/`--file-relay-max-bytes` 为进程级共享，至少一条连接启用才监听；DB 模式下拒绝进程级 `--file-relay-base`。
-- `crates/ccb-adapter-discord`：官方 Discord 适配器；测试覆盖 Webhook 出站、Bot 入站、附件与头像偏好/R2。
-- `crates/ccb-adapter-agent-acp`：官方 ACP 适配器；覆盖 ACP 会话/回复/断线重连/选项校验和 MCP 工具面。
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Running: register 校验通过
+    Starting --> Backoff: 启动超时 / 协议错误 / register 失败
+    Running --> Backoff: 进程退出 / 断线 / 请求超时
+    Running --> Running: reload_config 成功
+    Running --> Backoff: reload 失败 / restart_required
+    Backoff --> Starting: 退避后重启
+    Running --> [*]: shutdown
+```
 
-自定义适配器的推荐集成测试方式：编写一个轻量 fake adapter（或复用 fixture 模式），通过 `ccb-gateway` 配置拉起独立子进程，验证 `register`、`ingest`、`deliver`、`delivery_update` 和 `reload_config` 的端到端行为；不要直接调用 core 内部函数绕过协议。
+- 网关配置 `startup_timeout_secs`、`deliver_timeout_secs` 分别限制启动注册与单次投递等待时间。
+- 进程退出检测后按同样退避策略重启；重启窗口内路由到该适配器的投递保持 `pending`，重启成功后 flush；请求写入后进程退出/断开/超时则结果记 `unknown` 不自动重试。
+- 重启后适配器必须重新发送 `register`，且房间集合与 MCP sender 绑定必须与初次一致；否则网关关闭新进程并继续退避。
+- 适配器可以对任一 host 请求返回错误 `WireResult`，但必须用相同的 `request_id` 配对；stdout 绝不能输出非协议 JSON 或日志行。
 
-## 7. 开发检查清单
+## 7. 版本与兼容性
 
-1. 第一条输出必须是 `register`，版本号匹配；stdout 不输出非 JSON 噪声。
-2. 房间 ID、`adapter_id`、sender 绑定通过网关注册校验；重启后保持一致。
-3. 正确处理 echo 回环（返回 `IgnoredEcho`），避免自己消息无限循环。
-4. 严格遵守规范内容段语义：自己下载/上传图片与文件，未知段占位降级，不把 `file.path` 当文本发送。
-5. 明确投递结果：成功返回 `native_id`；不可恢复错误不要标记为可重试；无法确认用 `unknown`；按策略跳过用 `skipped + reason`。
-6. 支持 `reload_config`，用正确的 `request_id` 回复 `reloaded`；进程级配置变化返回 `restart_required=true`。
-7. 更新本页、用户文档中对应官方适配器页面，以及受影响的测试。
+- 当前版本号是 `ADAPTER_WIRE_VERSION = 5`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。
+- 协议新增可选字段时旧适配器/旧网关仍按缺省值工作；适配器应忽略未知的非关键展示字段，但不要依赖未文档化的内部字段。
+- 修改 `ccb-proto` 的适配器契约时必须同步更新本页、[规范内容与平台渲染](rendering.md)、[示例与测试](testing.md)，并更新受影响的网关与适配器测试。
