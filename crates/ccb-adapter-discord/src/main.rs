@@ -910,7 +910,16 @@ fn render_content(content: &Value) -> Result<RenderedContent, String> {
                     text.push_str(&target);
                 }
             }
-            ContentSegment::Quote { .. } => {}
+            ContentSegment::Quote {
+                message_id,
+                sender,
+                text: preview,
+            } => append_quote_block(
+                &mut text,
+                &message_id,
+                sender.as_deref(),
+                preview.as_deref(),
+            ),
             ContentSegment::Image(image) => {
                 if media.len() < MAX_IMAGES {
                     media.push(MediaSegment::Image(image));
@@ -925,6 +934,31 @@ fn render_content(content: &Value) -> Result<RenderedContent, String> {
         }
     }
     Ok(RenderedContent { text, media })
+}
+
+fn append_quote_block(
+    text: &mut String,
+    message_id: &str,
+    sender: Option<&str>,
+    preview: Option<&str>,
+) {
+    let sender = sender.map(str::trim).filter(|value| !value.is_empty());
+    let preview = preview.map(str::trim).filter(|value| !value.is_empty());
+    let summary = match (sender, preview) {
+        (Some(sender), Some(preview)) => format!("{sender}: {preview}"),
+        (Some(sender), None) => format!("{sender}: [引用消息 {message_id}]"),
+        (None, Some(preview)) => preview.to_string(),
+        (None, None) => format!("[引用消息 {message_id}]"),
+    };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // Discord Webhook 暂不支持原生 message_reference；用引用块把被引用消息展示在正文消息开头。
+    for line in summary.lines() {
+        text.push_str("> ");
+        text.push_str(line);
+        text.push('\n');
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1662,6 +1696,36 @@ mod tests {
         let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(payload["content"], "hi @7 all@everyone");
         assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(42)]||");
+    }
+
+    #[test]
+    fn payload_renders_quote_as_blockquote() {
+        let mut req = request(Some("Alice"), "42");
+        req.content = json!({
+            "text": "回复",
+            "segments": [
+                {
+                    "type": "quote",
+                    "message_id": "900000000000000001",
+                    "sender": "Bob",
+                    "text": "原消息内容"
+                },
+                {"type": "text", "text": "回复"}
+            ]
+        });
+        let (attr, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(42)]||");
+        assert_eq!(payload["content"], "> Bob: 原消息内容\n回复");
+
+        req.content = json!({
+            "text": "再回复",
+            "segments": [
+                {"type": "quote", "message_id": "m-2"},
+                {"type": "text", "text": "再回复"}
+            ]
+        });
+        let (_, payload) = webhook_payloads(&req, None).unwrap();
+        assert_eq!(payload["content"], "> [引用消息 m-2]\n再回复");
     }
 
     #[test]

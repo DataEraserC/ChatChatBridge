@@ -15,7 +15,9 @@
 //!
 //! - `text`：`{"type":"text","text":"..."}`
 //! - `at`：`{"type":"at","target":"<平台用户 ID>","all":false}`（`all=true` 表示 @全体）
-//! - `quote`：`{"type":"quote","message_id":"<来源平台消息 ID>"}`
+//! - `quote`：`{"type":"quote","message_id":"<目标平台消息 ID>"}`；可选 `sender` / `text`
+//!   保存被引用消息的展示摘要，供不支持原生引用的平台渲染引用块，支持原生引用的平台可忽略。
+//!   具体平台消息 ID 由 core 在投递前按目标房间解析；适配器只使用投递请求里的目标房间 ID。
 //! - `image`：`{"type":"image","url":"https://...", ...}`；可选 `name`、`mime`、`width`、
 //!   `height`、`size` 描述媒体。
 //! - `file`：`{"type":"file","url":"https://...","name":"..."}` 或
@@ -171,6 +173,8 @@ pub enum ContentSegment {
     },
     Quote {
         message_id: String,
+        sender: Option<String>,
+        text: Option<String>,
     },
     Image(ImageSegment),
     File(FileSegment),
@@ -199,7 +203,7 @@ impl ContentSegment {
                     format!("@{target}")
                 }
             }
-            ContentSegment::Quote { message_id } => format!("[引用: {message_id}]"),
+            ContentSegment::Quote { message_id, .. } => format!("[引用: {message_id}]"),
             ContentSegment::Image(image) => image_placeholder(image),
             ContentSegment::File(file) => {
                 format!("[文件: {} {}]", file.display_name(), file.source())
@@ -224,6 +228,25 @@ impl ParsedContent {
             _ => None,
         })
     }
+}
+
+/// 被引用消息的展示摘要：过滤 `quote` 自身后渲染，并截断到适合引用块的短文本。
+pub fn quote_preview(content: &Value) -> String {
+    let text = match parse_content(content) {
+        Ok(parsed) => parsed
+            .segments
+            .iter()
+            .filter(|segment| !matches!(segment, ContentSegment::Quote { .. }))
+            .map(ContentSegment::placeholder_text)
+            .collect::<String>(),
+        Err(_) => render_text(content),
+    };
+    let trimmed = text.trim();
+    let mut out: String = trimmed.chars().take(160).collect();
+    if trimmed.chars().count() > 160 {
+        out.push('…');
+    }
+    out
 }
 
 /// 校验媒体取回地址：必须是 http(s) URL。
@@ -304,9 +327,21 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
             target: string_field("target"),
             all: object.get("all").and_then(Value::as_bool).unwrap_or(false),
         },
-        "quote" => ContentSegment::Quote {
-            message_id: string_field("message_id"),
-        },
+        "quote" => {
+            let optional_field = |key: &str| {
+                object
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            ContentSegment::Quote {
+                message_id: string_field("message_id"),
+                sender: optional_field("sender"),
+                text: optional_field("text"),
+            }
+        }
         "image" => ContentSegment::Image(parse_image_segment(object)?),
         "file" => ContentSegment::File(parse_file_segment(object)?),
         "opaque" => ContentSegment::Opaque {
@@ -470,6 +505,28 @@ mod tests {
             &parsed.segments[4],
             ContentSegment::Unknown { kind, .. } if kind == "sticker"
         ));
+    }
+
+    #[test]
+    fn parses_quote_metadata_and_builds_preview_without_nested_quote() {
+        let parsed = parse_content(&json!({"segments": [
+            {"type": "quote", "message_id": "7", "sender": "Bob", "text": "原文"},
+            {"type": "text", "text": "回复"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            parsed.segments[0],
+            ContentSegment::Quote {
+                message_id: "7".into(),
+                sender: Some("Bob".into()),
+                text: Some("原文".into()),
+            }
+        );
+        let preview = quote_preview(&json!({"segments": [
+            {"type": "quote", "message_id": "old"},
+            {"type": "text", "text": "只保留正文"}
+        ]}));
+        assert_eq!(preview, "只保留正文");
     }
 
     #[test]

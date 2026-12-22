@@ -14,7 +14,7 @@ use ccb_proto::profile::{
     SenderProfile, SenderSnapshot,
 };
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlushReport {
@@ -95,6 +95,42 @@ fn apply_delivery_outcome<R: Repository>(
             delivery.skip_reason = Some(reason);
             DeliveryEffect::Skipped
         }
+    }
+}
+
+fn replace_quote_segment(content: &Value, quote: Option<Value>) -> Value {
+    let (text, mut segments) = match content {
+        Value::String(text) => {
+            let segments = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "text", "text": text})]
+            };
+            (text.clone(), segments)
+        }
+        Value::Object(object) => {
+            let text = object
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let segments = match object.get("segments").and_then(Value::as_array) {
+                Some(segments) => segments.clone(),
+                None if !text.is_empty() => vec![json!({"type": "text", "text": text})],
+                None => Vec::new(),
+            };
+            (text, segments)
+        }
+        _ => return content.clone(),
+    };
+    segments.retain(|segment| segment.get("type").and_then(Value::as_str) != Some("quote"));
+    if let Some(quote) = quote {
+        segments.insert(0, quote);
+    }
+    if segments.is_empty() {
+        json!({"text": text})
+    } else {
+        json!({"text": text, "segments": segments})
     }
 }
 
@@ -357,6 +393,87 @@ impl<R: Repository> Bridge<R> {
             .map_err(|e| CoreError::new(ErrorCode::InvalidArgument, e.to_string()))
     }
 
+    /// 解析平台原生回复目标：先查该房间自己的入站消息，再查该房间内的历史投递。
+    /// 后者让“回复桥接过来的消息”能映射回最初那条 canonical Message。
+    fn resolve_reply_target(&self, room_id: &RoomId, native_id: &str) -> Option<MessageId> {
+        self.repo.message_by_native(room_id, native_id).or_else(|| {
+            self.repo
+                .delivery_by_native_id(room_id, native_id)
+                .map(|key| key.message_id)
+        })
+    }
+
+    /// 取一条 canonical Message 在目标房间里的原生消息 ID：
+    /// 目标就是来源房间时用入站原生 ID，否则查该消息投递到目标房间后的 `native_id`。
+    fn native_message_id_in_room(
+        &self,
+        message: &Message,
+        target_room_id: &RoomId,
+    ) -> Option<String> {
+        if &message.origin_room_id == target_room_id {
+            return message
+                .native_message_id
+                .clone()
+                .filter(|id| !id.trim().is_empty());
+        }
+        self.repo
+            .get_delivery(&DeliveryKey {
+                message_id: message.id.clone(),
+                target_room_id: target_room_id.clone(),
+            })
+            .filter(|delivery| delivery.status == DeliveryStatus::Sent)
+            .and_then(|delivery| delivery.native_id)
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    /// 为一次具体投递重写正文里的 `quote` 段：
+    /// 引用关系只由 core 这一处按目标房间解析成该房间的原生消息 ID，
+    /// 适配器不需要知道来源平台，也不会看到目标平台无法解析的外部 ID。
+    fn content_for_target(&self, message: &Message, target_room_id: &RoomId) -> Value {
+        // 只有平台入站消息的 reply_to 是跨平台回复关系；CCB 自己生成的命令回复保持原内容。
+        if message.native_message_id.is_none() {
+            return message.content.clone();
+        }
+        let Some(reply_to) = &message.reply_to else {
+            if message
+                .content
+                .get("segments")
+                .and_then(Value::as_array)
+                .is_some_and(|segments| {
+                    segments
+                        .iter()
+                        .any(|segment| segment.get("type").and_then(Value::as_str) == Some("quote"))
+                })
+            {
+                return replace_quote_segment(&message.content, None);
+            }
+            return message.content.clone();
+        };
+        let mut quote = None;
+        if let Some(referenced) = self.repo.get_message(reply_to)
+            && let Some(target_native_id) =
+                self.native_message_id_in_room(&referenced, target_room_id)
+        {
+            let sender = referenced
+                .sender_snapshot_id
+                .as_ref()
+                .and_then(|id| self.repo.get_sender_snapshot(id))
+                .and_then(|snapshot| snapshot.display_name().map(str::to_string))
+                .unwrap_or_else(|| referenced.speaker.clone());
+            let preview = ccb_proto::content::quote_preview(&referenced.content);
+            let mut segment = json!({
+                "type": "quote",
+                "message_id": target_native_id,
+                "sender": sender,
+            });
+            if !preview.is_empty() {
+                segment["text"] = json!(preview);
+            }
+            quote = Some(segment);
+        }
+        replace_quote_segment(&message.content, quote)
+    }
+
     /// 入站消息：落 canonical Message、按 origin_room 投影并创建投递。
     /// Delivery 不是 Message，不会触发二次广播。
     pub fn ingest(&mut self, envelope: InboundEnvelope) -> Result<IngestOutcome, CoreError> {
@@ -387,7 +504,7 @@ impl<R: Repository> Bridge<R> {
         let reply_to = envelope
             .reply_to_native_id
             .as_deref()
-            .and_then(|native| self.repo.message_by_native(&room.id, native));
+            .and_then(|native| self.resolve_reply_target(&room.id, native));
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot = match envelope.sender_profile.clone() {
             Some(profile) => self.apply_sender_profile(&room.id, &envelope.sender_id, profile)?,
@@ -652,12 +769,13 @@ impl<R: Repository> Bridge<R> {
                 .intersection(&target_memberships)
                 .cloned()
                 .collect();
+            let content = self.content_for_target(&message, &delivery.target_room_id);
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
                 target_room_id: delivery.target_room_id.clone(),
                 origin_room_id: message.origin_room_id,
                 speaker: message.speaker,
-                content: message.content,
+                content,
                 origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
                 origin_room_avatar: self.resolve_avatar(
                     room_snapshot

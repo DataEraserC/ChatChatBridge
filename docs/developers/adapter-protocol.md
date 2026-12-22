@@ -89,6 +89,8 @@
 - `Duplicate { message_id }`
 - `IgnoredEcho`（适配器回显桥自己的投递时必须得到该结果，不产生新消息）
 
+`reply_to_native_id` 填写本房间内的平台原生消息 ID（例如 QQ 的 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。网关会同时在房间入站消息和目标房间历史投递里查这个 ID，把回复关系落到 canonical `Message.reply_to`；生成投递时再按目标房间解析成目标平台原生 ID。
+
 ## 4. 投递请求
 
 `DeliverRequest`：
@@ -109,6 +111,7 @@
 ```
 
 - 来源归属文本使用 `ccb_proto::port::attribution_text(&request)`；适配器先发送独立归属消息，再发送正文/附件。
+- `content` 中的 `quote` 段已由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是平台无关的展示摘要。支持原生引用的适配器只用 `message_id`（如 OneBot 映射为 `reply` 段），不支持原生引用的适配器可用 `sender` / `text` 渲染引用块；适配器禁止自行猜测其他平台 ID。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
 - 投递结果 `DeliverOutcome`：
   - `{"status":"sent","native_id":"..."}`

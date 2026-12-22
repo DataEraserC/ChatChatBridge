@@ -426,6 +426,65 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
 }
 
 #[test]
+fn deliver_quote_sends_attribution_then_quoted_body_message() {
+    let counter = std::sync::atomic::AtomicI64::new(9100);
+    let server = fake_server(move |action| {
+        assert_eq!(action["action"], "send_group_msg");
+        let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-quote"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("discord:channel/9"),
+                speaker: "u1".into(),
+                content: json!({
+                    "text": "回答",
+                    "segments": [
+                        {
+                            "type": "quote",
+                            "message_id": "778899",
+                            "sender": "Alice",
+                            "text": "原消息"
+                        },
+                        {"type": "text", "text": "回答"}
+                    ]
+                }),
+                origin_room_name: Some("Discord".into()),
+                origin_room_avatar: None,
+                sender_name: Some("Alice".into()),
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+            },
+            Duration::from_secs(2),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            native_id: "9101".into()
+        }
+    );
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        attribution["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[Discord(discord:channel/9)/Alice(u1)]"}}])
+    );
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([
+            {"type": "reply", "data": {"id": "778899"}},
+            {"type": "text", "data": {"text": "回答"}}
+        ])
+    );
+}
+
+#[test]
 fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
     let path = std::env::temp_dir().join(format!("ccb-onebot-test-{}.txt", std::process::id()));
     std::fs::write(&path, b"CCB file send test").unwrap();

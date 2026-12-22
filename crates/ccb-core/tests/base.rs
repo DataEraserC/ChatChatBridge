@@ -1238,3 +1238,157 @@ fn public_avatar_urls_are_deduplicated_and_expanded_for_delivery() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArgument);
 }
+
+fn merged_three_rooms() -> Bridge<MemoryRepository> {
+    let mut bridge = bridge_with(&["P1", "P2", "P3"]);
+    bridge.register_merged_room(merged("M"));
+    for room_id in ["P1", "P2", "P3"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(room_id))
+            .unwrap();
+    }
+    bridge
+}
+
+fn quote_segment(content: &serde_json::Value) -> Option<&serde_json::Value> {
+    content
+        .get("segments")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|segments| {
+            segments
+                .iter()
+                .find(|segment| segment.get("type").and_then(|kind| kind.as_str()) == Some("quote"))
+        })
+}
+
+#[test]
+fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
+    let mut bridge = merged_three_rooms();
+    let qq_message = accepted_id(bridge.ingest(envelope("P1", "qq-1", "from qq")).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P2" => "discord-1",
+                "P3" => "agent-1",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let mut reply = envelope("P2", "discord-reply-1", "answer from discord");
+    reply.reply_to_native_id = Some("discord-1".into());
+    let reply_id = accepted_id(bridge.ingest(reply).unwrap());
+    assert_eq!(
+        bridge.repository().get_message(&reply_id).unwrap().reply_to,
+        Some(qq_message)
+    );
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("sent-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let to_qq = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P1"))
+        .unwrap();
+    let quote = quote_segment(&to_qq.content).expect("qq delivery carries quote");
+    assert_eq!(quote["message_id"], "qq-1");
+    assert_eq!(quote["sender"], "u1");
+    assert_eq!(quote["text"], "from qq");
+    assert_eq!(to_qq.content["text"], "answer from discord");
+
+    let to_agent = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P3"))
+        .unwrap();
+    let quote = quote_segment(&to_agent.content).expect("agent delivery carries quote");
+    assert_eq!(quote["message_id"], "agent-1");
+}
+
+#[test]
+fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
+    let mut bridge = merged_three_rooms();
+    let discord_message = accepted_id(
+        bridge
+            .ingest(envelope("P2", "discord-orig", "from discord"))
+            .unwrap(),
+    );
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P1" => "qq-bridge-1",
+                "P3" => "agent-bridge-1",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let mut reply = envelope("P1", "qq-reply-1", "answer from qq");
+    reply.reply_to_native_id = Some("qq-bridge-1".into());
+    let reply_id = accepted_id(bridge.ingest(reply).unwrap());
+    assert_eq!(
+        bridge.repository().get_message(&reply_id).unwrap().reply_to,
+        Some(discord_message)
+    );
+
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("sent-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let to_discord = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P2"))
+        .unwrap();
+    let quote = quote_segment(&to_discord.content).expect("discord delivery carries quote");
+    assert_eq!(quote["message_id"], "discord-orig");
+    assert_eq!(quote["sender"], "u1");
+    assert_eq!(quote["text"], "from discord");
+}
+
+#[test]
+fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
+    let mut bridge = merged_three_rooms();
+    let mut inbound = envelope("P1", "qq-2", "reply without known target");
+    inbound.reply_to_native_id = Some("missing-native".into());
+    inbound.content = json!({
+        "text": "reply without known target",
+        "segments": [
+            {"type": "quote", "message_id": "foreign-native-id"},
+            {"type": "text", "text": "reply without known target"}
+        ]
+    });
+    accepted_id(bridge.ingest(inbound).unwrap());
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("sent-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 2);
+    for request in seen.iter() {
+        assert!(quote_segment(&request.content).is_none());
+        assert_eq!(request.content["text"], "reply without known target");
+    }
+}

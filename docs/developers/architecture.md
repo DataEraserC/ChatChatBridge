@@ -72,7 +72,8 @@ sequenceDiagram
 `Message.content` / `DeliverRequest.content` 是平台无关规范内容（契约与解析集中在 `ccb_proto::content`），适配器只按段语义渲染：
 
 - 纯字符串等价于纯文本；对象形态为 `{"text": "<纯文本摘要>", "segments": [...]}`，`text` 用于查询和纯文本消费者，`segments` 保持原顺序与结构语义。
-- 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`）、`image`（`url` + 可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一 + 可选 `name`/`mime`/`size`）、`opaque`（`platform` + `payload`）。
+- 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`，可选 `sender`/`text` 展示摘要）、`image`（`url` + 可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一 + 可选 `name`/`mime`/`size`）、`opaque`（`platform` + `payload`）。
+- 跨平台引用解析完全由 core 负责：入站适配器只上报本平台原生 `reply_to_native_id`；core 先在该房间的入站消息或历史投递中查到被回复的 canonical `Message`，投递时再按目标房间解析出目标平台的原生消息 ID，写入 `DeliverRequest.content` 的 `quote` 段（同时附带中性的 `sender`/`text` 摘要）。目标平台无法解析时移除源平台的 `quote` 段，绝不把来源平台 ID 透传给其他适配器；适配器不需要知道来源平台，也不需要适配器间通信。
 - 顶层对象只接受 `text` / `segments`，未知顶层字段（例如旧误用的 `files`）解析失败；`ccb:send` 在调用时校验内容。
 - 文件契约：`file.url` 必须是 http(s)；`file.path` 必须是适配器本机可读的绝对路径；消费适配器必须自行读取/下载并上传为附件，不能把路径当文本发送。
 - 图片契约：`image.url` 是投递时任意 CCB 适配器可直接 GET 的 http(s) 地址（可用来源平台短期签名 URL）。消费适配器自己下载再上传，不假设目标服务器能抓取来源 URL；平台私有引用（如 QQ `base64://`）保留为 `opaque` 占位。
@@ -83,8 +84,8 @@ sequenceDiagram
 
 | 适配器 | 入站 | 出站 |
 | --- | --- | --- |
-| OneBot | `text`/`at`/`reply`→`quote`/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文（纯文字/提及，不含归属、不混文件）；`file` 逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位 |
-| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件 | 独立归属 spoiler 消息；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个）；图片失败回落 embeds，文件失败回落链接/占位 |
+| OneBot | `text`/`at`/`reply`→`quote`/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文（纯文字/提及/回复引用，不含归属、不混文件）；`quote` 映射为 OneBot `reply` 段放在正文消息里；`file` 逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位 |
+| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件；`message_reference/message_id` 上报为 `reply_to_native_id` | 独立归属 spoiler 消息；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个）；`quote` 在正文中以引用块（`> 发送者: 摘要`）呈现（Webhook 不支持原生 `message_reference`）；图片失败回落 embeds，文件失败回落链接/占位 |
 | ACP Agent | — | `render_text` 作为 prompt 正文；图片 `[图片: url]`；文件 `[文件: 名称 来源]` |
 
 ## 5. 头像与房间资料

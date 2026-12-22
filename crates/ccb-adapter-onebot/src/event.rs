@@ -269,7 +269,7 @@ fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
             let qq = if *all { "all" } else { target.as_str() };
             json!({"type": "at", "data": {"qq": qq}})
         }
-        ContentSegment::Quote { message_id } => {
+        ContentSegment::Quote { message_id, .. } => {
             json!({"type": "reply", "data": {"id": message_id}})
         }
         ContentSegment::Image(image) => json!({"type": "image", "data": {"file": image.url}}),

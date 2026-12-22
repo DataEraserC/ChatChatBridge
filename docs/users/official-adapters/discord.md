@@ -60,14 +60,14 @@ deliver_timeout_secs = 15
 ## 3. 出站行为
 
 1. 每条投递先发送独立的**来源归属消息**：内容为 spoiler 遮罩 `||[房间名(room_id)/发送者名(sender_id)]||`（内部 `|` 替换为全角 `｜`；多个共同 MergedRoom 时追加 `@M1,M2`）。归属发送失败则不发送正文。
-2. 再发送正文消息：去掉来源归属后的正文/提及/未知段占位；Discord 支持文字与附件放在**同一条** Webhook 消息中，所以正文与附件合并为一次 multipart 请求（`payload_json` + `files[n]`）。
+2. 再发送正文消息：去掉来源归属后的正文/提及/未知段占位；Discord 支持文字与附件放在**同一条** Webhook 消息中，所以正文与附件合并为一次 multipart 请求（`payload_json` + `files[n]`）。消息带引用关系时，正文消息开头用引用块（`> 发送者: 原消息摘要`）呈现被引用消息——Discord Webhook 不支持原生 `message_reference`，因此不会伪装成原生回复，仍保持“来源归属消息 + 带引用的正文消息”两条投影。
 3. 附件：规范 `image` / `file` 段最多合计 10 个；适配器自行下载图片或读取/下载文件字节后上传，单文件 ≤ 8 MiB、合计 ≤ 24 MiB。图片失败或超限回落 `embeds[].image.url`，文件失败回落为文件链接文本或 `[文件不可用: 名称]` 占位。
 4. 发送请求带 `?wait=true`，返回消息 ID 作为 `native_id`；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试 `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间未配置 Webhook 时返回 `Skipped`。
 5. 展示名使用发送者名称（清洗 `@#:\` 等禁用字符；为空或含 `discord`/`clyde` 时回退 `speaker` ID，截断到 80 字符），并按头像偏好设置 Webhook `username` / `avatar_url`。
 
 ## 4. 入站行为
 
-- 通过 Discord Gateway WebSocket 监听已注册房间的 `MESSAGE_CREATE`，上报文本与附件：图片附件映射为规范 `image` 段，非图片附件（http(s) URL）映射为规范 `file` 段。
+- 通过 Discord Gateway WebSocket 监听已注册房间的 `MESSAGE_CREATE`，上报文本与附件：图片附件映射为规范 `image` 段，非图片附件（http(s) URL）映射为规范 `file` 段；用户对某条消息使用 Discord 回复时，上报原消息引用 ID，QQ 等其他平台回复 Discord 广播过去的消息时同样按“来源归属 + 引用正文”投影。
 - 忽略 Bot/Webhook 自身消息、无文本且无有效附件的内容以及未注册频道。
 - 启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者缓存头像并上报发送者昵称（`global_name` 优先，其次 `username`）。
 - 需要 Bot 开启 `MESSAGE_CONTENT` intent 并已加入目标 guild；不要遗漏 `[[rooms]]` 与 `[[merged_rooms]]` 登记。
