@@ -49,6 +49,10 @@ impl SqliteAgentSessionStore {
                  error TEXT,
                  session_mode TEXT,
                  config_options TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS acp_agent_wake_state (
+                 room_id TEXT PRIMARY KEY,
+                 last_wake_message_id TEXT NOT NULL
              );",
         )
         .map_err(|error| format!("init agent session database schema: {error}"))?;
@@ -148,5 +152,57 @@ impl AgentSessionStore for SqliteAgentSessionStore {
         )
         .map_err(|error| format!("delete agent session {room_id}: {error}"))?;
         Ok(())
+    }
+
+    fn load_last_wake_message_id(&self, room_id: &str) -> Result<Option<String>, String> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT last_wake_message_id FROM acp_agent_wake_state WHERE room_id = ?1",
+            [room_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|error| format!("load last wake message id for room {room_id}: {error}"))
+    }
+
+    fn save_last_wake_message_id(&self, room_id: &str, message_id: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO acp_agent_wake_state(room_id, last_wake_message_id)
+             VALUES (?1, ?2)
+             ON CONFLICT(room_id) DO UPDATE SET
+                 last_wake_message_id = excluded.last_wake_message_id",
+            params![room_id, message_id],
+        )
+        .map_err(|error| format!("save last wake message id for room {room_id}: {error}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_store_persists_last_wake_message_id_per_room() {
+        let store = SqliteAgentSessionStore::open_in_memory().unwrap();
+        assert_eq!(store.load_last_wake_message_id("room-a").unwrap(), None);
+        store.save_last_wake_message_id("room-a", "msg-1").unwrap();
+        store.save_last_wake_message_id("room-b", "msg-2").unwrap();
+        store.save_last_wake_message_id("room-a", "msg-3").unwrap();
+        assert_eq!(
+            store
+                .load_last_wake_message_id("room-a")
+                .unwrap()
+                .as_deref(),
+            Some("msg-3")
+        );
+        assert_eq!(
+            store
+                .load_last_wake_message_id("room-b")
+                .unwrap()
+                .as_deref(),
+            Some("msg-2")
+        );
     }
 }

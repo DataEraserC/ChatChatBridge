@@ -214,6 +214,15 @@ pub fn render_agent_prompt(
     request: &DeliverRequest,
     config: &AgentAdapterConfig,
 ) -> Result<String, String> {
+    render_agent_prompt_with_last_wake(request, config, None)
+}
+
+/// 与 [`render_agent_prompt`] 相同，但把该房间上次成功唤醒的消息 ID 渲染进模板。
+pub fn render_agent_prompt_with_last_wake(
+    request: &DeliverRequest,
+    config: &AgentAdapterConfig,
+    last_wake_message_id: Option<&str>,
+) -> Result<String, String> {
     let content = render_delivery(&request.content);
     if content.is_empty() {
         return Ok(content);
@@ -224,7 +233,11 @@ pub fn render_agent_prompt(
     let template = std::fs::read_to_string(prompt_file)
         .map_err(|error| format!("read agent prompt file {}: {error}", prompt_file.display()))?;
     Ok(render_agent_prompt_template(
-        &template, request, config, &content,
+        &template,
+        request,
+        config,
+        &content,
+        last_wake_message_id,
     ))
 }
 
@@ -233,6 +246,7 @@ fn render_agent_prompt_template(
     request: &DeliverRequest,
     config: &AgentAdapterConfig,
     content: &str,
+    last_wake_message_id: Option<&str>,
 ) -> String {
     let room = display_side(
         request.origin_room_name.as_deref(),
@@ -266,6 +280,12 @@ fn render_agent_prompt_template(
         Some(condition) => condition.describe_wake(&config.sender_id),
         None => "未配置唤醒条件，所有投递都会唤醒你".to_string(),
     };
+    let last_wake = match last_wake_message_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(message_id) => format!(
+            "上次成功唤醒的消息 ID：`{message_id}`。本次不会自动附上历史消息；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。"
+        ),
+        None => "这是该房间的首次唤醒，暂无上次唤醒消息 ID；如需部分上下文，可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息。".to_string(),
+    };
     let instructions_block = config
         .instructions
         .as_deref()
@@ -284,6 +304,7 @@ fn render_agent_prompt_template(
         .replace("{{room_display}}", &room_display)
         .replace("{{merged_rooms}}", &merged_rooms)
         .replace("{{wake}}", &wake)
+        .replace("{{last_wake}}", &last_wake)
         .replace("{{instructions_block}}", &instructions_block)
         .replace("{{delivery}}", &delivery)
 }
@@ -535,10 +556,38 @@ impl WorkerState {
         }
     }
 
+    fn remember_successful_wake(&self, request: &DeliverRequest) {
+        if let Err(error) = self
+            .store
+            .save_last_wake_message_id(&self.config.room_id, request.message_id.as_str())
+        {
+            (self.log)(&format!(
+                "failed to persist last wake message id for {}: {error}",
+                self.config.room_id
+            ));
+        }
+    }
+
     fn run_delivery(&mut self, request: &DeliverRequest) -> Result<String, AcpError> {
         self.ensure_session()?;
         self.reconcile_or_drop()?;
-        let text = render_agent_prompt(request, &self.config).map_err(AcpError::Protocol)?;
+        let last_wake_message_id = match self.store.load_last_wake_message_id(&self.config.room_id)
+        {
+            Ok(message_id) => message_id,
+            Err(error) => {
+                (self.log)(&format!(
+                    "failed to load last wake message id for {}: {error}",
+                    self.config.room_id
+                ));
+                None
+            }
+        };
+        let text = render_agent_prompt_with_last_wake(
+            request,
+            &self.config,
+            last_wake_message_id.as_deref(),
+        )
+        .map_err(AcpError::Protocol)?;
         if text.is_empty() {
             return Ok("empty".into());
         }
@@ -559,6 +608,7 @@ impl WorkerState {
         match self.prompt_once(&text) {
             Ok(stop_reason) => {
                 self.reconcile_or_drop()?;
+                self.remember_successful_wake(request);
                 Ok(stop_reason)
             }
             Err(AcpError::Closed) => {
@@ -574,6 +624,7 @@ impl WorkerState {
                 match self.prompt_once(&text) {
                     Ok(stop_reason) => {
                         self.reconcile_or_drop()?;
+                        self.remember_successful_wake(request);
                         Ok(stop_reason)
                     }
                     Err(error) => {
@@ -1367,6 +1418,8 @@ mod tests {
             "doubao",
             "豆包",
             "skipped",
+            "首次唤醒",
+            "ccb:query_messages",
             "你是聊天与自然语言任务处理 Agent。",
             "[测试群(qq:group/200000000003)/用户(100000000001)] @doubao 帮我总结",
         ] {
@@ -1375,6 +1428,16 @@ mod tests {
                 "missing {expected:?} in {prompt}"
             );
         }
+        let previous = render_agent_prompt_with_last_wake(
+            &request("@doubao 继续"),
+            &config,
+            Some("msg-previous"),
+        )
+        .unwrap();
+        assert!(previous.contains("上次成功唤醒的消息 ID：`msg-previous`"));
+        assert!(previous.contains("ccb:query_messages"));
+        assert!(!previous.contains("{{last_wake}}"));
+        assert!(prompt.contains("这是该房间的首次唤醒"));
         let reply_prompt = render_agent_prompt(
             &DeliverRequest {
                 content: json!({"text": "这条是回复"}),

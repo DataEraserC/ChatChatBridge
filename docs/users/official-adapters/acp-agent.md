@@ -63,13 +63,15 @@ deliver_timeout_secs = 10
 
 投递给 Agent 的文本（`{{delivery}}` / 内置格式）会在消息处于回复关系时附加 `（回复上下文：发送者: 被回复消息摘要）`，其中发送者身份来自 canonical 引用关系，即使目标房间没有平台原生引用也会保留。多条引用目标按顺序展示。
 
-`prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
+`prompt_file` 模板支持占位符：`{{agent_name}}`、`{{room_id}}`、`{{sender_id}}`、`{{room_display}}`、`{{merged_rooms}}`、`{{wake}}`、`{{last_wake}}`、`{{instructions_block}}`、`{{delivery}}`。未配置时使用内置旧格式 `[房间/发送者] 内容`。默认模板见 `deploy/agent-prompt.md`。
+
+`{{last_wake}}` 会告诉 Agent 该虚拟房间上次成功唤醒的消息 ID，并提醒它可按需调用 `ccb:query_messages` 查看当前 MergedRoom 的历史消息以获取部分上下文；适配器不会自动拉取或嵌入历史消息，也不维护已读/未读状态。上次唤醒 ID 只在 `session/prompt` 成功后更新，首次唤醒或上次提示失败时显示暂无记录。
 
 > 未登记 `[[adapter_connections]]` 时，可用 `--config <agent-acp.toml>` 独立运行，模板见 [`deploy/agent-acp.example.toml`](https://github.com/DataEraserC/ChatChatBridge/blob/main/deploy/agent-acp.example.toml)。字段名与上面的 `settings` 基本一致，并额外提供 `adapter_id`、`room_id`、`sender_id` 等单连接 TOML 字段。
 
 ## 2. 会话、模型与持久化选项
 
-ACP 会话映射与选项保存在 `session_db_path` 的 `acp_agent_sessions` 表（每个虚拟房间 `room_id` 一行），**不写在 `gateway.toml` 或 `agent-acp.toml` 中**；与 CCB 核心数据库物理分离。主要列：`room_id`、`session_id`、`status`（`active`/`broken`）、`error`、`session_mode`、`config_options`（JSON）。
+ACP 会话映射与选项保存在 `session_db_path` 的 `acp_agent_sessions` 表（每个虚拟房间 `room_id` 一行），**不写在 `gateway.toml` 或 `agent-acp.toml` 中**；与 CCB 核心数据库物理分离。主要列：`room_id`、`session_id`、`status`（`active`/`broken`）、`error`、`session_mode`、`config_options`（JSON）。同一数据库的 `acp_agent_wake_state` 表按 `room_id` 保存 `last_wake_message_id`，用于在后续唤醒 prompt 中提示上次唤醒的消息 ID；该表独立于会话记录，重置 ACP 会话不会清除上次唤醒 ID。
 
 ### 设置模型
 

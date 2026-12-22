@@ -38,11 +38,14 @@ pub trait AgentSessionStore: Send + Sync {
     fn load(&self, room_id: &str) -> Result<Option<AgentSessionRecord>, String>;
     fn save(&self, room_id: &str, record: &AgentSessionRecord) -> Result<(), String>;
     fn delete(&self, room_id: &str) -> Result<(), String>;
+    fn load_last_wake_message_id(&self, room_id: &str) -> Result<Option<String>, String>;
+    fn save_last_wake_message_id(&self, room_id: &str, message_id: &str) -> Result<(), String>;
 }
 
 #[derive(Debug, Default)]
 pub struct MemoryAgentSessionStore {
     records: Mutex<BTreeMap<String, AgentSessionRecord>>,
+    last_wake_message_ids: Mutex<BTreeMap<String, String>>,
 }
 
 impl MemoryAgentSessionStore {
@@ -76,6 +79,50 @@ impl AgentSessionStore for MemoryAgentSessionStore {
                 records.remove(room_id);
             })
     }
+
+    fn load_last_wake_message_id(&self, room_id: &str) -> Result<Option<String>, String> {
+        self.last_wake_message_ids
+            .lock()
+            .map_err(|_| "memory agent session store poisoned".to_string())
+            .map(|ids| ids.get(room_id).cloned())
+    }
+
+    fn save_last_wake_message_id(&self, room_id: &str, message_id: &str) -> Result<(), String> {
+        self.last_wake_message_ids
+            .lock()
+            .map_err(|_| "memory agent session store poisoned".to_string())
+            .map(|mut ids| {
+                ids.insert(room_id.to_string(), message_id.to_string());
+            })
+    }
 }
 
 pub type SharedAgentSessionStore = Arc<dyn AgentSessionStore>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_store_persists_last_wake_message_id_per_room() {
+        let store = MemoryAgentSessionStore::new();
+        assert_eq!(store.load_last_wake_message_id("room-a").unwrap(), None);
+        store.save_last_wake_message_id("room-a", "msg-1").unwrap();
+        store.save_last_wake_message_id("room-b", "msg-2").unwrap();
+        store.save_last_wake_message_id("room-a", "msg-3").unwrap();
+        assert_eq!(
+            store
+                .load_last_wake_message_id("room-a")
+                .unwrap()
+                .as_deref(),
+            Some("msg-3")
+        );
+        assert_eq!(
+            store
+                .load_last_wake_message_id("room-b")
+                .unwrap()
+                .as_deref(),
+            Some("msg-2")
+        );
+    }
+}
