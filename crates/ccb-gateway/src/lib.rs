@@ -2609,7 +2609,8 @@ impl Gateway {
                 if &delivery.message_id != message_id || delivery.status != DeliveryStatus::Sent {
                     continue;
                 }
-                for native_id in delivery.native_ids() {
+                for native_id in &delivery.native_ids {
+                    let native_id = native_id.clone();
                     if message.removals.iter().any(|removal| {
                         removal.room_id == delivery.target_room_id
                             && removal.native_message_id == native_id

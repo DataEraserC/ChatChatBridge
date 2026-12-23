@@ -438,7 +438,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
     assert_eq!(by_room("P2").error.as_deref(), Some("temporary"));
     assert_eq!(by_room("P3").status, DeliveryStatus::Unknown);
     assert_eq!(by_room("P4").status, DeliveryStatus::Sent);
-    assert_eq!(by_room("P4").native_id.as_deref(), Some("native-4"));
+    assert_eq!(by_room("P4").native_ids, vec!["native-4"]);
     for d in &deliveries {
         assert_eq!(d.message_id, msg);
     }
@@ -561,7 +561,7 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
     );
     for delivery in bridge.repository().all_deliveries() {
         assert_eq!(delivery.status, DeliveryStatus::Failed);
-        assert_eq!(delivery.native_id, None);
+        assert!(delivery.native_ids.is_empty());
         assert!(
             delivery
                 .error
@@ -576,7 +576,7 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
 }
 
 #[test]
-fn sent_many_tracks_primary_and_additional_native_ids() {
+fn sent_many_tracks_all_native_ids() {
     let mut bridge = bridge_with(&["P0", "P2"]);
     bridge.register_merged_room(merged("M"));
     for r in ["P0", "P2"] {
@@ -600,11 +600,7 @@ fn sent_many_tracks_primary_and_additional_native_ids() {
             target_room_id: RoomId::new("P2"),
         })
         .unwrap();
-    assert_eq!(delivery.native_id.as_deref(), Some("body-1"));
-    assert_eq!(
-        delivery.additional_native_ids,
-        vec!["attr-1".to_string(), "file-1".to_string()]
-    );
+    assert_eq!(delivery.native_ids, vec!["body-1", "attr-1", "file-1"]);
     let room = RoomId::new("P2");
     for native_id in ["body-1", "attr-1", "file-1"] {
         assert_eq!(
@@ -663,8 +659,8 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
         .collect();
     assert_eq!(sent.len(), 1);
     assert_eq!(failed.len(), 1);
-    assert_eq!(sent[0].native_id.as_deref(), Some("native-dup"));
-    assert_eq!(failed[0].native_id, None);
+    assert_eq!(sent[0].native_ids, vec!["native-dup"]);
+    assert!(failed[0].native_ids.is_empty());
     assert!(
         failed[0]
             .error
@@ -722,7 +718,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Failed);
-    assert_eq!(updated.native_id, None);
+    assert!(updated.native_ids.is_empty());
     assert_eq!(updated.error.as_deref(), Some("session/load failed"));
     assert_eq!(
         bridge
@@ -740,7 +736,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
         )
         .unwrap();
     assert_eq!(ignored.status, DeliveryStatus::Failed);
-    assert_eq!(ignored.native_id, None);
+    assert!(ignored.native_ids.is_empty());
     let report = bridge
         .flush_outbox(|_, _| panic!("failed delivery must not retry"))
         .unwrap();
@@ -789,7 +785,7 @@ fn delivery_update_reconciles_unknown_to_sent() {
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Sent);
-    assert_eq!(updated.native_id.as_deref(), Some("native-late"));
+    assert_eq!(updated.native_ids, vec!["native-late"]);
     assert_eq!(updated.error, None);
     assert_eq!(
         bridge
@@ -824,7 +820,7 @@ fn retry_delivery_requeues_only_unknown_delivery() {
 
     let requeued = bridge.retry_delivery(key.clone()).unwrap();
     assert_eq!(requeued.status, DeliveryStatus::Pending);
-    assert_eq!(requeued.native_id, None);
+    assert!(requeued.native_ids.is_empty());
     assert_eq!(requeued.error, None);
     let conflict = bridge.retry_delivery(key.clone()).unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
@@ -908,7 +904,7 @@ fn skipped_outcome_preserves_history_and_never_retries() {
         deliveries[0].skip_reason.as_deref(),
         Some("room policy mention_all_only")
     );
-    assert_eq!(deliveries[0].native_id, None);
+    assert!(deliveries[0].native_ids.is_empty());
     assert_eq!(deliveries[0].error, None);
 
     assert_eq!(
@@ -953,7 +949,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Skipped);
-    assert_eq!(updated.native_id, None);
+    assert!(updated.native_ids.is_empty());
     assert_eq!(updated.error, None);
     assert_eq!(
         updated.skip_reason.as_deref(),
@@ -979,7 +975,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         ignored.skip_reason.as_deref(),
         Some("only @all is broadcast")
     );
-    assert_eq!(ignored.native_id, None);
+    assert!(ignored.native_ids.is_empty());
     assert_eq!(
         bridge.retry_delivery(key).unwrap_err().code,
         ErrorCode::Conflict
@@ -1000,13 +996,12 @@ fn delivery_dedup_key_holds_at_store_level() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("P2"),
         status: DeliveryStatus::Pending,
-        native_id: None,
-        additional_native_ids: Vec::new(),
+        native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
     assert!(repo.insert_delivery(delivery.clone()));
-    delivery.native_id = Some("native-2".into());
+    delivery.native_ids = vec!["native-2".into()];
     delivery.error = Some("different".into());
     assert!(!repo.insert_delivery(delivery.clone()));
     delivery.target_room_id = RoomId::new("P3");

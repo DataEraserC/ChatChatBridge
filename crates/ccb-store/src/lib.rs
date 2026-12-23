@@ -491,7 +491,7 @@ fn insert_delivery_tx(
         params![
             delivery.message_id.as_str(),
             delivery.target_room_id.as_str(),
-            delivery.native_id.as_deref(),
+            delivery.native_ids.first().map(String::as_str),
             data
         ],
     )
@@ -911,7 +911,7 @@ impl Repository for SqliteStore {
                 params![
                     delivery.message_id.as_str(),
                     delivery.target_room_id.as_str(),
-                    delivery.native_id.as_deref(),
+                    delivery.native_ids.first().map(String::as_str),
                     data
                 ],
             )
@@ -948,8 +948,8 @@ impl Repository for SqliteStore {
                 target_room_id: room_id.clone(),
             });
         }
-        // 归属/附件等附加原生消息 ID 存在 JSON 的 additional_native_ids 中；
-        // 主索引未命中时在同一房间的投递记录里查找。
+        // 一条投递可能对应多条平台原生消息；native_id 列仅镜像主 ID（native_ids[0]），
+        // 其余 ID 位于 data JSON 的 native_ids 数组中，主索引未命中时在同一房间的投递记录里查找。
         let mut stmt = conn
             .prepare(
                 "SELECT message_id, data FROM deliveries
@@ -965,7 +965,7 @@ impl Repository for SqliteStore {
         for row in rows {
             let (message_id, data) = row.expect("read delivery_by_native_id fallback");
             let delivery = parse_delivery(&data);
-            if delivery.native_ids().iter().any(|id| id == native_id) {
+            if delivery.native_ids.iter().any(|id| id == native_id) {
                 return Some(DeliveryKey {
                     message_id: MessageId::new(message_id),
                     target_room_id: room_id.clone(),

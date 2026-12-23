@@ -787,7 +787,7 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
         .next()
         .unwrap();
     assert_eq!(delivery.status, DeliveryStatus::Sent);
-    assert_eq!(delivery.native_id.as_deref(), Some("native-retry"));
+    assert_eq!(delivery.native_ids, vec!["native-retry"]);
 
     let bad_args = runtime.call_tool(action(
         "act-retry-bad",

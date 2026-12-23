@@ -103,17 +103,14 @@ pub struct DeliveryKey {
 }
 
 /// 按目标房间的投递记录；不含平台呈现快照，也不影响去重键。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `native_ids` 是该次投递在目标房间产生的全部平台原生消息 ID，按主消息在前排序。
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Delivery {
     pub message_id: MessageId,
     pub target_room_id: RoomId,
     pub status: DeliveryStatus,
-    pub native_id: Option<String>,
-    /// 同一 canonical 消息在该房间产生的其他平台原生消息 ID（归属、附件等）。
-    /// `native_id` 仍是主消息 ID，用于回复/引用定位；这里保存同一次投递的其余消息。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub additional_native_ids: Vec<String>,
+    pub native_ids: Vec<String>,
     pub error: Option<String>,
     #[serde(default)]
     pub skip_reason: Option<String>,
@@ -127,23 +124,54 @@ impl Delivery {
         }
     }
 
-    /// 返回该投递在平台上的全部原生消息 ID（主消息在前，去重、忽略空白）。
-    pub fn native_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        for id in self
-            .native_id
-            .iter()
-            .chain(self.additional_native_ids.iter())
-        {
-            if !id.trim().is_empty() && !ids.contains(id) {
-                ids.push(id.clone());
+    pub fn clear_native_ids(&mut self) {
+        self.native_ids.clear();
+    }
+}
+
+impl<'de> Deserialize<'de> for Delivery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawDelivery {
+            message_id: MessageId,
+            target_room_id: RoomId,
+            status: DeliveryStatus,
+            #[serde(default)]
+            native_ids: Vec<String>,
+            #[serde(default)]
+            native_id: Option<String>,
+            #[serde(default)]
+            additional_native_ids: Vec<String>,
+            #[serde(default)]
+            error: Option<String>,
+            #[serde(default)]
+            skip_reason: Option<String>,
+        }
+        let raw = RawDelivery::deserialize(deserializer)?;
+        let mut native_ids = raw.native_ids;
+        if native_ids.is_empty() {
+            if let Some(native_id) = raw.native_id {
+                if !native_id.trim().is_empty() {
+                    native_ids.push(native_id);
+                }
+            }
+            for native_id in raw.additional_native_ids {
+                if !native_id.trim().is_empty() && !native_ids.contains(&native_id) {
+                    native_ids.push(native_id);
+                }
             }
         }
-        ids
-    }
-
-    pub fn clear_native_ids(&mut self) {
-        self.native_id = None;
-        self.additional_native_ids.clear();
+        Ok(Delivery {
+            message_id: raw.message_id,
+            target_room_id: raw.target_room_id,
+            status: raw.status,
+            native_ids,
+            error: raw.error,
+            skip_reason: raw.skip_reason,
+        })
     }
 }

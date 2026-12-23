@@ -664,7 +664,7 @@ mode = "wide"
         );
     };
     assert_eq!(delivery.target_room_id.as_str(), "fixture:room/2");
-    assert_eq!(delivery.native_id, None);
+    assert!(delivery.native_ids.is_empty());
     assert!(
         delivery
             .error
@@ -772,7 +772,7 @@ mode = "wide"
         );
     };
     assert_eq!(delivery.target_room_id.as_str(), "fixture:room/2");
-    assert_eq!(delivery.native_id, None);
+    assert!(delivery.native_ids.is_empty());
     assert!(
         delivery
             .error
@@ -831,7 +831,7 @@ mode = "wide"
         .find(|candidate| candidate.message_id == delivery.message_id)
         .unwrap();
     assert_eq!(unknown.status, DeliveryStatus::Unknown);
-    assert_eq!(unknown.native_id, None);
+    assert!(unknown.native_ids.is_empty());
     assert!(
         unknown
             .error
@@ -845,8 +845,8 @@ mode = "wide"
         .unwrap();
     assert_eq!(recovered.status, DeliveryStatus::Sent, "{recovered:?}");
     assert_eq!(
-        recovered.native_id.as_deref(),
-        Some(format!("fixture-{pending_message_id}").as_str())
+        recovered.native_ids,
+        vec![format!("fixture-{pending_message_id}")]
     );
     assert_eq!(recovered.error, None);
     gateway.shutdown();
@@ -1462,13 +1462,13 @@ deliver_timeout_secs = 5
         ordinary.skip_reason.as_deref(),
         Some("room policy mention_all_only: message does not mention @all")
     );
-    assert_eq!(ordinary.native_id, None);
+    assert!(ordinary.native_ids.is_empty());
     let mentioned = deliveries
         .iter()
         .find(|delivery| delivery.status == DeliveryStatus::Sent)
         .unwrap_or_else(|| panic!("missing sent delivery: {deliveries:?}"));
     assert_eq!(mentioned.target_room_id.as_str(), "qq:group/200");
-    assert_eq!(mentioned.native_id.as_deref(), Some("outbound-1"));
+    assert_eq!(mentioned.native_ids, vec!["outbound-1"]);
     assert_eq!(mentioned.skip_reason, None);
 
     let repo = gateway.runtime().bridge().repository();

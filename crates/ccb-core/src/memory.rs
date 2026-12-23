@@ -164,9 +164,7 @@ impl Repository for MemoryRepository {
     fn delivery_by_native_id(&self, room_id: &RoomId, native_id: &str) -> Option<DeliveryKey> {
         self.deliveries
             .values()
-            .find(|d| {
-                &d.target_room_id == room_id && d.native_ids().iter().any(|id| id == native_id)
-            })
+            .find(|d| &d.target_room_id == room_id && d.native_ids.iter().any(|id| id == native_id))
             .map(Delivery::key)
     }
 

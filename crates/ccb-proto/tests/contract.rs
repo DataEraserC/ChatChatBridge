@@ -94,8 +94,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         message_id: msg.id.clone(),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
-        native_id: None,
-        additional_native_ids: Vec::new(),
+        native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -161,14 +160,13 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
-        native_id: None,
-        additional_native_ids: Vec::new(),
+        native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
     let mut retried = base.clone();
     retried.status = DeliveryStatus::Sent;
-    retried.native_id = Some("native-9".into());
+    retried.native_ids = vec!["native-9".into()];
     retried.error = Some("transient".into());
     assert_eq!(base.key(), retried.key());
     assert_eq!(
@@ -194,8 +192,7 @@ fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Skipped,
-        native_id: None,
-        additional_native_ids: Vec::new(),
+        native_ids: Vec::new(),
         error: None,
         skip_reason: Some("only @all is broadcast".into()),
     };
@@ -213,6 +210,22 @@ fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
     }))
     .unwrap();
     assert_eq!(legacy.skip_reason, None);
+    assert!(legacy.native_ids.is_empty());
+
+    let legacy_sent = serde_json::from_value::<Delivery>(json!({
+        "message_id": "m1",
+        "target_room_id": "qq:2",
+        "status": "sent",
+        "native_id": "old-1",
+        "additional_native_ids": ["old-2"],
+        "error": null
+    }))
+    .unwrap();
+    assert_eq!(legacy_sent.native_ids, vec!["old-1", "old-2"]);
+    let serialized = serde_json::to_value(&legacy_sent).unwrap();
+    assert_eq!(serialized["native_ids"], json!(["old-1", "old-2"]));
+    assert!(serialized.get("native_id").is_none());
+    assert!(serialized.get("additional_native_ids").is_none());
 }
 
 #[test]
@@ -425,8 +438,7 @@ fn all_contract_types_round_trip() {
         message_id: message.id.clone(),
         target_room_id: RoomId::new("discord:1"),
         status: DeliveryStatus::Unknown,
-        native_id: None,
-        additional_native_ids: Vec::new(),
+        native_ids: Vec::new(),
         error: Some("ack lost".into()),
         skip_reason: None,
     };

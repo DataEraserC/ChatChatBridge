@@ -147,7 +147,7 @@ sequenceDiagram
 投递结果 `DeliverOutcome`：
 
 - `{"status":"sent","native_id":"..."}`：已发送单条平台消息，`native_id` 必须是该目标房间内非空且不重复的消息 ID；
-- `{"status":"sent_many","native_ids":["主体 ID","归属 ID","附件 ID"]}`：一次投递拆成多条平台消息时返回全部原生消息 ID，第一项为主消息 ID；所有 ID 必须在目标房间内非空且不重复。网关会持久化全部 ID，支持平台删除任一附属消息时反查 canonical 消息，并在撤回时逐个尝试撤回；
+- `{"status":"sent_many","native_ids":["主体 ID","归属 ID","附件 ID"]}`：一次投递拆成多条平台消息时返回全部原生消息 ID，第一项为主消息 ID；所有 ID 必须在目标房间内非空且不重复。网关写入 `Delivery.native_ids` 数组，支持平台删除任一附属消息时反查 canonical 消息，并在撤回时逐个尝试撤回；
 - `{"status":"failed","error":"...","retryable":true|false}`：发送失败，是否可重试由适配器判断；
 - `{"status":"unknown","error":null}`：发送结果不确定（例如丢确认、超时），不自动重试，避免重复发送；
 - `{"status":"skipped","reason":"..."}`：按策略跳过，必须带原因，是终态。

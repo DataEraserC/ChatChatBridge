@@ -80,9 +80,7 @@ fn apply_sent_native_ids<R: Repository>(
         delivery.error = Some(error);
         delivery.skip_reason = None;
     } else {
-        let mut ids = ids.into_iter();
-        delivery.native_id = ids.next();
-        delivery.additional_native_ids = ids.collect();
+        delivery.native_ids = ids;
         delivery.status = DeliveryStatus::Sent;
         delivery.error = None;
         delivery.skip_reason = None;
@@ -482,7 +480,7 @@ impl<R: Repository> Bridge<R> {
                 target_room_id: target_room_id.clone(),
             })
             .filter(|delivery| delivery.status == DeliveryStatus::Sent)
-            .and_then(|delivery| delivery.native_id)
+            .and_then(|delivery| delivery.native_ids.first().cloned())
             .filter(|id| !id.trim().is_empty())
     }
 
@@ -890,8 +888,7 @@ impl<R: Repository> Bridge<R> {
                 message_id: message_id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
-                native_id: None,
-                additional_native_ids: Vec::new(),
+                native_ids: Vec::new(),
                 error: None,
                 skip_reason: None,
             });
