@@ -245,10 +245,10 @@ fn parse_group_and_private_events() {
     assert_eq!(parsed.envelope.room_id.as_str(), "qq:group/12345");
     assert_eq!(parsed.envelope.sender_id.as_str(), "42");
     assert_eq!(parsed.envelope.native_message_id, "1001");
-    assert_eq!(parsed.envelope.reply_to_native_id.as_deref(), Some("999"));
-    assert!(parsed.envelope.additional_reply_to_native_ids.is_empty());
+    assert_eq!(parsed.envelope.reply_to_native_ids, vec!["999".to_string()]);
     assert_eq!(parsed.envelope.content["text"], " /status hi");
-    assert_eq!(parsed.envelope.content["segments"][1]["type"], "at");
+    assert_eq!(parsed.envelope.content["segments"][0]["type"], "at");
+    assert_eq!(parsed.envelope.content["segments"][1]["type"], "text");
     assert_eq!(
         parsed
             .envelope
@@ -328,25 +328,14 @@ fn parse_event_collects_multiple_reply_targets_in_order() {
         ]
     });
     let parsed = parse_event(&event, "qq").unwrap().unwrap();
-    assert_eq!(parsed.envelope.reply_to_native_id.as_deref(), Some("101"));
     assert_eq!(
-        parsed.envelope.additional_reply_to_native_ids,
-        vec!["102".to_string()]
+        parsed.envelope.reply_to_native_ids,
+        vec!["101".to_string(), "102".to_string()]
     );
-    assert_eq!(parsed.envelope.reply_to_native_ids(), vec!["101", "102"]);
-    let quotes = parsed.envelope.content["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|segment| segment["type"] == "quote")
-        .collect::<Vec<_>>();
-    assert_eq!(quotes.len(), 3);
+    assert_eq!(parsed.envelope.content["text"], "回复两条");
     assert_eq!(
-        quotes
-            .iter()
-            .map(|segment| segment["message_id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["101", "102", "101"]
+        parsed.envelope.content["segments"],
+        json!([{"type": "text", "text": "回复两条"}])
     );
 }
 
@@ -367,7 +356,7 @@ fn content_conversion_roundtrip() {
         json!({"type": "image", "data": {"file": "http://x/y.png"}})
     );
     assert!(converted.files.is_empty());
-    let text_only = content_to_onebot(&json!({"text": "hi"})).unwrap();
+    let text_only = content_to_onebot(&ccb_proto::content::text_content("hi")).unwrap();
     assert_eq!(
         text_only.segments,
         vec![json!({"type": "text", "data": {"text": "hi"}})]
@@ -375,7 +364,9 @@ fn content_conversion_roundtrip() {
     assert!(content_to_onebot(&json!({})).is_err());
 
     // 规范 file 段拆出来交给上传接口，不混在正文段中。
-    let with_file = content_to_onebot(&json!({"segments": [
+    let with_file = content_to_onebot(&json!({
+        "text": "看文件",
+        "segments": [
         {"type": "text", "text": "看文件"},
         {"type": "file", "path": "/tmp/ccb_test.txt", "name": "ccb_test.txt"}
     ]}))
@@ -413,7 +404,9 @@ fn non_http_image_and_foreign_segments_degrade_instead_of_failing() {
         vec![json!({"type": "image", "data": {"file": "base64://abc"}})]
     );
 
-    let degraded = content_to_onebot(&json!({"segments": [
+    let degraded = content_to_onebot(&json!({
+        "text": "",
+        "segments": [
         {"type": "video", "url": "https://x/v.mp4"},
         {"type": "opaque", "platform": "discord", "payload": {"type": "sticker", "data": {}}}
     ]}))
@@ -470,7 +463,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
                 target_room_id: RoomId::new("qq:group/123"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"text": "hello group"}),
+                content: ccb_proto::content::text_content("hello group"),
                 origin_room_name: None,
                 origin_room_avatar: None,
                 sender_name: None,
@@ -586,7 +579,9 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
                 target_room_id: RoomId::new("qq:group/123"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"segments": [
+                content: json!({
+                    "text": "看文件 ",
+                    "segments": [
                     {"type": "text", "text": "看文件 "},
                     {"type": "file", "path": path.to_string_lossy(), "name": "ccb_test.txt"}
                 ]}),
@@ -662,7 +657,9 @@ fn deliver_file_path_with_relay_uploads_accessible_http_url() {
                 target_room_id: RoomId::new("qq:group/123"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"segments": [
+                content: json!({
+                    "text": "文件来了",
+                    "segments": [
                     {"type": "text", "text": "文件来了"},
                     {"type": "file", "path": path.to_string_lossy(), "name": "ccb_relay_测试.txt"}
                 ]}),
@@ -723,7 +720,9 @@ fn deliver_file_only_sends_attribution_and_upload() {
                 target_room_id: RoomId::new("qq:private/42"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"segments": [
+                content: json!({
+                    "text": "",
+                    "segments": [
                     {"type": "file", "path": path.to_string_lossy(), "name": "only.txt"}
                 ]}),
                 origin_room_name: None,
@@ -767,7 +766,9 @@ fn deliver_missing_file_fails_without_sending_anything() {
                 target_room_id: RoomId::new("qq:group/123"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"segments": [
+                content: json!({
+                    "text": "hi",
+                    "segments": [
                     {"type": "text", "text": "hi"},
                     {"type": "file", "path": "/tmp/ccb-definitely-missing-file-xyz"}
                 ]}),
@@ -810,7 +811,7 @@ fn pushed_event_is_queued_and_readable() {
                 target_room_id: RoomId::new("qq:private/42"),
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
-                content: json!({"text": "x"}),
+                content: ccb_proto::content::text_content("x"),
                 origin_room_name: None,
                 origin_room_avatar: None,
                 sender_name: None,
@@ -841,7 +842,7 @@ fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
         target_room_id: RoomId::new("qq:group/2"),
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
-        content: json!({"text": "hi"}),
+        content: ccb_proto::content::text_content("hi"),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -891,6 +892,7 @@ fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
 
     // 来源归属不再拼进正文段。
     let image_only = content_to_onebot(&json!({
+        "text": "",
         "segments": [{"type": "image", "url": "http://x/y.png"}]
     }))
     .unwrap();

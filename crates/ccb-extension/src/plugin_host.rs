@@ -15,7 +15,7 @@ use ccb_proto::plugin_wire::{
     PluginResult, PluginToHost,
 };
 use ccb_proto::room::SenderRef;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -706,12 +706,10 @@ impl CommandHandler for RemoteCommandHandler {
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {
                         speaker: "tool:approval".into(),
-                        content: json!({
-                            "text": format!(
-                                "已批准审批 {}，批准的动作已交给后台执行。",
-                                approved.ticket_id
-                            ),
-                        }),
+                        content: ccb_proto::content::text_content(format!(
+                            "已批准审批 {}，批准的动作已交给后台执行。",
+                            approved.ticket_id
+                        )),
                     })
                 }
                 CommandAction::Reject { handle, reason } => {
@@ -723,12 +721,10 @@ impl CommandHandler for RemoteCommandHandler {
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {
                         speaker: "tool:approval".into(),
-                        content: json!({
-                            "text": format!(
-                                "已拒绝审批 {}，原因：{}。",
-                                rejected.ticket_id, reason
-                            ),
-                        }),
+                        content: ccb_proto::content::text_content(format!(
+                            "已拒绝审批 {}，原因：{}。",
+                            rejected.ticket_id, reason
+                        )),
                     })
                 }
             },

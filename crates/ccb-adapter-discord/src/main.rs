@@ -852,11 +852,7 @@ impl Inbound {
         if segments.is_empty() {
             return None;
         }
-        let content = if content.is_empty() || segments.len() > 1 {
-            json!({"text": content, "segments": segments})
-        } else {
-            json!({"text": content})
-        };
+        let content = ccb_proto::content::segments_content(segments);
         let display_name = author
             .get("global_name")
             .and_then(Value::as_str)
@@ -872,11 +868,11 @@ impl Inbound {
             sender_id: ccb_proto::ids::SenderId::new(author_id),
             native_message_id: message_id.to_string(),
             content,
-            reply_to_native_id: data
+            reply_to_native_ids: data
                 .pointer("/message_reference/message_id")
                 .and_then(Value::as_str)
-                .map(str::to_string),
-            additional_reply_to_native_ids: Vec::new(),
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default(),
             origin_bridge_id: None,
             sender_profile: Some(SenderProfile {
                 nickname: display_name,
@@ -1847,7 +1843,7 @@ mod tests {
             target_room_id: RoomId::new("discord:channel/1"),
             origin_room_id: RoomId::new("qq:group/100"),
             speaker: speaker.to_string(),
-            content: json!({"text": "hello"}),
+            content: ccb_proto::content::text_content("hello"),
             origin_room_name: Some("Room A".into()),
             origin_room_avatar: None,
             sender_name: sender_name.map(str::to_string),
@@ -1918,11 +1914,11 @@ mod tests {
     fn attribution_spoiler_is_its_own_message() {
         let mut req = request(Some("Alice"), "u1");
         req.origin_room_name = Some("Room | A".into());
-        req.content = json!({"text": ""});
+        req.content = ccb_proto::content::text_content("");
         let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(attr["content"], "||[Room ｜ A(qq:group/100)/Alice(u1)]||");
         assert!(payload.get("content").is_none());
-        req.content = json!({"text": "hi"});
+        req.content = ccb_proto::content::text_content("hi");
         let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(attr["content"], "||[Room ｜ A(qq:group/100)/Alice(u1)]||");
         assert_eq!(payload["content"], "hi");
@@ -1978,7 +1974,9 @@ mod tests {
     #[test]
     fn payload_renders_text_segments_and_mentions() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [
+        req.content = json!({
+            "text": "hi  all",
+            "segments": [
             {"type": "text", "text": "hi "},
             {"type": "at", "target": "7"},
             {"type": "text", "text": " all"},
@@ -2022,7 +2020,9 @@ mod tests {
     #[test]
     fn payload_renders_images_as_embeds() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [
+        req.content = json!({
+            "text": "看图 ",
+            "segments": [
             {"type": "text", "text": "看图 "},
             {"type": "image", "url": "https://cdn.example/a.png"},
             {"type": "image", "url": "https://cdn.example/b.png"}
@@ -2037,8 +2037,10 @@ mod tests {
             ])
         );
 
-        req.content =
-            json!({"segments": [{"type": "image", "url": "https://cdn.example/only.png"}]});
+        req.content = json!({
+            "text": "",
+            "segments": [{"type": "image", "url": "https://cdn.example/only.png"}]
+        });
         let (_, payload) = webhook_payloads(&req, None).unwrap();
         assert!(payload.get("content").is_none());
         assert_eq!(
@@ -2050,7 +2052,9 @@ mod tests {
     #[test]
     fn payload_renders_file_segments_and_path_fallback_notes() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [
+        req.content = json!({
+            "text": "请看 ",
+            "segments": [
             {"type": "text", "text": "请看 "},
             {"type": "file", "url": "https://cdn.example/ccb_test.txt", "name": "ccb_test.txt"},
             {"type": "file", "path": "/definitely/missing.txt", "name": "missing.txt"}
@@ -2069,7 +2073,9 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("ccb-discord-file-test-{}.txt", std::process::id()));
         std::fs::write(&path, b"hello file\n").unwrap();
-        let content = json!({"segments": [
+        let content = json!({
+            "text": "发文件",
+            "segments": [
             {"type": "text", "text": "发文件"},
             {"type": "image", "url": "http://127.0.0.1:1/not-downloaded.png"},
             {"type": "file", "path": path.to_str().unwrap(), "name": "ccb_test.txt", "mime": "text/plain"}
@@ -2122,7 +2128,9 @@ mod tests {
     #[test]
     fn payload_degrades_unknown_and_opaque_segments() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [
+        req.content = json!({
+            "text": "",
+            "segments": [
             {"type": "video", "url": "https://x"},
             {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
         ]});
@@ -2134,9 +2142,15 @@ mod tests {
     #[test]
     fn payload_rejects_malformed_content() {
         let mut req = request(Some("Alice"), "42");
-        req.content = json!({"segments": [{"type": "image", "url": "ftp://x"}]});
+        req.content = json!({
+            "text": "",
+            "segments": [{"type": "image", "url": "ftp://x"}]
+        });
         assert!(webhook_payloads(&req, None).is_err());
-        req.content = json!({"segments": [{"type": "image"}]});
+        req.content = json!({
+            "text": "",
+            "segments": [{"type": "image"}]
+        });
         assert!(webhook_payloads(&req, None).is_err());
         req.content = json!({});
         assert!(webhook_payloads(&req, None).is_err());
@@ -2171,7 +2185,7 @@ mod tests {
     #[test]
     fn payload_truncates_to_discord_limits() {
         let mut req = request(Some(&"名".repeat(120)), "42");
-        req.content = json!({"text": "x".repeat(2500)});
+        req.content = ccb_proto::content::text_content("x".repeat(2500));
         let (attr, payload) = webhook_payloads(&req, None).unwrap();
         assert_eq!(
             attr["username"].as_str().unwrap().chars().count(),
@@ -2469,7 +2483,7 @@ mod tests {
         let envelope = inbound.message(&message).unwrap();
         assert_eq!(envelope.room_id.as_str(), "discord:channel/1");
         assert_eq!(envelope.sender_id.as_str(), "42");
-        assert_eq!(envelope.content, json!({"text": "hello"}));
+        assert_eq!(envelope.content, ccb_proto::content::text_content("hello"));
         let profile = envelope.sender_profile.unwrap();
         assert_eq!(profile.nickname.as_deref(), Some("Alice"));
         assert!(profile.avatar.is_none());

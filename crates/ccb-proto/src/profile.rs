@@ -7,7 +7,7 @@
 //! 而不是按时间反查。
 
 use crate::ids::{RoomId, RoomSnapshotId, SenderId, SenderSnapshotId};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// 适配器上报或 `FetchAvatar` 返回的头像原始字节（base64 编码）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ impl AvatarInput {
 }
 
 /// 同一头像的表示集合；空集合等价于没有头像。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AvatarSet<T> {
     pub representations: Vec<T>,
@@ -78,67 +78,12 @@ impl<T> From<Vec<T>> for AvatarSet<T> {
     }
 }
 
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for AvatarSet<T> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum OneOrMany<T> {
-            Many(Vec<T>),
-            One(T),
-        }
-
-        Ok(match OneOrMany::<T>::deserialize(deserializer)? {
-            OneOrMany::Many(representations) => Self { representations },
-            OneOrMany::One(representation) => Self {
-                representations: vec![representation],
-            },
-        })
-    }
-}
-
 /// 快照与房间资料中的头像引用；URL 只保存内容哈希，不重复存 URL 字面量。
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AvatarRef {
     Blob { hash: String, media_type: String },
     PublicUrl { hash: String },
-}
-
-impl<'de> Deserialize<'de> for AvatarRef {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-        enum Tagged {
-            Blob { hash: String, media_type: String },
-            PublicUrl { hash: String },
-        }
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct LegacyBlob {
-            hash: String,
-            media_type: String,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Compat {
-            Tagged(Tagged),
-            Legacy(LegacyBlob),
-        }
-
-        Ok(match Compat::deserialize(deserializer)? {
-            Compat::Tagged(Tagged::Blob { hash, media_type })
-            | Compat::Legacy(LegacyBlob { hash, media_type }) => Self::Blob { hash, media_type },
-            Compat::Tagged(Tagged::PublicUrl { hash }) => Self::PublicUrl { hash },
-        })
-    }
 }
 
 /// 投递请求中的头像表示；`public_url` 已从 URL 表展开为完整 URL。

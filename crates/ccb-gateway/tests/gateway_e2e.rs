@@ -8,11 +8,17 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn next_outbound_message_id(counter: &AtomicU64) -> String {
+    format!("outbound-{}", counter.fetch_add(1, Ordering::Relaxed))
+}
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -191,7 +197,11 @@ fn accept_ws_connection(stream: &mut TcpStream) {
     stream.flush().unwrap();
 }
 
-fn serve_extra_onebot_connection(mut stream: TcpStream, tx: mpsc::Sender<Value>) {
+fn serve_extra_onebot_connection(
+    mut stream: TcpStream,
+    tx: mpsc::Sender<Value>,
+    outbound_counter: Arc<AtomicU64>,
+) {
     accept_ws_connection(&mut stream);
     while let Some(text) = try_server_read_text(&mut stream) {
         let action: Value = serde_json::from_str(&text).unwrap();
@@ -210,7 +220,7 @@ fn serve_extra_onebot_connection(mut stream: TcpStream, tx: mpsc::Sender<Value>)
             }
             Some("get_group_member_info") => json!({"nickname": "Alice", "card": "Alice Card"}),
             Some("get_stranger_info") => json!({"nickname": "Alice"}),
-            _ => json!({"message_id": "outbound-1"}),
+            _ => json!({"message_id": next_outbound_message_id(&outbound_counter)}),
         };
         let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
         if let Some(echo) = action.get("echo") {
@@ -240,6 +250,7 @@ fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
+    let outbound_counter = Arc::new(AtomicU64::new(1));
     let join = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_http_request(&mut stream);
@@ -259,10 +270,12 @@ fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
         let extra_tx = tx.clone();
+        let extra_counter = Arc::clone(&outbound_counter);
         std::thread::spawn(move || {
             while let Ok((extra, _)) = listener.accept() {
                 let tx = extra_tx.clone();
-                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx));
+                let counter = Arc::clone(&extra_counter);
+                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx, counter));
             }
         });
         for event in &events {
@@ -287,7 +300,7 @@ fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
                     json!({"nickname": "Alice", "card": "Alice Card"})
                 }
                 Some("get_stranger_info") => json!({"nickname": "Alice"}),
-                _ => json!({"message_id": "outbound-1"}),
+                _ => json!({"message_id": next_outbound_message_id(&outbound_counter)}),
             };
             let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
             if let Some(echo) = action.get("echo") {
@@ -588,7 +601,7 @@ mode = "wide"
     assert_eq!(record["request"]["speaker"], "alice");
     assert_eq!(
         record["request"]["content"],
-        json!({"text": "hello process"})
+        ccb_proto::content::text_content("hello process")
     );
     assert!(record["request"].get("rendered_content").is_none());
     gateway.shutdown();
@@ -960,9 +973,18 @@ mode = "wide"
         .filter(|record| record["request"]["speaker"] == "tool:fixture")
         .map(|record| {
             assert_eq!(record["request"]["origin_room_id"], "fixture:room/1");
-            assert_eq!(
-                record["request"]["content"],
-                json!({"text": "echo:hi there"})
+            let content = &record["request"]["content"];
+            assert_eq!(content["text"], "echo:hi there");
+            assert!(
+                content["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|segment| segment["type"] == "quote"
+                        && segment["message_id"]
+                            .as_str()
+                            .is_some_and(|id| id.starts_with("fixture-"))),
+                "command reply should quote the source command message: {content:?}"
             );
             record["request"]["target_room_id"]
                 .as_str()
@@ -975,7 +997,8 @@ mode = "wide"
     assert!(records.iter().any(|record| {
         record["request"]["speaker"] == "alice"
             && record["request"]["target_room_id"] == "fixture:room/2"
-            && record["request"]["content"] == json!({"text": "/fixture-echo hi there"})
+            && record["request"]["content"]
+                == ccb_proto::content::text_content("/fixture-echo hi there")
     }));
 
     gateway.shutdown();
@@ -1090,7 +1113,7 @@ mode = "wide"
             })
             .any(|record| {
                 record["request"]["speaker"] == "tool:fixture"
-                    && record["request"]["content"] == json!({"text": "echo:after restart"})
+                    && record["request"]["content"]["text"] == "echo:after restart"
             });
         if starts >= 2 && replied {
             break;
@@ -1468,7 +1491,7 @@ deliver_timeout_secs = 5
         .find(|delivery| delivery.status == DeliveryStatus::Sent)
         .unwrap_or_else(|| panic!("missing sent delivery: {deliveries:?}"));
     assert_eq!(mentioned.target_room_id.as_str(), "qq:group/200");
-    assert_eq!(mentioned.native_ids, vec!["outbound-1"]);
+    assert_eq!(mentioned.native_ids, vec!["outbound-2", "outbound-1"]);
     assert_eq!(mentioned.skip_reason, None);
 
     let repo = gateway.runtime().bridge().repository();
@@ -1833,6 +1856,7 @@ fn fake_onebot_interactive() -> InteractiveOneBot {
     let port = listener.local_addr().unwrap().port();
     let (action_tx, action_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel::<Value>();
+    let outbound_counter = Arc::new(AtomicU64::new(1));
     let join = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let request = read_http_request(&mut stream);
@@ -1852,10 +1876,12 @@ fn fake_onebot_interactive() -> InteractiveOneBot {
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
         let extra_tx = action_tx.clone();
+        let extra_counter = Arc::clone(&outbound_counter);
         std::thread::spawn(move || {
             while let Ok((extra, _)) = listener.accept() {
                 let tx = extra_tx.clone();
-                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx));
+                let counter = Arc::clone(&extra_counter);
+                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx, counter));
             }
         });
         stream
@@ -1889,7 +1915,7 @@ fn fake_onebot_interactive() -> InteractiveOneBot {
                             json!({"nickname": "Alice", "card": "Alice Card"})
                         }
                         Some("get_stranger_info") => json!({"nickname": "Alice"}),
-                        _ => json!({"message_id": "outbound-1"}),
+                        _ => json!({"message_id": next_outbound_message_id(&outbound_counter)}),
                     };
                     let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
                     if let Some(echo) = action.get("echo") {
@@ -2140,7 +2166,7 @@ authority = "official.permission"
                     "action_type": "ccb:send",
                     "target_kind": "room",
                     "target_id": "qq:group/9001",
-                    "args": {"content": {"text": "su-approved-e2e"}}
+                    "args": {"content": ccb_proto::content::text_content("su-approved-e2e")}
                 }
             }),
         );

@@ -1479,7 +1479,7 @@ mod tests {
             target_room_id: RoomId::new("agent:doubao/prod-1"),
             origin_room_id: RoomId::new("qq:group/200000000003"),
             speaker: "100000000001".into(),
-            content: json!({"text": text}),
+            content: ccb_proto::content::text_content(text),
             origin_room_name: Some("测试群".into()),
             origin_room_avatar: None,
             sender_name: Some("用户".into()),
@@ -1510,7 +1510,7 @@ mod tests {
             "doubao"
         ));
         let reply_to_me = DeliverRequest {
-            content: json!({"text": "普通回复"}),
+            content: ccb_proto::content::text_content("普通回复"),
             reply_targets: vec![ReplyTarget {
                 message_id: MessageId::new("m0"),
                 speaker: "doubao".into(),
@@ -1547,8 +1547,10 @@ mod tests {
 
     #[test]
     fn render_delivery_renders_canonical_segments() {
-        assert_eq!(render_delivery(&json!("hi")), "hi");
-        assert_eq!(render_delivery(&json!({"text": "hi"})), "hi");
+        assert_eq!(
+            render_delivery(&ccb_proto::content::text_content("hi")),
+            "hi"
+        );
         assert_eq!(
             render_delivery(&json!({
                 "text": "",
@@ -1631,7 +1633,7 @@ mod tests {
                 request("@doubao 第一条"),
                 DeliverRequest {
                     message_id: MessageId::new("m2"),
-                    content: json!({"text": "@doubao 第二条"}),
+                    content: ccb_proto::content::text_content("@doubao 第二条"),
                     speaker: "100000000002".into(),
                     sender_name: Some("另一个用户".into()),
                     ..request("")
@@ -1652,7 +1654,7 @@ mod tests {
         assert_eq!(batch.matches("`prod-verify`").count(), 1);
         let reply_prompt = render_agent_prompt(
             &DeliverRequest {
-                content: json!({"text": "这条是回复"}),
+                content: ccb_proto::content::text_content("这条是回复"),
                 reply_targets: vec![ReplyTarget {
                     message_id: MessageId::new("m0"),
                     speaker: "doubao".into(),

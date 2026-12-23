@@ -89,9 +89,6 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
         .or_else(|| event.get("raw_message"))
         .unwrap_or(&Value::Null);
     let (content, reply_to_native_ids) = content_from_onebot(message);
-    let mut reply_ids = reply_to_native_ids.into_iter();
-    let reply_to_native_id = reply_ids.next();
-    let additional_reply_to_native_ids = reply_ids.collect();
     let sender_profile = sender_profile_from_event(event, message_type);
     Ok(Some(ParsedMessage {
         envelope: InboundEnvelope {
@@ -99,8 +96,7 @@ pub fn parse_event(event: &Value, account: &str) -> Result<Option<ParsedMessage>
             sender_id: SenderId::new(sender_id),
             native_message_id,
             content,
-            reply_to_native_id,
-            additional_reply_to_native_ids,
+            reply_to_native_ids,
             origin_bridge_id: None,
             sender_profile,
         },
@@ -148,7 +144,6 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
         Value::String(text) => parse_cq(text),
         _ => Vec::new(),
     };
-    let mut text = String::new();
     let mut segments = Vec::new();
     let mut reply_ids: Vec<String> = Vec::new();
     for item in items {
@@ -163,7 +158,6 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
         match kind {
             "text" => {
                 let t = field("text");
-                text.push_str(&t);
                 segments.push(json!({"type": "text", "text": t}));
             }
             "at" => {
@@ -181,7 +175,6 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
                 if !reply_ids.iter().any(|existing| existing == id) {
                     reply_ids.push(id.to_string());
                 }
-                segments.push(json!({"type": "quote", "message_id": id}));
             }
             "image" => {
                 let url = data
@@ -244,7 +237,7 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
             }
         }
     }
-    (json!({"text": text, "segments": segments}), reply_ids)
+    (ccb_proto::content::segments_content(segments), reply_ids)
 }
 
 fn parse_cq(text: &str) -> Vec<Value> {

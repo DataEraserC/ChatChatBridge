@@ -689,152 +689,6 @@ impl Repository for SqliteStore {
             .map_err(|error| db_error("commit message bundle transaction", error))
     }
 
-    fn backfill_reply_relations(&mut self) -> Result<usize, StoreError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StoreError("sqlite store poisoned".into()))?;
-        let tx = conn
-            .transaction()
-            .map_err(|error| db_error("begin reply backfill transaction", error))?;
-        let rows: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id, data FROM messages
-                     WHERE (json_extract(data, '$.reply_to') IS NOT NULL
-                              AND (json_type(data, '$.reply_to_message_ids') IS NOT 'array'
-                                   OR json_array_length(data, '$.reply_to_message_ids') = 0))
-                        OR (json_extract(data, '$.reply_to') IS NULL
-                              AND json_type(data, '$.reply_to_message_ids') = 'array'
-                              AND json_array_length(data, '$.reply_to_message_ids') > 0)
-                        OR (json_extract(data, '$.reply_to') IS NULL
-                              AND json_extract(data, '$.native_message_id') IS NULL
-                              AND json_type(data, '$.content.segments') = 'array'
-                              AND EXISTS (
-                                  SELECT 1 FROM json_each(data, '$.content.segments') s
-                                  WHERE json_extract(s.value, '$.type') = 'quote'
-                                    AND json_extract(s.value, '$.message_id') IS NOT NULL
-                              ))
-                     ORDER BY id",
-                )
-                .map_err(|error| db_error("prepare reply backfill query", error))?;
-            let mapped = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|error| db_error("query reply backfill rows", error))?;
-            let mut rows = Vec::new();
-            for row in mapped {
-                rows.push(row.map_err(|error| db_error("read reply backfill row", error))?);
-            }
-            rows
-        };
-        let mut updated = 0usize;
-        for (id, data) in rows {
-            let mut value: serde_json::Value = serde_json::from_str(&data)
-                .map_err(|error| StoreError(format!("decode message {id}: {error}")))?;
-            let Some(object) = value.as_object() else {
-                continue;
-            };
-            let mut targets: Vec<String> = Vec::new();
-            if let Some(primary) = object.get("reply_to").and_then(serde_json::Value::as_str) {
-                targets.push(primary.to_string());
-            }
-            if let Some(list) = object
-                .get("reply_to_message_ids")
-                .and_then(serde_json::Value::as_array)
-            {
-                for target in list.iter().filter_map(serde_json::Value::as_str) {
-                    if !targets.iter().any(|existing| existing == target) {
-                        targets.push(target.to_string());
-                    }
-                }
-            }
-            let is_generated = object
-                .get("native_message_id")
-                .is_none_or(serde_json::Value::is_null);
-            if is_generated
-                && let Some(segments) = object
-                    .get("content")
-                    .and_then(|content| content.get("segments"))
-                    .and_then(serde_json::Value::as_array)
-            {
-                for segment in segments {
-                    let Some(target) = segment
-                        .get("message_id")
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|_| {
-                            segment.get("type").and_then(serde_json::Value::as_str) == Some("quote")
-                        })
-                    else {
-                        continue;
-                    };
-                    if targets.iter().any(|existing| existing == target) {
-                        continue;
-                    }
-                    let exists: i64 = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
-                            [target],
-                            |row| row.get(0),
-                        )
-                        .map_err(|error| db_error("check quote target message", error))?;
-                    if exists != 0 {
-                        targets.push(target.to_string());
-                    }
-                }
-            }
-            let old_primary = object
-                .get("reply_to")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string);
-            let old_list: Vec<String> = object
-                .get("reply_to_message_ids")
-                .and_then(serde_json::Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let new_primary = targets.first().cloned();
-            if old_primary == new_primary && old_list == targets {
-                continue;
-            }
-            let Some(object) = value.as_object_mut() else {
-                continue;
-            };
-            object.insert(
-                "reply_to".into(),
-                new_primary
-                    .map(serde_json::Value::String)
-                    .unwrap_or(serde_json::Value::Null),
-            );
-            if targets.is_empty() {
-                object.remove("reply_to_message_ids");
-            } else {
-                object.insert(
-                    "reply_to_message_ids".into(),
-                    serde_json::Value::Array(
-                        targets.into_iter().map(serde_json::Value::String).collect(),
-                    ),
-                );
-            }
-            let serialized = serde_json::to_string(&value)
-                .map_err(|error| StoreError(format!("encode message {id}: {error}")))?;
-            tx.execute(
-                "UPDATE messages SET data = ?1 WHERE id = ?2",
-                params![serialized, id],
-            )
-            .map_err(|error| db_error("update backfilled reply relation", error))?;
-            updated += 1;
-        }
-        tx.commit()
-            .map_err(|error| db_error("commit reply backfill transaction", error))?;
-        Ok(updated)
-    }
-
     fn get_message(&self, id: &MessageId) -> Option<Message> {
         let data: Option<String> = self
             .lock()
@@ -1234,10 +1088,10 @@ fn field_expr(field: QueryField) -> &'static str {
         QueryField::OriginRoomId => "m.origin_room_id",
         QueryField::Speaker => "COALESCE(json_extract(m.data, '$.speaker'), '')",
         QueryField::NativeMessageId => "COALESCE(m.native_message_id, '')",
-        QueryField::ReplyTo => "COALESCE(json_extract(m.data, '$.reply_to'), '')",
-        QueryField::ContentText => {
-            "CASE WHEN json_type(m.data, '$.content') = 'text' THEN json_extract(m.data, '$.content') WHEN json_type(m.data, '$.content.text') = 'text' THEN json_extract(m.data, '$.content.text') ELSE '' END"
+        QueryField::ReplyTo => {
+            "COALESCE((SELECT json_extract(je.value, '$.message_id') FROM json_each(m.data, '$.content.segments') je WHERE json_extract(je.value, '$.type') = 'quote' LIMIT 1), '')"
         }
+        QueryField::ContentText => "COALESCE(json_extract(m.data, '$.content.text'), '')",
     }
 }
 
@@ -1283,7 +1137,7 @@ fn compile_compare(
     params.push(bind_scalar(value));
 }
 
-const REPLY_TARGETS_SQL: &str = "CASE WHEN json_type(m.data, '$.reply_to_message_ids') = 'array' AND json_array_length(m.data, '$.reply_to_message_ids') > 0 THEN json_extract(m.data, '$.reply_to_message_ids') WHEN json_extract(m.data, '$.reply_to') IS NOT NULL THEN json_array(json_extract(m.data, '$.reply_to')) ELSE json_array('') END";
+const REPLY_TARGETS_SQL: &str = "COALESCE(json_extract(m.data, '$.content.segments'), json('[]'))";
 
 fn compile_reply_targets_match(
     value: &QueryScalar,
@@ -1291,12 +1145,21 @@ fn compile_reply_targets_match(
     sql: &mut String,
     params: &mut Vec<SqlValue>,
 ) {
+    if matches!(value, QueryScalar::String(text) if text.is_empty()) {
+        if !negate {
+            sql.push_str("NOT ");
+        }
+        sql.push_str("EXISTS (SELECT 1 FROM json_each(");
+        sql.push_str(REPLY_TARGETS_SQL);
+        sql.push_str(") WHERE json_extract(value, '$.type') = 'quote')");
+        return;
+    }
     if negate {
         sql.push_str("NOT ");
     }
     sql.push_str("EXISTS (SELECT 1 FROM json_each(");
     sql.push_str(REPLY_TARGETS_SQL);
-    sql.push_str(") WHERE CAST(value AS TEXT) = ?)");
+    sql.push_str(") WHERE json_extract(value, '$.type') = 'quote' AND CAST(json_extract(value, '$.message_id') AS TEXT) = ?)");
     params.push(bind_scalar(value));
 }
 
@@ -1347,7 +1210,7 @@ fn compile_filter(
             if *field == QueryField::ReplyTo {
                 sql.push_str("EXISTS (SELECT 1 FROM json_each(");
                 sql.push_str(REPLY_TARGETS_SQL);
-                sql.push_str(") WHERE CAST(value AS TEXT) IN (");
+                sql.push_str(") WHERE json_extract(value, '$.type') = 'quote' AND CAST(json_extract(value, '$.message_id') AS TEXT) IN (");
                 for (index, scalar) in value.iter().enumerate() {
                     if index > 0 {
                         sql.push_str(", ");
@@ -1373,7 +1236,7 @@ fn compile_filter(
             if *field == QueryField::ReplyTo {
                 sql.push_str("EXISTS (SELECT 1 FROM json_each(");
                 sql.push_str(REPLY_TARGETS_SQL);
-                sql.push_str(") WHERE instr(CAST(value AS TEXT), ?) > 0)");
+                sql.push_str(") WHERE json_extract(value, '$.type') = 'quote' AND instr(CAST(json_extract(value, '$.message_id') AS TEXT), ?) > 0)");
                 params.push(SqlValue::Text(value.clone()));
                 return Ok(());
             }

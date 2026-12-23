@@ -13,34 +13,13 @@ pub struct InboundEnvelope {
     pub sender_id: SenderId,
     pub native_message_id: String,
     pub content: Value,
-    #[serde(default)]
-    pub reply_to_native_id: Option<String>,
-    /// 平台一次回复多条消息时的额外回复目标（按顺序，不含第一目标）。
-    /// 旧适配器只填 `reply_to_native_id`，保持双向兼容。
+    /// 本消息回复的平台原生消息 ID（按顺序；由 core 解析为 canonical MessageId 并写入 quote 段）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub additional_reply_to_native_ids: Vec<String>,
+    pub reply_to_native_ids: Vec<String>,
     #[serde(default)]
     pub origin_bridge_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_profile: Option<SenderProfile>,
-}
-
-impl InboundEnvelope {
-    /// 第一回复目标在前，随后是额外目标；过滤空值与重复 ID。
-    pub fn reply_to_native_ids(&self) -> Vec<&str> {
-        let mut ids = Vec::new();
-        for raw in self.reply_to_native_id.iter().map(String::as_str).chain(
-            self.additional_reply_to_native_ids
-                .iter()
-                .map(String::as_str),
-        ) {
-            let id = raw.trim();
-            if !id.is_empty() && !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-        ids
-    }
 }
 
 /// 入站结果。适配器回显桥自己的投递时应得到 `IgnoredEcho`，不产生新消息。

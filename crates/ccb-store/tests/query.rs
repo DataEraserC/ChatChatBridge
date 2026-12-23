@@ -1,6 +1,7 @@
 use ccb_core::memory::MemoryRepository;
 use ccb_core::query::MessageQuery;
 use ccb_core::repository::Repository;
+use ccb_proto::content::text_content;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId};
 use ccb_proto::message::{Delivery, DeliveryStatus, Message};
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
@@ -41,7 +42,7 @@ fn populate<R: Repository>(repo: &mut R) {
         MessageId::new("m1"),
         RoomId::new("P1"),
         "alice".into(),
-        json!({"text": "Alpha hello"}),
+        text_content("Alpha hello"),
     );
     m1.native_message_id = Some("n1".into());
     repo.insert_message(m1).unwrap();
@@ -54,7 +55,7 @@ fn populate<R: Repository>(repo: &mut R) {
         MessageId::new("m2"),
         RoomId::new("P2"),
         "bob".into(),
-        json!("plain string"),
+        text_content("plain string"),
     );
     m2.native_message_id = Some("n2".into());
     repo.insert_message(m2).unwrap();
@@ -71,9 +72,13 @@ fn populate<R: Repository>(repo: &mut R) {
         id: MessageId::new("m3"),
         origin_room_id: RoomId::new("P1"),
         speaker: "alice".into(),
-        content: json!({"text": "beta 100% ' OR 1=1 --"}),
-        reply_to: Some(MessageId::new("m1")),
-        reply_to_message_ids: vec![MessageId::new("m1")],
+        content: json!({
+            "text": "beta 100% ' OR 1=1 --",
+            "segments": [
+                {"type": "quote", "message_id": "m1"},
+                {"type": "text", "text": "beta 100% ' OR 1=1 --"}
+            ]
+        }),
         origin_bridge_id: Some("bridge-1".into()),
         native_message_id: None,
         origin_room_snapshot_id: None,
@@ -91,9 +96,14 @@ fn populate<R: Repository>(repo: &mut R) {
         id: MessageId::new("m4"),
         origin_room_id: RoomId::new("P2"),
         speaker: "bob".into(),
-        content: json!({"text": "multi reply"}),
-        reply_to: Some(MessageId::new("m1")),
-        reply_to_message_ids: vec![MessageId::new("m1"), MessageId::new("m2")],
+        content: json!({
+            "text": "multi reply",
+            "segments": [
+                {"type": "quote", "message_id": "m1"},
+                {"type": "quote", "message_id": "m2"},
+                {"type": "text", "text": "multi reply"}
+            ]
+        }),
         origin_bridge_id: Some("bridge-1".into()),
         native_message_id: None,
         origin_room_snapshot_id: None,
@@ -107,14 +117,17 @@ fn populate<R: Repository>(repo: &mut R) {
         4
     );
 
-    // 旧数据兼容：只有主 reply_to，没有 reply_to_message_ids 列表。
     let m5 = Message {
         id: MessageId::new("m5"),
         origin_room_id: RoomId::new("P1"),
         speaker: "alice".into(),
-        content: json!({"text": "legacy single reply"}),
-        reply_to: Some(MessageId::new("m2")),
-        reply_to_message_ids: Vec::new(),
+        content: json!({
+            "text": "single reply",
+            "segments": [
+                {"type": "quote", "message_id": "m2"},
+                {"type": "text", "text": "single reply"}
+            ]
+        }),
         origin_bridge_id: Some("bridge-1".into()),
         native_message_id: None,
         origin_room_snapshot_id: None,

@@ -443,9 +443,7 @@ fn handle_command(
         "echo" => Ok(PluginCommandResult::Handled {
             action: CommandAction::Reply {
                 speaker: "tool:fixture".into(),
-                content: json!({
-                    "text": format!("echo:{}", invocation.raw_args),
-                }),
+                content: ccb_proto::content::text_content(format!("echo:{}", invocation.raw_args)),
             },
         }),
         other => Ok(PluginCommandResult::Error {

@@ -10,11 +10,6 @@ pub struct Message {
     pub origin_room_id: RoomId,
     pub speaker: String,
     pub content: Value,
-    /// 第一引用目标，保持旧查询/插件兼容；完整列表见 `reply_to_message_ids`。
-    pub reply_to: Option<MessageId>,
-    /// 完整引用目标列表（第一项与 `reply_to` 相同）；为空时按 `reply_to` 单值兼容。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reply_to_message_ids: Vec<MessageId>,
     pub origin_bridge_id: Option<String>,
     pub native_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,23 +46,12 @@ impl Message {
             origin_room_id,
             speaker,
             content,
-            reply_to: None,
-            reply_to_message_ids: Vec::new(),
             origin_bridge_id: None,
             native_message_id: None,
             origin_room_snapshot_id: None,
             sender_snapshot_id: None,
             ephemeral: false,
             removals: Vec::new(),
-        }
-    }
-
-    /// 读取全部引用目标；旧数据只有 `reply_to` 时退化为单元素列表。
-    pub fn reply_targets(&self) -> Vec<&MessageId> {
-        if self.reply_to_message_ids.is_empty() {
-            self.reply_to.iter().collect()
-        } else {
-            self.reply_to_message_ids.iter().collect()
         }
     }
 }

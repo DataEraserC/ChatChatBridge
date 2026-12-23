@@ -65,9 +65,8 @@ fn adapter_wire_messages_round_trip() {
             room_id: RoomId::new("fixture:room/1"),
             sender_id: SenderId::new("alice"),
             native_message_id: "native-1".into(),
-            content: json!({"text": "hi"}),
-            reply_to_native_id: None,
-            additional_reply_to_native_ids: Vec::new(),
+            content: ccb_proto::content::text_content("hi"),
+            reply_to_native_ids: Vec::new(),
             origin_bridge_id: None,
             sender_profile: None,
         },
@@ -91,7 +90,7 @@ fn adapter_wire_messages_round_trip() {
             target_room_id: RoomId::new("fixture:room/2"),
             origin_room_id: RoomId::new("fixture:room/1"),
             speaker: "u1".into(),
-            content: json!({"text": "hi"}),
+            content: ccb_proto::content::text_content("hi"),
             origin_room_name: Some("Room".into()),
             origin_room_avatar: Some(AvatarSet::new(vec![
                 AvatarRepresentation::PublicUrl {

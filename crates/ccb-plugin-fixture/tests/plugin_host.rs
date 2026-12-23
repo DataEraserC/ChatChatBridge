@@ -43,7 +43,7 @@ fn request(tool: &str) -> PermissionRequest {
         effective_sender: sender("P1", "u1"),
         source_room_id: RoomId::new("P1"),
         tool: tool.into(),
-        args: json!({"text": "hi"}),
+        args: ccb_proto::content::text_content("hi"),
         class_a_f: ToolClass::B,
         permission_chars: PermissionChars::default(),
         actor_merged_room_id: None,
@@ -256,7 +256,7 @@ fn command_message(room: &str, sender_id: &str, text: &str) -> Message {
         MessageId::new("m1"),
         RoomId::new(room),
         sender_id.into(),
-        json!({"text": text}),
+        ccb_proto::content::text_content(text),
     )
 }
 
@@ -290,7 +290,10 @@ fn external_plugin_manifest_declares_commands_and_echo_replies() {
         CommandExecution::Replied { command, reply } => {
             assert_eq!(command, "fixture-echo");
             assert_eq!(reply.speaker, "tool:fixture");
-            assert_eq!(reply.content, json!({"text": "echo:hello world"}));
+            assert_eq!(
+                reply.content,
+                ccb_proto::content::text_content("echo:hello world")
+            );
         }
         other => panic!("expected reply, got {other:?}"),
     }

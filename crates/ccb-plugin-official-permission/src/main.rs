@@ -1348,7 +1348,7 @@ fn approval_card_reply(card: Card) -> PluginCommandResult {
 }
 
 fn manage_reply(text: String) -> PluginCommandResult {
-    let content = json!({"text": text});
+    let content = ccb_proto::content::text_content(text);
     PluginCommandResult::Handled {
         action: CommandAction::Reply {
             speaker: "tool:permission".into(),

@@ -615,14 +615,6 @@ impl Gateway {
     pub fn new(config: GatewayConfig, bootstrap: &BootstrapConfig) -> Result<Self, String> {
         let mut store = SqliteStore::open(&config.database_path)
             .map_err(|error| format!("open database {}: {error}", config.database_path))?;
-        let backfilled = store
-            .backfill_reply_relations()
-            .map_err(|error| format!("backfill reply relations: {error}"))?;
-        if backfilled > 0 {
-            eprintln!(
-                "ccb-gateway: backfilled canonical reply relations for {backfilled} message(s)"
-            );
-        }
         let (config, bootstrap, apply_topology, vars_digest) =
             resolve_runtime_configs(&mut store, &config, bootstrap)?;
         validate_adapter_config(&config)?;
@@ -3113,9 +3105,8 @@ rooms = ["P1", "P2"]
                 room_id: RoomId::new("P1"),
                 sender_id: SenderId::new("alice"),
                 native_message_id: "n1".into(),
-                content: json!({"text": "hello via mcp"}),
-                reply_to_native_id: None,
-                additional_reply_to_native_ids: Vec::new(),
+                content: ccb_proto::content::text_content("hello via mcp"),
+                reply_to_native_ids: Vec::new(),
                 origin_bridge_id: None,
                 sender_profile: None,
             })

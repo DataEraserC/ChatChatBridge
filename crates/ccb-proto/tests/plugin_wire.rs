@@ -52,7 +52,7 @@ fn plugin_wire_messages_round_trip() {
         effective_sender: sender("P1", "u1"),
         source_room_id: RoomId::new("P1"),
         tool: "ccb:send".into(),
-        args: json!({"text": "hi"}),
+        args: ccb_proto::content::text_content("hi"),
         class_a_f: ToolClass::B,
         permission_chars: PermissionChars::from_iter(["s".to_string()]),
         actor_merged_room_id: None,
@@ -122,7 +122,7 @@ fn plugin_wire_messages_round_trip() {
         MessageId::new("m1"),
         RoomId::new("P1"),
         "u1".into(),
-        json!({"text": "/approve ticket-1"}),
+        ccb_proto::content::text_content("/approve ticket-1"),
     );
     let invocation = CommandInvocation {
         handler: "approve".into(),
@@ -153,7 +153,7 @@ fn plugin_wire_messages_round_trip() {
     let reply = PluginCommandResult::Handled {
         action: CommandAction::Reply {
             speaker: "tool:test".into(),
-            content: json!({"text": "done"}),
+            content: ccb_proto::content::text_content("done"),
         },
     };
     assert_eq!(roundtrip(&reply), reply);

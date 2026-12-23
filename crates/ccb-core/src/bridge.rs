@@ -134,47 +134,51 @@ fn is_quote_segment(segment: &Value) -> bool {
     segment.get("type").and_then(Value::as_str) == Some("quote")
 }
 
-fn has_quote_segment(content: &Value) -> bool {
-    content
+fn set_canonical_quotes(
+    content: &Value,
+    targets: &[MessageId],
+    strip_existing: bool,
+) -> Result<Value, CoreError> {
+    let canonical = ccb_proto::content::canonicalize_content(content).map_err(|message| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid canonical content: {message}"),
+        )
+    })?;
+    let mut object = canonical
+        .as_object()
+        .cloned()
+        .ok_or_else(|| CoreError::new(ErrorCode::InvalidArgument, "content must be an object"))?;
+    let mut segments = object
         .get("segments")
         .and_then(Value::as_array)
-        .is_some_and(|segments| segments.iter().any(is_quote_segment))
-}
-
-fn replace_quote_segments(content: &Value, quotes: Vec<Value>) -> Value {
-    let (text, mut segments) = match content {
-        Value::String(text) => {
-            let segments = if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![json!({"type": "text", "text": text})]
-            };
-            (text.clone(), segments)
-        }
-        Value::Object(object) => {
-            let text = object
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let segments = match object.get("segments").and_then(Value::as_array) {
-                Some(segments) => segments.clone(),
-                None if !text.is_empty() => vec![json!({"type": "text", "text": text})],
-                None => Vec::new(),
-            };
-            (text, segments)
-        }
-        _ => return content.clone(),
-    };
-    segments.retain(|segment| !is_quote_segment(segment));
-    for quote in quotes.into_iter().rev() {
-        segments.insert(0, quote);
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::InvalidArgument,
+                "content.segments must be an array",
+            )
+        })?;
+    if strip_existing {
+        segments.retain(|segment| !is_quote_segment(segment));
     }
-    if segments.is_empty() {
-        json!({"text": text})
-    } else {
-        json!({"text": text, "segments": segments})
+    for target in targets.iter().rev() {
+        let already_present = segments.iter().any(|segment| {
+            is_quote_segment(segment)
+                && segment.get("message_id").and_then(Value::as_str) == Some(target.as_str())
+        });
+        if !already_present {
+            segments.insert(0, json!({"type": "quote", "message_id": target.as_str()}));
+        }
     }
+    object.insert("segments".into(), Value::Array(segments));
+    let content = Value::Object(object);
+    ccb_proto::content::canonicalize_content(&content).map_err(|message| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid canonical content: {message}"),
+        )
+    })
 }
 
 pub struct Bridge<R: Repository> {
@@ -498,35 +502,12 @@ impl<R: Repository> Bridge<R> {
     }
 
     /// 收集本次投递应携带的 canonical 回复目标摘要。
-    /// 入站消息用已解析的 reply_to 关系；生成消息还会解析 `quote.message_id`
-    /// （契约规定为 canonical MessageId），这样即使目标房间没有平台原生消息 ID
-    /// （例如 ACP Agent 自己的房间），消费者仍能识别被回复的原发送者。
+    /// 引用关系完全来自 canonical `content.segments` 中的 `quote` 段。
     fn reply_targets_for(&self, message: &Message) -> Vec<ReplyTarget> {
-        let mut ids: Vec<MessageId> = message.reply_targets().into_iter().cloned().collect();
-        if message.native_message_id.is_none()
-            && let Some(segments) = message.content.get("segments").and_then(Value::as_array)
-        {
-            for segment in segments {
-                if !is_quote_segment(segment) {
-                    continue;
-                }
-                let Some(raw) = segment
-                    .get("message_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                else {
-                    continue;
-                };
-                let id = MessageId::new(raw);
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
         let mut targets = Vec::new();
-        for id in ids {
-            let Some(referenced) = self.repo.get_message(&id) else {
+        for id in ccb_proto::content::quote_message_ids(&message.content) {
+            let referenced_id = MessageId::new(id);
+            let Some(referenced) = self.repo.get_message(&referenced_id) else {
                 continue;
             };
             let sender_name = referenced
@@ -560,36 +541,46 @@ impl<R: Repository> Bridge<R> {
     /// 引用关系只由 core 这一处按目标房间解析成该房间的原生消息 ID，
     /// 适配器不需要知道来源平台，也不会看到目标平台无法解析的外部 ID。
     fn content_for_target(&self, message: &Message, target_room_id: &RoomId) -> Value {
-        if message.native_message_id.is_none() {
-            // B 端/插件生成的消息可能用 canonical MessageId 显式写 quote 段；
-            // 逐个解析成目标房间的原生 ID，无法解析的引用不向外透传。
-            return self.rewrite_generated_quotes(&message.content, target_room_id);
-        }
-        let reply_targets = message.reply_targets();
-        if reply_targets.is_empty() {
-            if has_quote_segment(&message.content) {
-                return replace_quote_segments(&message.content, Vec::new());
-            }
+        let Some(segments) = message.content.get("segments").and_then(Value::as_array) else {
+            return message.content.clone();
+        };
+        if !segments.iter().any(is_quote_segment) {
             return message.content.clone();
         }
-        let mut quotes: Vec<Value> = Vec::new();
-        for target in reply_targets {
-            let Some(quote) = self
-                .repo
-                .get_message(target)
-                .and_then(|referenced| self.quote_segment_for(&referenced, target_room_id))
+        let mut rewritten = Vec::with_capacity(segments.len());
+        for segment in segments {
+            if !is_quote_segment(segment) {
+                rewritten.push(segment.clone());
+                continue;
+            }
+            let Some(quoted_id) = segment
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
             else {
                 continue;
             };
-            let native_id = quote.get("message_id").and_then(Value::as_str);
-            if !quotes
-                .iter()
-                .any(|existing| existing.get("message_id").and_then(Value::as_str) == native_id)
-            {
-                quotes.push(quote);
+            let Some(referenced) = self.repo.get_message(&MessageId::new(quoted_id)) else {
+                continue;
+            };
+            if let Some(quote) = self.quote_segment_for(&referenced, target_room_id) {
+                rewritten.push(quote);
             }
         }
-        replace_quote_segments(&message.content, quotes)
+        if rewritten.is_empty() {
+            let text = message
+                .content
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return ccb_proto::content::text_content(text);
+        }
+        let mut out = message.content.clone();
+        if let Some(object) = out.as_object_mut() {
+            object.insert("segments".into(), Value::Array(rewritten));
+        }
+        ccb_proto::content::canonicalize_content(&out).unwrap_or(out)
     }
 
     /// 目标房间显式声明不支持 `card` 时（`capabilities.card = false` 或
@@ -619,7 +610,6 @@ impl<R: Repository> Bridge<R> {
         {
             return content;
         }
-        let rendered_text = ccb_proto::content::render_text(&content);
         let rewritten: Vec<Value> = segments
             .iter()
             .filter_map(|segment| {
@@ -634,43 +624,9 @@ impl<R: Repository> Bridge<R> {
             .collect();
         let mut out = content;
         if let Some(object) = out.as_object_mut() {
-            object.insert("text".into(), Value::String(rendered_text));
             object.insert("segments".into(), Value::Array(rewritten));
         }
-        out
-    }
-
-    fn rewrite_generated_quotes(&self, content: &Value, target_room_id: &RoomId) -> Value {
-        let Some(segments) = content.get("segments").and_then(Value::as_array) else {
-            return content.clone();
-        };
-        if !segments.iter().any(is_quote_segment) {
-            return content.clone();
-        }
-        let rewritten: Vec<Value> = segments
-            .iter()
-            .filter_map(|segment| {
-                if !is_quote_segment(segment) {
-                    return Some(segment.clone());
-                }
-                let quoted_id = segment.get("message_id").and_then(Value::as_str)?;
-                let referenced = self.repo.get_message(&MessageId::new(quoted_id))?;
-                self.quote_segment_for(&referenced, target_room_id)
-            })
-            .collect();
-        let text = content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if rewritten.is_empty() {
-            json!({"text": text})
-        } else {
-            let mut out = content.clone();
-            if let Some(object) = out.as_object_mut() {
-                object.insert("segments".into(), Value::Array(rewritten));
-            }
-            out
-        }
+        ccb_proto::content::canonicalize_content(&out).unwrap_or(out)
     }
 
     /// 入站消息：落 canonical Message、按 origin_room 投影并创建投递。
@@ -700,15 +656,19 @@ impl<R: Repository> Bridge<R> {
         }
 
         let message_id = self.allocate_message_id();
-        let mut reply_to_message_ids: Vec<MessageId> = Vec::new();
-        for native_id in envelope.reply_to_native_ids() {
+        let mut reply_targets: Vec<MessageId> = Vec::new();
+        for raw in &envelope.reply_to_native_ids {
+            let native_id = raw.trim();
+            if native_id.is_empty() {
+                continue;
+            }
             if let Some(resolved) = self.resolve_reply_target(&room.id, native_id)
-                && !reply_to_message_ids.contains(&resolved)
+                && !reply_targets.contains(&resolved)
             {
-                reply_to_message_ids.push(resolved);
+                reply_targets.push(resolved);
             }
         }
-        let reply_to = reply_to_message_ids.first().cloned();
+        let content = set_canonical_quotes(&envelope.content, &reply_targets, true)?;
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot = match envelope.sender_profile.clone() {
             Some(profile) => self.apply_sender_profile(&room.id, &envelope.sender_id, profile)?,
@@ -718,9 +678,7 @@ impl<R: Repository> Bridge<R> {
             id: message_id.clone(),
             origin_room_id: room.id.clone(),
             speaker: envelope.sender_id.to_string(),
-            content: envelope.content,
-            reply_to,
-            reply_to_message_ids,
+            content,
             origin_bridge_id: envelope.origin_bridge_id.clone(),
             native_message_id: Some(envelope.native_message_id),
             origin_room_snapshot_id: Some(room_snapshot.id),
@@ -763,25 +721,20 @@ impl<R: Repository> Bridge<R> {
         let room_snapshot = self.ensure_room_snapshot(&room.id)?;
         let sender_snapshot =
             self.ensure_sender_snapshot(&room.id, &SenderId::new(speaker.clone()))?;
-        let mut reply_to_message_ids: Vec<MessageId> = Vec::new();
-        if let Some(reply_to) = reply_to
-            && !reply_to_message_ids.contains(&reply_to)
-        {
-            reply_to_message_ids.push(reply_to);
-        }
-        for target in self.canonical_quote_targets(&content) {
-            if !reply_to_message_ids.contains(&target) {
-                reply_to_message_ids.push(target);
-            }
-        }
-        let reply_to = reply_to_message_ids.first().cloned();
+        let content = match reply_to {
+            Some(target) => set_canonical_quotes(&content, &[target], false)?,
+            None => ccb_proto::content::canonicalize_content(&content).map_err(|message| {
+                CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid canonical content: {message}"),
+                )
+            })?,
+        };
         let message = Message {
             id: message_id.clone(),
             origin_room_id: room.id.clone(),
             speaker,
             content,
-            reply_to,
-            reply_to_message_ids,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
@@ -802,33 +755,6 @@ impl<R: Repository> Bridge<R> {
         Ok(message_id)
     }
 
-    /// 把生成内容中的 canonical `quote.message_id` 提取为回复关系；
-    /// 只记录确实存在于 CCB 消息库中的目标，保持出现顺序并去重。
-    fn canonical_quote_targets(&self, content: &Value) -> Vec<MessageId> {
-        let mut targets = Vec::new();
-        let Some(segments) = content.get("segments").and_then(Value::as_array) else {
-            return targets;
-        };
-        for segment in segments {
-            if !is_quote_segment(segment) {
-                continue;
-            }
-            let Some(raw) = segment
-                .get("message_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            else {
-                continue;
-            };
-            let id = MessageId::new(raw);
-            if !targets.contains(&id) && self.repo.get_message(&id).is_some() {
-                targets.push(id);
-            }
-        }
-        targets
-    }
-
     fn build_generated_message(
         &mut self,
         origin_room_id: &RoomId,
@@ -845,15 +771,17 @@ impl<R: Repository> Bridge<R> {
         let room_snapshot = self.ensure_room_snapshot(origin_room_id)?;
         let sender_snapshot =
             self.ensure_sender_snapshot(origin_room_id, &SenderId::new(speaker.clone()))?;
-        let reply_to_message_ids = self.canonical_quote_targets(&content);
-        let reply_to = reply_to_message_ids.first().cloned();
+        let content = ccb_proto::content::canonicalize_content(&content).map_err(|message| {
+            CoreError::new(
+                ErrorCode::InvalidArgument,
+                format!("invalid canonical content: {message}"),
+            )
+        })?;
         Ok(Message {
             id: message_id,
             origin_room_id: origin_room_id.clone(),
             speaker,
             content,
-            reply_to,
-            reply_to_message_ids,
             origin_bridge_id: Some(self.bridge_id.clone()),
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),

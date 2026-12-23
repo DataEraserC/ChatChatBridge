@@ -2,12 +2,10 @@
 //!
 //! # 规范形态
 //!
-//! `Message.content` 与 `DeliverRequest.content` 是 JSON，支持两种形态：
-//!
-//! - 纯字符串：等价于只有一段文本。
-//! - 对象：`{"text": "<纯文本>", "segments": [Segment, ...]}`。`text` 是可检索的纯文本摘要
-//!   （供 `content.text` 查询与只看纯文本的消费者使用）；`segments` 按原顺序保存结构语义。
-//!   只有 `text` 没有 `segments` 的旧内容仍按纯文本解释。
+//! `Message.content` 与 `DeliverRequest.content` 是唯一的对象形态：
+//! `{"text": "<纯文本摘要>", "segments": [Segment, ...]}`。`text` 由全部 `text` 段按顺序拼接
+//! 得到，供 `content.text` 查询与只看纯文本的消费者使用；`segments` 按原顺序保存结构语义。
+//! 纯文本消息也包含一个 `text` 段。所有写入路径必须通过 [`canonicalize_content`] 规范化。
 //!
 //! # 规范段类型
 //!
@@ -15,14 +13,16 @@
 //!
 //! - `text`：`{"type":"text","text":"..."}`
 //! - `at`：`{"type":"at","target":"<平台用户 ID>","all":false}`（`all=true` 表示 @全体）
-//! - `quote`：`{"type":"quote","message_id":"<目标平台消息 ID>"}`；可选 `sender` / `text`
-//!   保存被引用消息的展示摘要，供不支持原生引用的平台渲染引用块，支持原生引用的平台可忽略。
-//!   具体平台消息 ID 由 core 在投递前按目标房间解析；适配器只使用投递请求里的目标房间 ID。
+//! - `quote`：`{"type":"quote","message_id":"<canonical MessageId>"}`；出站投递前由 core
+//!   按目标房间解析成目标平台原生消息 ID，并可附加 `sender` / `text` 展示摘要。
+//!   适配器只使用投递请求里的目标房间 ID。canonical 内容支持多个有序 `quote` 段，
+//!   平台组合约束（例如 QQ 单条消息只能有一个 reply）由适配器分段处理。
 //! - `image`：`{"type":"image","url":"https://...", ...}`；可选 `name`、`mime`、`width`、
 //!   `height`、`size` 描述媒体。
 //! - `file`：`{"type":"file","url":"https://...","name":"..."}` 或
 //!   `{"type":"file","path":"/abs/local/path","name":"..."}`；`url` 与 `path` 二选一，
 //!   可选 `name`、`mime`、`size`。`path` 是网关/适配器同机的本地绝对路径（Agent 本地文件）。
+//! - `card`：结构化卡片，目标房间不支持时由 core 降级为文本段。
 //! - `opaque`：`{"type":"opaque","platform":"qq","payload":{...}}`，平台私有兜底数据。
 //!
 //! 未来新增的段类型对旧适配器是 `Unknown`：消费方必须占位降级，不能让整条投递失败。
@@ -36,7 +36,7 @@
 //! 不能让整条投递失败。平台私有格式只放在 `opaque` 段里，其他适配器不需要理解它。
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// 规范 `image` 段的媒体描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,50 +270,111 @@ pub fn validate_media_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// 构造纯文本 canonical 内容；始终包含一个 `text` 段。
+pub fn text_content(text: impl Into<String>) -> Value {
+    let text = text.into();
+    json!({
+        "text": text,
+        "segments": [{"type": "text", "text": text}]
+    })
+}
+
+/// 由有序 `segments` 构造 canonical 内容；`text` 是所有 `text` 段的拼接。
+pub fn segments_content(mut segments: Vec<Value>) -> Value {
+    let text = text_summary_from_segments(&segments);
+    if segments.is_empty() {
+        segments.push(json!({"type": "text", "text": ""}));
+    }
+    json!({"text": text, "segments": segments})
+}
+
+fn text_summary_from_segments(segments: &[Value]) -> String {
+    let mut text = String::new();
+    for segment in segments {
+        if segment.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(part) = segment.get("text").and_then(Value::as_str) {
+                text.push_str(part);
+            }
+        }
+    }
+    text
+}
+
+/// 提取 canonical 内容中所有 `quote` 段引用的 canonical `MessageId`（按顺序去重）。
+pub fn quote_message_ids(content: &Value) -> Vec<String> {
+    let Some(segments) = content.get("segments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for segment in segments {
+        if segment.get("type").and_then(Value::as_str) != Some("quote") {
+            continue;
+        }
+        let Some(id) = segment
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// 校验内容为 canonical 形态并依据 `segments` 重新生成 `text` 摘要。
+pub fn canonicalize_content(content: &Value) -> Result<Value, String> {
+    let parsed = parse_content(content)?;
+    let text = parsed
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            ContentSegment::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    let mut out = content.clone();
+    let object = out
+        .as_object_mut()
+        .ok_or_else(|| "content must be a canonical object".to_string())?;
+    object.insert("text".into(), Value::String(text));
+    Ok(out)
+}
+
 /// 解析规范内容；结构非法时返回错误（未知段类型不算错误，解析为 `Unknown`）。
 pub fn parse_content(content: &Value) -> Result<ParsedContent, String> {
-    match content {
-        Value::String(text) => Ok(ParsedContent {
-            text: text.clone(),
-            segments: vec![ContentSegment::Text { text: text.clone() }],
-        }),
-        Value::Object(object) => {
-            if let Some(key) = object
-                .keys()
-                .find(|key| !matches!(key.as_str(), "text" | "segments"))
-            {
-                return Err(format!(
-                    "unknown content field: {key}; use text/segments with canonical segment types"
-                ));
-            }
-            let text = match object.get("text") {
-                Some(Value::String(text)) => text.clone(),
-                Some(_) => return Err("content.text must be a string".into()),
-                None => String::new(),
-            };
-            if let Some(segments) = object.get("segments") {
-                let array = segments
-                    .as_array()
-                    .ok_or_else(|| "segments must be an array".to_string())?;
-                if array.is_empty() {
-                    return Err("segments must not be empty".into());
-                }
-                let segments = array
-                    .iter()
-                    .map(parse_segment)
-                    .collect::<Result<Vec<_>, _>>()?;
-                return Ok(ParsedContent { text, segments });
-            }
-            if object.contains_key("text") {
-                return Ok(ParsedContent {
-                    segments: vec![ContentSegment::Text { text: text.clone() }],
-                    text,
-                });
-            }
-            Err("content requires text or segments".into())
-        }
-        _ => Err("content must be string or object".into()),
+    let Value::Object(object) = content else {
+        return Err("content must be canonical object {text, segments}".into());
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "text" | "segments"))
+    {
+        return Err(format!(
+            "unknown content field: {key}; use text/segments with canonical segment types"
+        ));
     }
+    let text = match object.get("text") {
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err("content.text must be a string".into()),
+        None => return Err("content.text is required".into()),
+    };
+    let segments = object
+        .get("segments")
+        .ok_or_else(|| "content.segments is required".to_string())?
+        .as_array()
+        .ok_or_else(|| "segments must be an array".to_string())?;
+    if segments.is_empty() {
+        return Err("segments must not be empty".into());
+    }
+    let segments = segments
+        .iter()
+        .map(parse_segment)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ParsedContent { text, segments })
 }
 
 fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
@@ -463,12 +524,7 @@ pub fn render_text(content: &Value) -> String {
             .iter()
             .map(ContentSegment::placeholder_text)
             .collect::<String>(),
-        Err(_) => content
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| content.to_string()),
+        Err(_) => content.to_string(),
     }
 }
 
@@ -494,32 +550,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_string_text_and_segments() {
-        let parsed = parse_content(&json!("hi")).unwrap();
+    fn builds_and_parses_canonical_content() {
+        let content = text_content("hi");
+        assert_eq!(
+            content,
+            json!({"text": "hi", "segments": [{"type": "text", "text": "hi"}]})
+        );
+        let parsed = parse_content(&content).unwrap();
         assert_eq!(parsed.text, "hi");
         assert_eq!(
             parsed.segments,
             vec![ContentSegment::Text { text: "hi".into() }]
         );
 
-        let parsed = parse_content(&json!({"text": "hi"})).unwrap();
-        assert_eq!(parsed.text, "hi");
-        assert_eq!(
-            parsed.segments,
-            vec![ContentSegment::Text { text: "hi".into() }]
-        );
-
-        let parsed = parse_content(&json!({
-            "text": "hi @42",
-            "segments": [
-                {"type": "quote", "message_id": "7"},
-                {"type": "at", "target": "42", "all": false},
-                {"type": "text", "text": " hi "},
-                {"type": "image", "url": "https://cdn.example/a.png", "name": "a.png", "mime": "image/png", "width": 640, "height": 480, "size": 12},
-                {"type": "sticker", "id": "x"}
-            ]
-        }))
-        .unwrap();
+        let content = segments_content(vec![
+            json!({"type": "quote", "message_id": "7"}),
+            json!({"type": "at", "target": "42", "all": false}),
+            json!({"type": "text", "text": " hi "}),
+            json!({"type": "image", "url": "https://cdn.example/a.png", "name": "a.png", "mime": "image/png", "width": 640, "height": 480, "size": 12}),
+            json!({"type": "sticker", "id": "x"}),
+        ]);
+        assert_eq!(content["text"], " hi ");
+        let parsed = parse_content(&content).unwrap();
         assert_eq!(parsed.images().count(), 1);
         assert_eq!(
             parsed.segments[3],
@@ -539,12 +591,37 @@ mod tests {
     }
 
     #[test]
+    fn canonicalize_recomputes_text_and_retains_segment_order() {
+        let content = json!({
+            "text": "stale",
+            "segments": [
+                {"type": "quote", "message_id": "m1"},
+                {"type": "text", "text": "A"},
+                {"type": "text", "text": "B"},
+                {"type": "quote", "message_id": "m2"}
+            ]
+        });
+        let canonical = canonicalize_content(&content).unwrap();
+        assert_eq!(canonical["text"], "AB");
+        assert_eq!(quote_message_ids(&canonical), vec!["m1", "m2"]);
+        assert_eq!(
+            canonical["segments"],
+            json!([
+                {"type": "quote", "message_id": "m1"},
+                {"type": "text", "text": "A"},
+                {"type": "text", "text": "B"},
+                {"type": "quote", "message_id": "m2"}
+            ])
+        );
+    }
+
+    #[test]
     fn parses_quote_metadata_and_builds_preview_without_nested_quote() {
-        let parsed = parse_content(&json!({"segments": [
-            {"type": "quote", "message_id": "7", "sender": "Bob", "text": "原文"},
-            {"type": "text", "text": "回复"}
-        ]}))
-        .unwrap();
+        let content = segments_content(vec![
+            json!({"type": "quote", "message_id": "7", "sender": "Bob", "text": "原文"}),
+            json!({"type": "text", "text": "回复"}),
+        ]);
+        let parsed = parse_content(&content).unwrap();
         assert_eq!(
             parsed.segments[0],
             ContentSegment::Quote {
@@ -553,22 +630,22 @@ mod tests {
                 text: Some("原文".into()),
             }
         );
-        let preview = quote_preview(&json!({"segments": [
-            {"type": "quote", "message_id": "old"},
-            {"type": "text", "text": "只保留正文"}
-        ]}));
+        let preview = quote_preview(&segments_content(vec![
+            json!({"type": "quote", "message_id": "old"}),
+            json!({"type": "text", "text": "只保留正文"}),
+        ]));
         assert_eq!(preview, "只保留正文");
     }
 
     #[test]
     fn quote_preview_reports_truncation() {
-        let short = json!({"text": "短消息"});
+        let short = text_content("短消息");
         let (preview, truncated) = quote_preview_with_truncated(&short);
         assert_eq!(preview, "短消息");
         assert!(!truncated);
 
         let long_text = "长".repeat(QUOTE_PREVIEW_LIMIT + 5);
-        let long = json!({"text": long_text});
+        let long = text_content(long_text);
         let (preview, truncated) = quote_preview_with_truncated(&long);
         assert!(truncated);
         assert_eq!(preview.chars().count(), QUOTE_PREVIEW_LIMIT + 1);
@@ -576,25 +653,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_content_and_image_urls() {
-        assert!(parse_content(&json!({})).is_err());
-        assert!(parse_content(&json!({"segments": []})).is_err());
-        assert!(parse_content(&json!({"text": 1})).is_err());
-        assert!(parse_content(&json!({"segments": [{"type": "image"}]})).is_err());
-        assert!(
-            parse_content(&json!({"segments": [{"type": "image", "url": "ftp://x"}]})).is_err()
-        );
-        assert!(parse_content(&json!({"segments": [{"type": "image", "url": "  "}]})).is_err());
-        // 未知顶层字段（例如误用的 files）必须显式报错，不能静默忽略。
-        assert!(parse_content(&json!({"text": "x", "files": ["/tmp/a.txt"]})).is_err());
+    fn rejects_legacy_and_malformed_content() {
+        for invalid in [
+            json!("hi"),
+            json!({"text": "hi"}),
+            json!({}),
+            json!({"text": "", "segments": []}),
+            json!({"text": 1, "segments": [{"type": "text", "text": "x"}]}),
+            json!({"text": "", "segments": [{"type": "image"}]}),
+            json!({"text": "", "segments": [{"type": "image", "url": "ftp://x"}]}),
+            json!({"text": "", "segments": [{"type": "image", "url": "  "}]}),
+            // 未知顶层字段（例如误用的 files）必须显式报错，不能静默忽略。
+            json!({"text": "x", "segments": [{"type": "text", "text": "x"}], "files": ["/tmp/a.txt"]}),
+        ] {
+            assert!(parse_content(&invalid).is_err(), "should reject {invalid}");
+        }
     }
 
     #[test]
     fn parses_file_segments_by_url_or_local_path() {
-        let parsed = parse_content(&json!({"segments": [
-            {"type": "file", "path": "/tmp/ccb_test.txt", "name": "ccb_test.txt", "mime": "text/plain", "size": 12},
-            {"type": "file", "url": "https://cdn.example/a/report.pdf?x=1"}
-        ]}))
+        let parsed = parse_content(&segments_content(vec![
+            json!({"type": "file", "path": "/tmp/ccb_test.txt", "name": "ccb_test.txt", "mime": "text/plain", "size": 12}),
+            json!({"type": "file", "url": "https://cdn.example/a/report.pdf?x=1"}),
+        ]))
         .unwrap();
         let ContentSegment::File(local) = &parsed.segments[0] else {
             panic!("expected file segment");
@@ -611,81 +692,80 @@ mod tests {
         );
         assert_eq!(remote.display_name(), "report.pdf");
         assert_eq!(
-            render_text(&json!({"segments": [{"type": "file", "path": "/tmp/a.txt"}]})),
+            render_text(&segments_content(vec![
+                json!({"type": "file", "path": "/tmp/a.txt"})
+            ])),
             "[文件: a.txt /tmp/a.txt]"
         );
 
-        assert!(parse_content(&json!({"segments": [{"type": "file"}]})).is_err());
+        assert!(parse_content(&segments_content(vec![json!({"type": "file"})])).is_err());
         assert!(
-            parse_content(&json!({"segments": [{"type": "file", "path": "relative/a.txt"}]}))
-                .is_err()
-        );
-        assert!(
-            parse_content(
-                &json!({"segments": [{"type": "file", "path": "/tmp/a", "url": "https://x/a"}]})
-            )
+            parse_content(&segments_content(vec![
+                json!({"type": "file", "path": "relative/a.txt"})
+            ]))
             .is_err()
         );
         assert!(
-            parse_content(&json!({"segments": [{"type": "file", "url": "ftp://x/a"}]})).is_err()
+            parse_content(&segments_content(vec![
+                json!({"type": "file", "path": "/tmp/a", "url": "https://x/a"})
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_content(&segments_content(vec![
+                json!({"type": "file", "url": "ftp://x/a"})
+            ]))
+            .is_err()
         );
     }
 
     #[test]
     fn parses_card_segments_and_renders_text_fallback() {
-        let content = json!({
-            "text": "权限管理帮助\n\n[当前上下文]\n当前房间：qq:group/1",
-            "segments": [{
-                "type": "card",
-                "card": {
-                    "title": "权限管理帮助",
-                    "sections": [{
-                        "kind": "fields",
-                        "title": "当前上下文",
-                        "fields": [{"label": "当前房间", "value": "qq:group/1"}]
-                    }]
-                }
-            }]
-        });
+        let content = segments_content(vec![json!({
+            "type": "card",
+            "card": {
+                "title": "权限管理帮助",
+                "sections": [{
+                    "kind": "fields",
+                    "title": "当前上下文",
+                    "fields": [{"label": "当前房间", "value": "qq:group/1"}]
+                }]
+            }
+        })]);
         let parsed = parse_content(&content).unwrap();
         let ContentSegment::Card(card) = &parsed.segments[0] else {
             panic!("expected card segment");
         };
         assert_eq!(card.title, "权限管理帮助");
         assert!(render_text(&content).contains("当前房间：qq:group/1"));
-        assert!(parse_content(&json!({"segments": [{"type": "card"}]})).is_err());
+        assert!(parse_content(&segments_content(vec![json!({"type": "card"})])).is_err());
         assert!(
-            parse_content(
-                &json!({"segments": [{"type": "card", "card": {"title": "x", "sections": []}}]})
-            )
+            parse_content(&segments_content(vec![json!({
+                "type": "card",
+                "card": {"title": "x", "sections": []}
+            })]))
             .is_err()
         );
     }
 
     #[test]
     fn renders_plain_text_with_placeholders() {
-        assert_eq!(render_text(&json!("hi")), "hi");
-        assert_eq!(render_text(&json!({"text": "hi"})), "hi");
+        assert_eq!(render_text(&text_content("hi")), "hi");
         assert_eq!(
-            render_text(&json!({
-                "text": "hi",
-                "segments": [
-                    {"type": "quote", "message_id": "9"},
-                    {"type": "text", "text": "hi "},
-                    {"type": "at", "target": "42"},
-                    {"type": "at", "all": true},
-                    {"type": "image", "url": "https://cdn.example/a.png"},
-                    {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}},
-                    {"type": "sticker", "id": "x"}
-                ]
-            })),
+            render_text(&segments_content(vec![
+                json!({"type": "quote", "message_id": "9"}),
+                json!({"type": "text", "text": "hi "}),
+                json!({"type": "at", "target": "42"}),
+                json!({"type": "at", "all": true}),
+                json!({"type": "image", "url": "https://cdn.example/a.png"}),
+                json!({"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}),
+                json!({"type": "sticker", "id": "x"})
+            ])),
             "[引用: 9]hi @42@全体成员[图片: https://cdn.example/a.png][qq 消息段: face][未知消息段: sticker]"
         );
-        // 宽松兜底：结构错误时退回 text 或原始 JSON。
-        assert_eq!(
-            render_text(&json!({"text": "fallback", "segments": []})),
-            "fallback"
-        );
+        // 结构错误时原样返回 JSON 文本，不做旧形态兼容提取。
+        let invalid = json!({"text": "fallback", "segments": []});
+        assert_eq!(render_text(&invalid), invalid.to_string());
         assert_eq!(render_text(&json!({})), "{}");
     }
 }

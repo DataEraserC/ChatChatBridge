@@ -53,12 +53,6 @@ pub trait Repository {
         Ok(())
     }
 
-    /// 回填历史消息缺失的 canonical 回复关系（旧数据兼容），返回修改的消息条数。
-    /// 默认实现不做任何事；SQLite 实现应在启动时幂等执行。
-    fn backfill_reply_relations(&mut self) -> Result<usize, StoreError> {
-        Ok(0)
-    }
-
     /// 给消息追加 MergedRoom 投影，返回该 MergedRoom 内的 seq。
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64;
     fn projections_for_message(&self, message_id: &MessageId) -> Vec<MessageProjection>;

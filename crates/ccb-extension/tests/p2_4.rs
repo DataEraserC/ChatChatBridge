@@ -13,6 +13,7 @@ use ccb_extension::registry::{ToolFn, ToolRegistry};
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_REQUEST_APPROVAL, CCB_SU, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
+use ccb_proto::content::text_content;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
 use ccb_proto::permission::{
@@ -98,9 +99,8 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
         room_id: RoomId::new(room_id),
         sender_id: SenderId::new(sender_id),
         native_message_id: native_id.into(),
-        content: json!({"text": text}),
-        reply_to_native_id: None,
-        additional_reply_to_native_ids: Vec::new(),
+        content: text_content(text),
+        reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -877,7 +877,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
         "agent",
         TargetKind::Room,
         "P2",
-        json!({"text": "su UserA"}),
+        ccb_proto::content::text_content("su UserA"),
     );
     let result = runtime.call_tool(malformed);
     assert!(matches!(

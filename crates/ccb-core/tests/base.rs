@@ -1,6 +1,7 @@
 use ccb_core::bridge::Bridge;
 use ccb_core::memory::MemoryRepository;
 use ccb_core::repository::Repository;
+use ccb_proto::content::{quote_message_ids, text_content};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
 use ccb_proto::message::{DeliveryKey, DeliveryStatus, MessageRemovalKind};
@@ -27,9 +28,8 @@ fn envelope(room_id: &str, native_id: &str, text: &str) -> InboundEnvelope {
         room_id: RoomId::new(room_id),
         sender_id: SenderId::new("u1"),
         native_message_id: native_id.into(),
-        content: json!({"text": text}),
-        reply_to_native_id: None,
-        additional_reply_to_native_ids: Vec::new(),
+        content: text_content(text),
+        reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -198,7 +198,7 @@ fn send_from_room_broadcasts_from_source_memberships_and_excludes_source() {
     }
 
     let msg = bridge
-        .send_from_room(&RoomId::new("P1"), "agent", json!({"text": "hi"}))
+        .send_from_room(&RoomId::new("P1"), "agent", text_content("hi"))
         .unwrap();
     let message = bridge.repository().get_message(&msg).unwrap();
     assert_eq!(message.origin_room_id, RoomId::new("P1"));
@@ -225,7 +225,7 @@ fn send_from_room_broadcasts_from_source_memberships_and_excludes_source() {
     assert_eq!(targets, vec![RoomId::new("P2"), RoomId::new("P3")]);
 
     let solo = bridge
-        .send_from_room(&RoomId::new("L"), "solo", json!({"text": "solo"}))
+        .send_from_room(&RoomId::new("L"), "solo", text_content("solo"))
         .unwrap();
     assert!(
         bridge
@@ -293,11 +293,11 @@ fn flush_requests_carry_canonical_content_and_source_per_target() {
         assert_eq!(request.message_id, msg_id);
         assert_eq!(request.origin_room_id, RoomId::new("P1"));
         assert_eq!(request.speaker, "u1");
-        assert_eq!(request.content, json!({"text": "hello"}));
+        assert_eq!(request.content, text_content("hello"));
     }
     assert_eq!(
         bridge.repository().get_message(&msg_id).unwrap().content,
-        json!({"text": "hello"})
+        text_content("hello")
     );
 }
 
@@ -446,7 +446,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
         assert_eq!(request.message_id, msg);
         assert_eq!(request.origin_room_id, RoomId::new("P0"));
         assert_eq!(request.speaker, "u1");
-        assert_eq!(request.content, json!({"text": "/status"}));
+        assert_eq!(request.content, text_content("/status"));
     }
 
     // 第二次 flush：只重试 P2；P3(Unknown)/P4(Sent) 不重试；重试仍发 canonical 内容与来源。
@@ -466,7 +466,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
     assert_eq!(retried[0].target_room_id, RoomId::new("P2"));
     assert_eq!(retried[0].origin_room_id, RoomId::new("P0"));
     assert_eq!(retried[0].speaker, "u1");
-    assert_eq!(retried[0].content, json!({"text": "/status"}));
+    assert_eq!(retried[0].content, text_content("/status"));
     assert_eq!(bridge.repository().all_deliveries().len(), 3);
 
     // 投递不会变成新消息，也不会触发二次广播
@@ -841,7 +841,7 @@ fn retry_delivery_requeues_only_unknown_delivery() {
     assert_eq!(seen[0].target_room_id, RoomId::new("P2"));
     assert_eq!(seen[0].origin_room_id, RoomId::new("P0"));
     assert_eq!(seen[0].speaker, "u1");
-    assert_eq!(seen[0].content, json!({"text": "one"}));
+    assert_eq!(seen[0].content, text_content("one"));
 
     let conflict = bridge.retry_delivery(key).unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
@@ -886,7 +886,7 @@ fn skipped_outcome_preserves_history_and_never_retries() {
 
     assert_eq!(
         bridge.repository().get_message(&msg).unwrap().content,
-        json!({"text": "announce"})
+        text_content("announce")
     );
     assert_eq!(
         bridge
@@ -1323,11 +1323,11 @@ fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
         .unwrap();
 
     let mut reply = envelope("P2", "discord-reply-1", "answer from discord");
-    reply.reply_to_native_id = Some("discord-1".into());
+    reply.reply_to_native_ids = vec!["discord-1".into()];
     let reply_id = accepted_id(bridge.ingest(reply).unwrap());
     assert_eq!(
-        bridge.repository().get_message(&reply_id).unwrap().reply_to,
-        Some(qq_message)
+        quote_message_ids(&bridge.repository().get_message(&reply_id).unwrap().content),
+        vec![qq_message.as_str().to_string()]
     );
 
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
@@ -1380,11 +1380,11 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
         .unwrap();
 
     let mut reply = envelope("P1", "qq-reply-1", "answer from qq");
-    reply.reply_to_native_id = Some("qq-bridge-1".into());
+    reply.reply_to_native_ids = vec!["qq-bridge-1".into()];
     let reply_id = accepted_id(bridge.ingest(reply).unwrap());
     assert_eq!(
-        bridge.repository().get_message(&reply_id).unwrap().reply_to,
-        Some(discord_message)
+        quote_message_ids(&bridge.repository().get_message(&reply_id).unwrap().content),
+        vec![discord_message.as_str().to_string()]
     );
 
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
@@ -1438,10 +1438,9 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         )
         .unwrap();
     let stored_generated = bridge.repository().get_message(&generated).unwrap();
-    assert_eq!(stored_generated.reply_to, Some(qq_message.clone()));
     assert_eq!(
-        stored_generated.reply_to_message_ids,
-        vec![qq_message.clone()]
+        quote_message_ids(&stored_generated.content),
+        vec![qq_message.as_str().to_string()]
     );
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
     bridge
@@ -1541,20 +1540,17 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
         .unwrap();
 
     let mut reply = envelope("P3", "agent-reply-1", "reply to both");
-    reply.reply_to_native_id = Some("agent-10".into());
-    reply.additional_reply_to_native_ids =
-        vec!["agent-11".into(), "agent-10".into(), "missing".into()];
+    reply.reply_to_native_ids = vec![
+        "agent-10".into(),
+        "agent-11".into(),
+        "agent-10".into(),
+        "missing".into(),
+    ];
     let reply_id = accepted_id(bridge.ingest(reply).unwrap());
     let stored = bridge.repository().get_message(&reply_id).unwrap();
-    assert_eq!(stored.reply_to, Some(first.clone()));
     assert_eq!(
-        stored.reply_to_message_ids,
-        vec![first.clone(), second.clone()]
-    );
-    assert_eq!(
-        stored.reply_targets(),
-        vec![&first, &second],
-        "full reply_targets should preserve order"
+        quote_message_ids(&stored.content),
+        vec![first.as_str().to_string(), second.as_str().to_string()]
     );
 
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
@@ -1588,11 +1584,7 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
 fn reply_to_agent_generated_message_carries_reply_target_metadata() {
     let mut bridge = merged_three_rooms();
     let agent_message = bridge
-        .send_from_room(
-            &RoomId::new("P3"),
-            "agent",
-            json!({"text": "agent original"}),
-        )
+        .send_from_room(&RoomId::new("P3"), "agent", text_content("agent original"))
         .unwrap();
     bridge
         .flush_outbox(|_, request| {
@@ -1608,10 +1600,13 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
         .unwrap();
 
     let mut reply = envelope("P1", "qq-reply-1", "普通回复，不含关键词");
-    reply.reply_to_native_id = Some("qq-agent-1".into());
+    reply.reply_to_native_ids = vec!["qq-agent-1".into()];
     let reply_id = accepted_id(bridge.ingest(reply).unwrap());
     let stored = bridge.repository().get_message(&reply_id).unwrap();
-    assert_eq!(stored.reply_to, Some(agent_message.clone()));
+    assert_eq!(
+        quote_message_ids(&stored.content),
+        vec![agent_message.as_str().to_string()]
+    );
 
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
     bridge
@@ -1653,7 +1648,7 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
 fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
     let mut bridge = merged_three_rooms();
     let mut inbound = envelope("P1", "qq-2", "reply without known target");
-    inbound.reply_to_native_id = Some("missing-native".into());
+    inbound.reply_to_native_ids = vec!["missing-native".into()];
     inbound.content = json!({
         "text": "reply without known target",
         "segments": [
@@ -1698,7 +1693,7 @@ fn truncated_reply_context_includes_original_message_id_hint() {
         .unwrap();
 
     let mut reply = envelope("P2", "discord-reply-long", "简短回复");
-    reply.reply_to_native_id = Some("discord-long-1".into());
+    reply.reply_to_native_ids = vec!["discord-long-1".into()];
     accepted_id(bridge.ingest(reply).unwrap());
     let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
     bridge
@@ -1753,7 +1748,10 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
     assert_eq!(prepared.len(), 3);
     let indicator = bridge.repository().get_message(&indicator_id).unwrap();
     assert!(indicator.ephemeral);
-    assert_eq!(indicator.reply_to, Some(msg.clone()));
+    assert_eq!(
+        quote_message_ids(&indicator.content),
+        vec![msg.as_str().to_string()]
+    );
     assert_eq!(
         indicator.content["text"],
         json!("正在处理 /content，请稍候…")

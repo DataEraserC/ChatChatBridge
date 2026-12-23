@@ -13,6 +13,7 @@ use ccb_extension::send::{
     CCB_DISPATCH, CCB_DISPATCH_RETRY, CCB_RETRY_DELIVERY, CCB_SEND, register_builtin_descriptors,
 };
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
+use ccb_proto::content::quote_message_ids;
 use ccb_proto::dispatch::DispatchStatus;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
@@ -167,7 +168,7 @@ fn ccb_send_broadcasts_from_source_room_and_enters_history() {
         "u1",
         TargetKind::Room,
         "P3",
-        json!({"content": {"text": "hello"}}),
+        json!({"content": ccb_proto::content::text_content("hello")}),
     ));
     let value = succeeded_value(result);
     let message_id = MessageId::new(value["message_id"].as_str().unwrap());
@@ -179,7 +180,7 @@ fn ccb_send_broadcasts_from_source_room_and_enters_history() {
         .unwrap();
     assert_eq!(message.origin_room_id, RoomId::new("P1"));
     assert_eq!(message.speaker, "u1");
-    assert_eq!(message.content, json!({"text": "hello"}));
+    assert_eq!(message.content, ccb_proto::content::text_content("hello"));
 
     let projections = runtime
         .bridge()
@@ -223,7 +224,7 @@ fn ccb_send_projects_to_all_source_memberships_and_never_delivers_to_source() {
         "u1",
         TargetKind::MergedRoom,
         "M2",
-        json!({"content": {"text": "overlap"}}),
+        json!({"content": ccb_proto::content::text_content("overlap")}),
     ));
     let message_id = MessageId::new(succeeded_value(result)["message_id"].as_str().unwrap());
 
@@ -260,7 +261,7 @@ fn ccb_send_projects_to_all_source_memberships_and_never_delivers_to_source() {
         "agent-a",
         TargetKind::MergedRoom,
         "M",
-        json!({"content": {"text": "outside"}}),
+        json!({"content": ccb_proto::content::text_content("outside")}),
     ));
     let message_id = MessageId::new(succeeded_value(result)["message_id"].as_str().unwrap());
     assert!(
@@ -300,7 +301,7 @@ fn ccb_send_rejects_legacy_target_args() {
         json!({
             "target_kind": "merged_room",
             "target_id": "M",
-            "content": {"text": "nope"}
+            "content": ccb_proto::content::text_content("nope")
         }),
     ));
     assert!(matches!(
@@ -332,7 +333,7 @@ fn ccb_send_permission_denied_writes_nothing() {
         "u1",
         TargetKind::Room,
         "P2",
-        json!({"content": {"text": "nope"}}),
+        json!({"content": ccb_proto::content::text_content("nope")}),
     ));
     assert!(matches!(result, ActionResult::Denied { .. }));
     assert!(runtime.bridge().repository().all_deliveries().is_empty());
@@ -381,7 +382,7 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
 
     // 覆盖缺失：只写 P2，缺 P3
     let result = runtime.call_tool(dispatch_action(json!([
-        {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "only p2"}}}
+        {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("only p2")}}
     ])));
     assert!(matches!(
         result,
@@ -402,7 +403,7 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
     // schema：message op 缺 content
     let result = runtime.call_tool(dispatch_action(json!([
         {"room_id": "P2", "op_type": "message", "args": {}},
-        {"room_id": "P3", "op_type": "message", "args": {"content": {"text": "ok"}}}
+        {"room_id": "P3", "op_type": "message", "args": {"content": ccb_proto::content::text_content("ok")}}
     ])));
     assert!(matches!(
         result,
@@ -415,9 +416,9 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
 
     // 覆盖外的房间
     let result = runtime.call_tool(dispatch_action(json!([
-        {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "a"}}},
-        {"room_id": "P3", "op_type": "message", "args": {"content": {"text": "b"}}},
-        {"room_id": "P9", "op_type": "message", "args": {"content": {"text": "c"}}}
+        {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("a")}},
+        {"room_id": "P3", "op_type": "message", "args": {"content": ccb_proto::content::text_content("b")}},
+        {"room_id": "P9", "op_type": "message", "args": {"content": ccb_proto::content::text_content("c")}}
     ])));
     assert!(matches!(
         result,
@@ -433,7 +434,7 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
         .bridge_mut()
         .register_room(room_with_tools("P3", &[]));
     let result = runtime.call_tool(dispatch_action(json!([
-        {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "a"}}},
+        {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("a")}},
         {"room_id": "P3", "op_type": "tool", "args": {"tool": "qq:poke", "args": {}}}
     ])));
     assert!(matches!(
@@ -485,7 +486,7 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
         ),
     );
     let result = runtime.call_tool(dispatch_action(json!([
-        {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "a"}}},
+        {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("a")}},
         {"room_id": "P3", "op_type": "tool", "args": {"tool": "qq:poke", "args": {}}}
     ])));
     assert!(matches!(result, ActionResult::Denied { .. }));
@@ -524,7 +525,7 @@ fn dispatch_partial_failure_and_retry_only_failed_ops() {
     let t0 = Instant::now();
     let result = runtime.call_tool_at(
         dispatch_action(json!([
-            {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "hi p2"}}},
+            {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("hi p2")}},
             {"room_id": "P3", "op_type": "tool", "args": {"tool": "qq:poke", "args": {"target": "x"}}}
         ])),
         t0,
@@ -553,7 +554,7 @@ fn dispatch_partial_failure_and_retry_only_failed_ops() {
             .get_message(&message_id)
             .unwrap()
             .content,
-        json!({"text": "hi p2"})
+        ccb_proto::content::text_content("hi p2")
     );
     assert!(
         runtime
@@ -617,7 +618,7 @@ fn dispatch_retry_ticket_checks_sender_expiry_and_is_consumed() {
     let t0 = Instant::now();
     let value = succeeded_value(runtime.call_tool_at(
         dispatch_action(json!([
-            {"room_id": "P2", "op_type": "message", "args": {"content": {"text": "hi p2"}}},
+            {"room_id": "P2", "op_type": "message", "args": {"content": ccb_proto::content::text_content("hi p2")}},
             {"room_id": "P3", "op_type": "tool", "args": {"tool": "qq:poke", "args": {}}}
         ])),
         t0,
@@ -716,7 +717,7 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
         "u1",
         TargetKind::Room,
         "P2",
-        json!({"content": {"text": "hello"}}),
+        json!({"content": ccb_proto::content::text_content("hello")}),
     )));
     let message_id = sent["message_id"].as_str().unwrap().to_string();
 
@@ -823,9 +824,10 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
                 counter.set(counter.get() + 1);
                 Ok(CommandReply {
                     speaker: "tool:status".into(),
-                    content: json!({
-                        "text": format!("all good {}", ctx.command.raw_args)
-                    }),
+                    content: ccb_proto::content::text_content(format!(
+                        "all good {}",
+                        ctx.command.raw_args
+                    )),
                 })
             })),
         )
@@ -839,7 +841,7 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
         "doubao",
         TargetKind::MergedRoom,
         "M",
-        json!({"content": {"text": "/status now"}}),
+        json!({"content": ccb_proto::content::text_content("/status now")}),
     ));
     let value = succeeded_value(result);
     assert_eq!(calls.get(), 1);
@@ -857,7 +859,10 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
         instruction.origin_room_id,
         RoomId::new("agent:doubao/new-1")
     );
-    assert_eq!(instruction.content, json!({"text": "/status now"}));
+    assert_eq!(
+        instruction.content,
+        ccb_proto::content::text_content("/status now")
+    );
     assert_eq!(
         runtime
             .bridge()
@@ -882,7 +887,10 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
         .get_message(&reply_id)
         .unwrap();
     assert_eq!(reply.speaker, "tool:status");
-    assert_eq!(reply.reply_to, Some(instruction_id));
+    assert_eq!(
+        quote_message_ids(&reply.content),
+        vec![instruction_id.as_str().to_string()]
+    );
     assert_eq!(
         runtime
             .bridge()

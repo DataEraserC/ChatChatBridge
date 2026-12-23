@@ -6,6 +6,7 @@ use ccb_core::query::{
     MessageQuery,
 };
 use ccb_core::repository::Repository;
+use ccb_proto::content::{quote_message_ids, text_content};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, MergedRoomId, MessageId, RoomId, SenderId};
 use ccb_proto::message::DeliveryStatus;
@@ -25,8 +26,7 @@ fn envelope(
         sender_id: SenderId::new(sender_id),
         native_message_id: native_message_id.into(),
         content,
-        reply_to_native_id: reply_to_native_id.map(str::to_string),
-        additional_reply_to_native_ids: Vec::new(),
+        reply_to_native_ids: reply_to_native_id.into_iter().map(str::to_string).collect(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -64,14 +64,20 @@ fn fixture() -> (Bridge<MemoryRepository>, Vec<MessageId>) {
                 "P1",
                 "alice",
                 "n1",
-                json!({"text": "Alpha hello"}),
+                text_content("Alpha hello"),
                 None,
             ))
             .unwrap(),
     );
     let m2 = accepted(
         bridge
-            .ingest(envelope("P2", "bob", "n2", json!("plain string"), None))
+            .ingest(envelope(
+                "P2",
+                "bob",
+                "n2",
+                text_content("plain string"),
+                None,
+            ))
             .unwrap(),
     );
     let m3 = accepted(
@@ -80,7 +86,7 @@ fn fixture() -> (Bridge<MemoryRepository>, Vec<MessageId>) {
                 "P1",
                 "alice",
                 "n3",
-                json!({"text": "beta world"}),
+                text_content("beta world"),
                 Some("n1"),
             ))
             .unwrap(),
@@ -202,7 +208,10 @@ fn query_supports_nested_and_or_not_and_fields() {
     }));
     let result = bridge.query_messages(&caller, by_reply).unwrap();
     assert_eq!(seqs(&result), vec![3]);
-    assert_eq!(result.messages[0].message.reply_to.as_ref(), Some(&ids[0]));
+    assert_eq!(
+        quote_message_ids(&result.messages[0].message.content),
+        vec![ids[0].as_str().to_string()]
+    );
 
     let by_native = parse_query(json!({
         "merged_room_id": "M1",
@@ -288,10 +297,9 @@ fn reply_to_filter_matches_any_canonical_target() {
         )
         .unwrap();
     let stored = bridge.repository().get_message(&reply_id).unwrap();
-    assert_eq!(stored.reply_to, Some(ids[0].clone()));
     assert_eq!(
-        stored.reply_to_message_ids,
-        vec![ids[0].clone(), ids[1].clone()]
+        quote_message_ids(&stored.content),
+        vec![ids[0].as_str().to_string(), ids[1].as_str().to_string()]
     );
 
     let caller = RoomId::new("P1");

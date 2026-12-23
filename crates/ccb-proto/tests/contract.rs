@@ -88,7 +88,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         MessageId::new("m1"),
         RoomId::new("qq:1"),
         "u1".into(),
-        json!({"text": "/status"}),
+        ccb_proto::content::text_content("/status"),
     );
     let delivery = Delivery {
         message_id: msg.id.clone(),
@@ -115,7 +115,10 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         reply_targets: Vec::new(),
     };
     let request_json = serde_json::to_value(&request).unwrap();
-    assert_eq!(request_json["content"], json!({"text": "/status"}));
+    assert_eq!(
+        request_json["content"],
+        ccb_proto::content::text_content("/status")
+    );
     assert_eq!(request_json["origin_room_id"], "qq:1");
     assert_eq!(request_json["speaker"], "u1");
     assert!(request_json.get("rendered_content").is_none());
@@ -259,7 +262,7 @@ fn permission_request_has_sender_refs_and_no_subject_type() {
         effective_sender: sender("opencode:1", "agent"),
         source_room_id: RoomId::new("opencode:1"),
         tool: "ccb:send".into(),
-        args: json!({"text": "hi"}),
+        args: ccb_proto::content::text_content("hi"),
         class_a_f: ToolClass::A,
         permission_chars: PermissionChars::default(),
         actor_merged_room_id: None,
@@ -434,7 +437,7 @@ fn all_contract_types_round_trip() {
         MessageId::new("msg-1"),
         room.id.clone(),
         "u1".into(),
-        json!({"text": "hello"}),
+        ccb_proto::content::text_content("hello"),
     );
     let projection = MessageProjection {
         merged_room_id: merged.id.clone(),
@@ -457,7 +460,7 @@ fn all_contract_types_round_trip() {
         effective_sender: sender("qq:1", "u1"),
         target_kind: TargetKind::Room,
         target_id: "discord:1".into(),
-        args: json!({"text": "hello"}),
+        args: ccb_proto::content::text_content("hello"),
         permission_chars: PermissionChars::from_iter(["s".to_string()]),
         status: ActionStatus::Succeeded,
     };
@@ -589,7 +592,59 @@ fn all_contract_types_round_trip() {
 }
 
 #[test]
-fn room_and_message_accept_legacy_json_without_profile_fields() {
+fn message_uses_canonical_quote_segments_and_rejects_legacy_reply_fields() {
+    let content = json!({
+        "text": "回复",
+        "segments": [
+            {"type": "quote", "message_id": "m0"},
+            {"type": "quote", "message_id": "m1"},
+            {"type": "text", "text": "回复"}
+        ]
+    });
+    assert_eq!(
+        ccb_proto::content::quote_message_ids(&content),
+        vec!["m0", "m1"]
+    );
+    let message = Message::new(
+        MessageId::new("m2"),
+        RoomId::new("qq:1"),
+        "u1".into(),
+        content,
+    );
+    let serialized = serde_json::to_value(&message).unwrap();
+    assert!(serialized.get("reply_to").is_none());
+    assert!(serialized.get("reply_to_message_ids").is_none());
+    assert_eq!(
+        serde_json::from_value::<Message>(serialized).unwrap(),
+        message
+    );
+
+    for legacy in [
+        json!({
+            "id": "m1",
+            "origin_room_id": "qq:1",
+            "speaker": "u1",
+            "content": ccb_proto::content::text_content("hi"),
+            "reply_to": null,
+            "origin_bridge_id": null,
+            "native_message_id": null
+        }),
+        json!({
+            "id": "m1",
+            "origin_room_id": "qq:1",
+            "speaker": "u1",
+            "content": ccb_proto::content::text_content("hi"),
+            "reply_to_message_ids": ["m0"],
+            "origin_bridge_id": null,
+            "native_message_id": null
+        }),
+    ] {
+        assert!(serde_json::from_value::<Message>(legacy).is_err());
+    }
+}
+
+#[test]
+fn avatars_and_inbound_reply_ids_use_only_current_shape() {
     let room: Room = serde_json::from_value(json!({
         "id": "qq:1",
         "adapter_id": "qq",
@@ -598,53 +653,6 @@ fn room_and_message_accept_legacy_json_without_profile_fields() {
     .unwrap();
     assert_eq!(room.name, None);
     assert_eq!(room.avatar, None);
-
-    let message: Message = serde_json::from_value(json!({
-        "id": "m1",
-        "origin_room_id": "qq:1",
-        "speaker": "u1",
-        "content": {"text": "hi"},
-        "reply_to": null,
-        "origin_bridge_id": null,
-        "native_message_id": null
-    }))
-    .unwrap();
-    assert_eq!(message.origin_room_snapshot_id, None);
-    assert_eq!(message.sender_snapshot_id, None);
-    assert!(message.reply_targets().is_empty());
-    let legacy_reply: Message = serde_json::from_value(json!({
-        "id": "m2",
-        "origin_room_id": "qq:1",
-        "speaker": "u1",
-        "content": {"text": "hi"},
-        "reply_to": "m0",
-        "origin_bridge_id": null,
-        "native_message_id": null
-    }))
-    .unwrap();
-    assert_eq!(
-        legacy_reply.reply_targets(),
-        vec![&MessageId::new("m0")],
-        "legacy single reply_to should populate reply_targets"
-    );
-    let multi_reply: Message = serde_json::from_value(json!({
-        "id": "m3",
-        "origin_room_id": "qq:1",
-        "speaker": "u1",
-        "content": {"text": "hi"},
-        "reply_to": "m0",
-        "reply_to_message_ids": ["m0", "m1"],
-        "origin_bridge_id": null,
-        "native_message_id": null
-    }))
-    .unwrap();
-    assert_eq!(
-        multi_reply.reply_targets(),
-        vec![&MessageId::new("m0"), &MessageId::new("m1")]
-    );
-    let serialized = serde_json::to_value(&multi_reply).unwrap();
-    assert_eq!(serialized["reply_to"], "m0");
-    assert_eq!(serialized["reply_to_message_ids"], json!(["m0", "m1"]));
 
     let with_profile = Room {
         name: Some("Room One".into()),
@@ -658,67 +666,56 @@ fn room_and_message_accept_legacy_json_without_profile_fields() {
     assert_eq!(value["name"], "Room One");
     assert_eq!(value["avatar"][0]["kind"], "blob");
     assert_eq!(value["avatar"][0]["hash"], "h1");
+    assert_eq!(serde_json::from_value::<Room>(value).unwrap(), with_profile);
 
-    let legacy_avatar_room: Room = serde_json::from_value(json!({
+    for legacy in [json!({
         "id": "qq:1",
         "adapter_id": "qq",
         "avatar": {"hash": "h1", "media_type": "image/png"},
         "capabilities": {}
-    }))
-    .unwrap();
-    assert_eq!(
-        legacy_avatar_room.avatar,
-        Some(AvatarSet::new(vec![AvatarRef::Blob {
-            hash: "h1".into(),
-            media_type: "image/png".into(),
-        }]))
-    );
-
-    let legacy_avatar_snapshot: ccb_proto::profile::SenderSnapshot =
-        serde_json::from_value(json!({
+    })] {
+        assert!(serde_json::from_value::<Room>(legacy).is_err());
+    }
+    assert!(
+        serde_json::from_value::<ccb_proto::profile::SenderSnapshot>(json!({
             "id": "ss-1",
             "room_id": "qq:1",
             "sender_id": "u1",
             "avatar": {"hash": "h1", "media_type": "image/png"}
         }))
-        .unwrap();
-    assert_eq!(
-        legacy_avatar_snapshot.avatar,
-        Some(AvatarSet::new(vec![AvatarRef::Blob {
-            hash: "h1".into(),
-            media_type: "image/png".into(),
-        }]))
+        .is_err()
     );
 
     let envelope: ccb_proto::port::InboundEnvelope = serde_json::from_value(json!({
         "room_id": "qq:1",
         "sender_id": "u1",
         "native_message_id": "n1",
-        "content": {"text": "hi"},
-        "reply_to_native_id": "n0"
+        "content": ccb_proto::content::text_content("hi"),
+        "reply_to_native_ids": ["n0", "n1"]
     }))
     .unwrap();
     assert_eq!(envelope.sender_profile, None);
-    assert_eq!(envelope.reply_to_native_ids(), vec!["n0"]);
-    assert!(envelope.additional_reply_to_native_ids.is_empty());
+    assert_eq!(envelope.reply_to_native_ids, vec!["n0", "n1"]);
     let serialized = serde_json::to_value(&envelope).unwrap();
+    assert!(serialized.get("reply_to_native_id").is_none());
     assert!(serialized.get("additional_reply_to_native_ids").is_none());
-    let multi: ccb_proto::port::InboundEnvelope = serde_json::from_value(json!({
-        "room_id": "qq:1",
-        "sender_id": "u1",
-        "native_message_id": "n1",
-        "content": {"text": "hi"},
-        "reply_to_native_id": "n0",
-        "additional_reply_to_native_ids": ["n1", "n0", " "]
-    }))
-    .unwrap();
-    assert_eq!(multi.reply_to_native_ids(), vec!["n0", "n1"]);
+    assert!(
+        serde_json::from_value::<ccb_proto::port::InboundEnvelope>(json!({
+            "room_id": "qq:1",
+            "sender_id": "u1",
+            "native_message_id": "n1",
+            "content": ccb_proto::content::text_content("hi"),
+            "reply_to_native_id": "n0"
+        }))
+        .is_err()
+    );
+
     let request: DeliverRequest = serde_json::from_value(json!({
         "message_id": "m1",
         "target_room_id": "qq:2",
         "origin_room_id": "qq:1",
         "speaker": "u1",
-        "content": {"text": "hi"}
+        "content": ccb_proto::content::text_content("hi")
     }))
     .unwrap();
     assert_eq!(request.origin_room_name, None);

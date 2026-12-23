@@ -152,7 +152,7 @@ fn request(message_id: &str, sender: &str, speaker: &str, avatar_hash: &str) -> 
         target_room_id: RoomId::new("discord:channel/1"),
         origin_room_id: RoomId::new("qq:group/9"),
         speaker: speaker.to_string(),
-        content: json!({"text": "hello"}),
+        content: ccb_proto::content::text_content("hello"),
         origin_room_name: Some("Room".into()),
         origin_room_avatar: None,
         sender_name: Some(sender.to_string()),
@@ -1026,6 +1026,7 @@ fn discord_process_uploads_local_file_with_text_in_one_message() {
     let mut req = request("m-file", "Alice", "1001", "hash-a");
     req.sender_avatar = None;
     req.content = json!({
+        "text": "文件来了",
         "segments": [
             {"type": "text", "text": "文件来了"},
             {
@@ -1142,7 +1143,10 @@ fn discord_process_falls_back_to_embed_when_image_download_fails() {
     let image_url = format!("http://127.0.0.1:{image_port}/missing.png");
     let mut req = request("m-img-fallback", "Alice", "1001", "hash-a");
     req.sender_avatar = None;
-    req.content = json!({"segments": [{"type": "image", "url": image_url}]});
+    req.content = json!({
+        "text": "",
+        "segments": [{"type": "image", "url": image_url}]
+    });
     let (fetches, outcome) = deliver_with_avatar(&mut stdin, &mut stdout, 1, req, None);
     assert_eq!(fetches, 0);
     assert_eq!(

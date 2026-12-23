@@ -150,7 +150,7 @@ fn invocation(
         ccb_proto::ids::MessageId::new("msg-1"),
         sender.room_id.clone(),
         sender.sender_id.to_string(),
-        json!({"text": format!("/{handler} {raw_args}")}),
+        ccb_proto::content::text_content(format!("/{handler} {raw_args}")),
     );
     message.native_message_id = Some("native-1".into());
     CommandInvocation {

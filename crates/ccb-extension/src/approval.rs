@@ -9,7 +9,6 @@ use ccb_proto::permission::{
     PersistedApprovalState, PersistedPendingRequest,
 };
 use ccb_proto::room::SenderRef;
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -693,12 +692,10 @@ where
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {
             speaker: "tool:approval".into(),
-            content: json!({
-                "text": format!(
-                    "已批准审批 {}，批准的动作已交给后台执行。",
-                    approved.ticket_id
-                ),
-            }),
+            content: ccb_proto::content::text_content(format!(
+                "已批准审批 {}，批准的动作已交给后台执行。",
+                approved.ticket_id
+            )),
         })
     }))
 }
@@ -753,12 +750,10 @@ where
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {
             speaker: "tool:approval".into(),
-            content: json!({
-                "text": format!(
-                    "已拒绝审批 {}，原因：由 {} 拒绝。",
-                    rejected.ticket_id, approver.sender_id
-                ),
-            }),
+            content: ccb_proto::content::text_content(format!(
+                "已拒绝审批 {}，原因：由 {} 拒绝。",
+                rejected.ticket_id, approver.sender_id
+            )),
         })
     }))
 }

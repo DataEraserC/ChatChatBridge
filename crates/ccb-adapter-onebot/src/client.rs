@@ -117,7 +117,7 @@ impl OneBotClient {
 
     /// 一次投递拆成多条 OneBot 动作：
     /// 1) 来源归属文本单独发一条（各平台统一，不混入正文）；
-    /// 2) 正文（文本/图片等非文件段）单独发一条——OneBot 不支持文字与文件混发；
+    /// 2) 正文按平台约束分段合并：单条消息最多一个 `reply` 段，出现新引用时先结束当前消息；
     /// 3) 每个文件通过 `upload_group_file` / `upload_private_file` 单独上传。
     pub fn deliver(
         &mut self,
@@ -243,12 +243,15 @@ impl OneBotClient {
             other => return Ok(other),
         };
 
-        let mut body_id = None;
-        if !parsed.segments.is_empty() {
-            let params = with_message(&send_base, parsed.segments);
+        let mut body_ids = Vec::new();
+        for group in split_onebot_message_groups(parsed.segments) {
+            if group.is_empty() {
+                continue;
+            }
+            let params = with_message(&send_base, group);
             match self.call_outcome(send_action, &params, timeout)? {
                 DeliverOutcome::Sent { native_ids } => {
-                    body_id = native_ids.into_iter().next().or(body_id);
+                    body_ids.extend(native_ids.into_iter().filter(|id| !id.trim().is_empty()));
                 }
                 other => return Ok(other),
             }
@@ -273,8 +276,11 @@ impl OneBotClient {
             }
         }
 
-        let mut native_ids = Vec::new();
-        native_ids.push(body_id.unwrap_or_else(|| attribution_id.clone()));
+        let mut native_ids = if body_ids.is_empty() {
+            vec![attribution_id.clone()]
+        } else {
+            body_ids
+        };
         if !native_ids.contains(&attribution_id) {
             native_ids.push(attribution_id);
         }
@@ -432,6 +438,19 @@ fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<Prepare
         source: url.clone(),
         name,
     })
+}
+
+fn split_onebot_message_groups(segments: Vec<Value>) -> Vec<Vec<Value>> {
+    let mut groups: Vec<Vec<Value>> = Vec::new();
+    for segment in segments {
+        let is_reply = segment.get("type").and_then(Value::as_str) == Some("reply");
+        if is_reply || groups.is_empty() {
+            groups.push(vec![segment]);
+        } else if let Some(current) = groups.last_mut() {
+            current.push(segment);
+        }
+    }
+    groups
 }
 
 fn deliver_outcome_from_ids(native_ids: Vec<String>) -> DeliverOutcome {

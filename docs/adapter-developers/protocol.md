@@ -2,7 +2,7 @@
 
 本文档面向实现或维护 CCB 适配器的开发者。官方适配器（OneBot/Discord/ACP）也作为独立子进程运行该协议，不链接进 `ccb-gateway`。类型定义见 `crates/ccb-proto/src/adapter_wire.rs`、`port.rs`、`room.rs`、`profile.rs`、`content.rs`。
 
-- 协议版本：`ADAPTER_WIRE_VERSION = 6`
+- 协议版本：`ADAPTER_WIRE_VERSION = 7`
 - 传输：stdio 行分隔 JSON（每行一个完整 JSON 对象），stdout 仅用于协议消息；调试日志写 stderr
 - 启动后**第一条有效消息必须是 `register`**，之后双向收发
 
@@ -92,8 +92,7 @@ sequenceDiagram
   "sender_id": "<platform-user-id>",
   "native_message_id": "<platform-message-id>",
   "content": {"text": "你好", "segments": [{"type": "text", "text": "你好"}]},
-  "reply_to_native_id": null,
-  "additional_reply_to_native_ids": [],
+  "reply_to_native_ids": [],
   "origin_bridge_id": null,
   "sender_profile": {"name": "昵称", "avatar": null}
 }
@@ -105,7 +104,7 @@ sequenceDiagram
 - `Duplicate { message_id }`
 - `IgnoredEcho`（适配器回显桥自己的投递时必须得到该结果，不产生新消息）
 
-`reply_to_native_id` 填写本房间内的平台原生消息 ID（例如 QQ 的 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。平台支持一条消息同时回复多条时，把第一目标继续放在 `reply_to_native_id`，其余按顺序放入可选的 `additional_reply_to_native_ids`；`InboundEnvelope::reply_to_native_ids()` 会合并、去空并去重，旧适配器只填 `reply_to_native_id` 仍完全兼容。网关会同时在房间入站消息和目标房间历史投递里查这些 ID，把回复关系落到 canonical `Message.reply_to`（第一目标）和 `Message.reply_to_message_ids`（完整列表）；生成投递时再按目标房间逐个解析成目标平台原生 ID。
+`reply_to_native_ids` 是本房间内的平台原生消息 ID 数组，按引用顺序填写（例如 QQ 的多个 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。网关入站时 trim 并按顺序去重，在当前房间入站消息和目标房间历史投递里逐个解析为 canonical `MessageId`，再把这些 canonical `quote` 段写入 `Message.content.segments`；来源 `content` 中残留的平台 quote 占位会被剥离。生成投递时再按目标房间逐个解析成目标平台原生 ID。`content` 唯一合法形态是 `{"text": "...", "segments": [...]}`，纯文本也必须带 `text` 段。
 
 `origin_bridge_id` 用于标识消息/投递是否由本桥自身产生，避免回环；`sender_profile` 用于展示发送者名称和头像，缺失时网关回退到 `sender_id`。
 
@@ -195,6 +194,6 @@ stateDiagram-v2
 
 ## 7. 版本与兼容性
 
-- 当前版本号是 `ADAPTER_WIRE_VERSION = 6`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。版本 6 为 `DeliverRequest` 增加 `reply_targets`（`deny_unknown_fields` 下旧适配器无法忽略该字段，因此提升版本号；网关与适配器需一起更新）。
+- 当前版本号是 `ADAPTER_WIRE_VERSION = 7`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。版本 7 统一 canonical content（唯一 `{text, segments}` 形态）、引用关系改为 `content.segments` 中多个 canonical `quote` 段、入站引用改名为 `reply_to_native_ids` 数组，并删除头像旧格式兼容（`AvatarSet` 只接受数组、`AvatarRef` 必须带 `kind`）。
 - 协议新增可选字段时旧适配器/旧网关仍按缺省值工作；适配器应忽略未知的非关键展示字段，但不要依赖未文档化的内部字段。
 - 修改 `ccb-proto` 的适配器契约时必须同步更新本页、[规范内容与平台渲染](rendering.md)、[示例与测试](testing.md)，并更新受影响的网关与适配器测试。

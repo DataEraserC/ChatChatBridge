@@ -11,6 +11,7 @@ use ccb_extension::commands::{
 use ccb_extension::permission::PermissionService;
 use ccb_extension::registry::{ToolFn, ToolRegistry};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
+use ccb_proto::content::{quote_message_ids, text_content};
 use ccb_proto::ids::*;
 use ccb_proto::message::{DeliveryStatus, Message};
 use ccb_proto::permission::{PermissionChars, ToolClass};
@@ -49,9 +50,8 @@ fn envelope(room_id: &str, sender_id: &str, native_id: &str, text: &str) -> Inbo
         room_id: RoomId::new(room_id),
         sender_id: SenderId::new(sender_id),
         native_message_id: native_id.into(),
-        content: json!({"text": text}),
-        reply_to_native_id: None,
-        additional_reply_to_native_ids: Vec::new(),
+        content: text_content(text),
+        reply_to_native_ids: Vec::new(),
         origin_bridge_id: None,
         sender_profile: None,
     }
@@ -83,9 +83,10 @@ fn status_engine(counter: SharedCell<usize>, reply_text: &'static str) -> Comman
                 counter.set(counter.get() + 1);
                 Ok(CommandReply {
                     speaker: "tool:status".into(),
-                    content: json!({
-                        "text": format!("{} {}", reply_text, ctx.command.raw_args)
-                    }),
+                    content: ccb_proto::content::text_content(format!(
+                        "{} {}",
+                        reply_text, ctx.command.raw_args
+                    )),
                 })
             })),
         )
@@ -96,24 +97,24 @@ fn status_engine(counter: SharedCell<usize>, reply_text: &'static str) -> Comman
 #[test]
 fn parse_command_shapes() {
     assert_eq!(
-        parse_command(&json!({"text": "/status"})).unwrap(),
+        parse_command(&ccb_proto::content::text_content("/status")).unwrap(),
         ccb_extension::commands::ParsedCommand {
             name: "status".into(),
             raw_args: String::new()
         }
     );
     assert_eq!(
-        parse_command(&json!({"text": "/echo  hello world "})).unwrap(),
+        parse_command(&ccb_proto::content::text_content("/echo  hello world ")).unwrap(),
         ccb_extension::commands::ParsedCommand {
             name: "echo".into(),
             raw_args: "hello world".into()
         }
     );
     for non_command in [
-        json!({"text": "/"}),
-        json!({"text": "hello"}),
-        json!({"text": " /status"}),
-        json!({"text": "/ status"}),
+        ccb_proto::content::text_content("/"),
+        ccb_proto::content::text_content("hello"),
+        ccb_proto::content::text_content(" /status"),
+        ccb_proto::content::text_content("/ status"),
         json!({"content": "/status"}),
         json!(42),
     ] {
@@ -154,7 +155,10 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
 
     // 指令消息本身照常入库并广播到其他房间（不含源房间）
     let instruction = bridge.repository().get_message(&instruction_id).unwrap();
-    assert_eq!(instruction.content, json!({"text": "/status now"}));
+    assert_eq!(
+        instruction.content,
+        ccb_proto::content::text_content("/status now")
+    );
     let mut instruction_targets: Vec<_> = bridge
         .repository()
         .all_deliveries()
@@ -170,9 +174,21 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
 
     // 回复作为新 Message：reply_to 指向指令，speaker 为工具
     let reply = bridge.repository().get_message(&reply_id).unwrap();
-    assert_eq!(reply.reply_to, Some(instruction_id.clone()));
+    assert_eq!(
+        quote_message_ids(&reply.content),
+        vec![instruction_id.as_str().to_string()]
+    );
     assert_eq!(reply.speaker, "tool:status");
-    assert_eq!(reply.content, json!({"text": "all good now"}));
+    assert_eq!(
+        reply.content,
+        json!({
+            "text": "all good now",
+            "segments": [
+                {"type": "quote", "message_id": instruction_id.as_str()},
+                {"type": "text", "text": "all good now"}
+            ]
+        })
+    );
 
     // 回复投递到 BroadCast 域，包含源房间 P1
     let mut reply_targets: Vec<_> = bridge
@@ -247,7 +263,10 @@ fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
     let instruction = bridge.repository().get_message(&instruction_id).unwrap();
     assert_eq!(instruction.origin_room_id, RoomId::new("opencode:1"));
     assert_eq!(instruction.speaker, "agent");
-    assert_eq!(instruction.content, json!({"text": "/status"}));
+    assert_eq!(
+        instruction.content,
+        ccb_proto::content::text_content("/status")
+    );
     let qq_delivery = bridge
         .repository()
         .all_deliveries()
@@ -387,9 +406,7 @@ fn command_engine_registration_and_failure() {
         id: MessageId::new("m1"),
         origin_room_id: RoomId::new("P1"),
         speaker: "u1".into(),
-        content: json!({"text": "/boom"}),
-        reply_to: None,
-        reply_to_message_ids: Vec::new(),
+        content: text_content("/boom"),
         origin_bridge_id: None,
         native_message_id: None,
         origin_room_snapshot_id: None,

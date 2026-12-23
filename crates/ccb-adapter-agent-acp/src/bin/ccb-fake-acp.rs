@@ -627,7 +627,7 @@ fn call_mcp_tool(server: &Value, prompt_text: &str) -> Value {
                 "params": {
                     "name": tool_name,
                     "arguments": {
-                        "content": {"text": prompt_text}
+                        "content": ccb_proto::content::text_content(prompt_text)
                     }
                 }
             }),

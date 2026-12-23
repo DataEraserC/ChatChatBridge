@@ -42,7 +42,7 @@
 ### 规范消息内容模型（T16/T17）
 
 - `crates/ccb-proto/src/content.rs` 定义平台无关的规范内容：
-  - 形态：纯字符串，或 `{"text": "<纯文本摘要>", "segments": [...]}`；`text` 供 `content.text` 查询与纯文本消费者使用；只接受 `text`/`segments` 顶层字段，未知顶层字段（如旧误用的 `files`）解析失败，`ccb:send` 在工具调用时即返回参数错误。
+  - 形态：唯一 `{"text": "<纯文本摘要>", "segments": [...]}`（纯文本也包含 `text` 段，`text` 为全部 text 段拼接摘要）；只接受 `text`/`segments` 顶层字段，未知顶层字段（如旧误用的 `files`）解析失败，`ccb:send` 在工具调用时即返回参数错误。引用关系保存在 `content.segments` 中有序 `quote` 段，顶层 `reply_to` 字段已删除。
   - 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`）、`image`（`url`，可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一，可选 `name`/`mime`/`size`）、`opaque`（`platform`+`payload`，平台私有兜底）。
   - 未知段类型与跨平台 `opaque` 必须占位降级（`[未知消息段: video]` / `[qq 消息段: face]`），不能让整条投递失败。
   - 图片媒体契约：`image.url` 是投递时可被任意 CCB 适配器直接 GET 的 http(s) 地址（允许短期签名 URL）；消费适配器必须自己下载字节再以目标平台方式上传，不假设目标平台服务器能抓取来源 URL；下载失败回落为原 URL（如 Discord embed）或文本占位，不影响投递成功。

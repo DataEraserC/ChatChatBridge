@@ -23,8 +23,7 @@
 
 `Message.content` / `DeliverRequest.content` 的规范形态：
 
-- 纯字符串等价于纯文本；
-- 对象形态为 `{"text": "<纯文本摘要>", "segments": [...]}`；`text` 用于查询和纯文本消费者，`segments` 保持原顺序和结构语义；
+- 唯一规范形态为 `{"text": "<纯文本摘要>", "segments": [...]}`；`text` 是由全部 `text` 段按顺序拼接的纯文本摘要，供查询和纯文本消费者使用，非文本段不进入 `text`；`segments` 保持原顺序和结构语义；纯字符串/仅 `text`/仅 `segments` 都不再接受；纯文本也包含 `text` 段；
 - 顶层对象只接受 `text` / `segments`，未知顶层字段（例如旧误用的 `files`）解析失败。
 
 | 段类型 | 关键字段 | 出站渲染要求 |
@@ -59,22 +58,22 @@
 
 ```mermaid
 flowchart LR
-    I[入站平台消息] -->|reply_to_native_id + additional_reply_to_native_ids| N[core 解析当前房间入站消息 / 历史投递]
-    N --> M[canonical Message.reply_to + reply_to_message_ids]
+    I[入站平台消息] -->|reply_to_native_ids 数组| N[core 解析当前房间入站消息 / 历史投递]
+    N --> M[canonical Message.content.segments 中有序 quote 段]
     M -->|按目标房间解析| Q[DeliverRequest.content 中一个或多个 quote 段]
     Q --> A[适配器按自身平台能力渲染]
 ```
 
 入站侧：
 
-- 适配器只上报本房间内的平台原生消息 ID（第一目标 `reply_to_native_id`，额外目标按顺序放入 `additional_reply_to_native_ids`），不需要判断被回复的是本平台用户消息还是桥接投递。
-- 一条消息含多个回复目标时，全部按顺序上报；适配器也可以在 `content.segments` 中放入对应的 `quote` 占位段，但 core 入站时会根据解析结果重建引用段并丢弃无法解析的来源平台 ID。
-- 平台只支持单引用（例如 Discord 的 `message_reference.message_id`）时只填第一目标即可，剩余字段留空。
+- 适配器只通过 `InboundEnvelope.reply_to_native_ids` 上报本房间内的平台原生消息 ID（数组，按引用顺序，core 会 trim 并去重），不需要判断被回复的是本平台用户消息还是桥接投递。
+- 一条消息含多个回复目标时，全部按顺序放进数组；适配器不应把来源平台 quote 保留进 canonical content，core 入站时会剥离不可信的 quote 占位并按解析结果重建 canonical 段，无法解析的来源平台 ID 被丢弃。
+- 平台只支持单引用（例如 Discord 的 `message_reference.message_id`）时数组只含一个元素。
 
 出站侧：
 
 - `quote.message_id` 已是目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是 core 生成的中性摘要。
-- 支持原生引用的平台（如 OneBot 的 `reply` 段）只使用 `message_id`，多个 `quote` 按顺序映射为多个原生回复段放在正文消息中。
+- 支持原生引用的平台只使用 `message_id`。若平台单条消息只能带一个原生引用（如 OneBot 的 `reply` 段），适配器可将正文按引用分组拆成多条消息：遇到 `quote` 开启新组，初始文字在第一个 `quote` 前独立成组，例如 `{文字, 引用, 文字, 引用, 引用, 文字}` → `文字` / `{引用 文字}` / `{引用}` / `{引用 文字}`；平台若不接受仅含引用的消息，适配器需补最小可见文本或降级。
 - 不支持原生引用的平台按顺序渲染引用块，例如 `> 发送者: 摘要`；摘要缺失时使用 `[引用消息 <message_id>]` 占位。注意像 Discord 平台本身支持原生 `message_reference` 回复，但官方适配器当前走 Webhook Execute，该接口不支持此字段，因此官方实现用引用块；其他适配器若有支持原生引用的发送通路，应直接复用 `quote.message_id`。
 - 多个 `quote` 不得合并丢失目标；若平台一条消息只能引用一个，适配器按平台能力选择拆分正文或全部以引用块呈现，但不得把多个目标拼成伪造的原生引用。
 - Agent/插件生成内容中的 `quote.message_id` 可能是 canonical MessageId；网关会在每次投递前按目标房间解析并替换，适配器不应再解析 canonical ID。
@@ -100,7 +99,7 @@ flowchart LR
 
 建议在发送任何平台动作前完成所有媒体下载/读取/校验，再按“归属消息 → 正文（含引用/提及/文本） → 附件/文件”发送；具体能否文字与文件混发由各平台决定：
 
-- OneBot 不支持文字与文件混发：文字/提及/引用正文一条消息，每个文件一条独立上传消息。
+- OneBot 不支持文字与文件混发：正文/提及/引用按上述 `quote` 分组拆成若干条消息，文件随后逐个独立上传。
 - Discord 支持 multipart：正文与附件合并为单条消息（受平台大小/数量限制），图片失败可回落 embeds，文件失败回落链接/占位。
 
 ## 5. 头像与房间资料

@@ -355,7 +355,7 @@ fn scalar_matches(field: QueryField, scalar: &QueryScalar, seq: i64, message: &M
     match scalar_string(scalar) {
         Some(text) => {
             if field == QueryField::ReplyTo {
-                reply_targets(message).any(|target| target == text)
+                reply_targets(message).any(|target| target.as_str() == text)
             } else {
                 field_string(field, message) == text
             }
@@ -364,19 +364,10 @@ fn scalar_matches(field: QueryField, scalar: &QueryScalar, seq: i64, message: &M
     }
 }
 
-fn reply_targets(message: &Message) -> impl Iterator<Item = &str> {
-    let mut targets: Vec<&str> = Vec::new();
-    if let Some(id) = message.reply_to.as_ref() {
-        targets.push(id.as_str());
-    }
-    for id in &message.reply_to_message_ids {
-        let target = id.as_str();
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
+fn reply_targets(message: &Message) -> impl Iterator<Item = String> {
+    let mut targets = ccb_proto::content::quote_message_ids(&message.content);
     if targets.is_empty() {
-        targets.push("");
+        targets.push(String::new());
     }
     targets.into_iter()
 }
@@ -395,22 +386,29 @@ fn field_string(field: QueryField, message: &Message) -> &str {
         QueryField::OriginRoomId => message.origin_room_id.as_str(),
         QueryField::Speaker => message.speaker.as_str(),
         QueryField::NativeMessageId => message.native_message_id.as_deref().unwrap_or(""),
-        QueryField::ReplyTo => message
-            .reply_to
-            .as_ref()
-            .map(MessageId::as_str)
-            .unwrap_or(""),
+        QueryField::ReplyTo => first_quote_target(&message.content),
         QueryField::ContentText => content_text(&message.content),
     }
 }
 
+fn first_quote_target(content: &serde_json::Value) -> &str {
+    content
+        .get("segments")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|segments| {
+            segments.iter().find(|segment| {
+                segment.get("type").and_then(serde_json::Value::as_str) == Some("quote")
+            })
+        })
+        .and_then(|segment| segment.get("message_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 fn content_text(content: &serde_json::Value) -> &str {
-    match content {
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Object(object) => object
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(""),
-        _ => "",
-    }
+    content
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
 }
