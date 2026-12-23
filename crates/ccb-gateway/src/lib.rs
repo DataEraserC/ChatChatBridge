@@ -244,7 +244,8 @@ struct PendingRecall {
     request_id: u64,
     room_id: RoomId,
     native_message_id: String,
-    indicator_message_id: MessageId,
+    message_id: MessageId,
+    kind: MessageRemovalKind,
 }
 
 pub struct Gateway {
@@ -1319,17 +1320,22 @@ impl Gateway {
                             } => match self.runtime.bridge_mut().mark_message_removed(
                                 &recall.room_id,
                                 &recall.native_message_id,
-                                MessageRemovalKind::Recalled,
+                                recall.kind,
                             ) {
-                                Ok(_) => eprintln!(
-                                    "ccb-gateway: recalled processing indicator {} room={} ({})",
-                                    recall.indicator_message_id,
-                                    recall.room_id,
-                                    recall.native_message_id
+                                Ok(Some(message_id)) => {
+                                    eprintln!(
+                                        "ccb-gateway: recalled message {message_id} room={} ({}) as {:?}",
+                                        recall.room_id, recall.native_message_id, recall.kind
+                                    );
+                                    self.schedule_message_recalls(&message_id, recall.kind);
+                                }
+                                Ok(None) => eprintln!(
+                                    "ccb-gateway: recalled message room={} ({}) no longer exists in CCB",
+                                    recall.room_id, recall.native_message_id
                                 ),
                                 Err(error) => eprintln!(
-                                    "ccb-gateway: cannot mark recalled indicator {}: {:?} {}",
-                                    recall.indicator_message_id, error.code, error.message
+                                    "ccb-gateway: cannot mark recalled message {}: {:?} {}",
+                                    recall.message_id, error.code, error.message
                                 ),
                             },
                             WireResult::Err { error } => {
@@ -1413,9 +1419,12 @@ impl Gateway {
                             &native_message_id,
                             kind,
                         ) {
-                            Ok(Some(message_id)) => eprintln!(
-                                "ccb-gateway: marked message {message_id} room={room_id} native={native_message_id} as {kind:?}"
-                            ),
+                            Ok(Some(message_id)) => {
+                                eprintln!(
+                                    "ccb-gateway: marked message {message_id} room={room_id} native={native_message_id} as {kind:?}"
+                                );
+                                self.schedule_message_recalls(&message_id, kind);
+                            }
                             Ok(None) => eprintln!(
                                 "ccb-gateway: removal event for unknown message room={room_id} native={native_message_id}"
                             ),
@@ -2504,35 +2513,125 @@ impl Gateway {
                 );
                 continue;
             };
-            let recall_result = self
+            self.start_tracked_recall(
+                indicator.message_id.clone(),
+                MessageRemovalKind::Recalled,
+                indicator.room_id.clone(),
+                native_id,
+            );
+        }
+    }
+
+    fn start_tracked_recall(
+        &mut self,
+        message_id: MessageId,
+        kind: MessageRemovalKind,
+        room_id: RoomId,
+        native_message_id: String,
+    ) {
+        if self
+            .pending_recalls
+            .iter()
+            .any(|recall| recall.message_id == message_id && recall.room_id == room_id)
+        {
+            return;
+        }
+        let Some(adapter_id) = self
+            .runtime
+            .bridge()
+            .repository()
+            .get_room(&room_id)
+            .map(|room| room.adapter_id.as_str().to_string())
+        else {
+            eprintln!("ccb-gateway: cannot recall message {message_id} in unknown room {room_id}");
+            return;
+        };
+        let recall_result = {
+            let Some(adapter) = self
                 .external_adapters
-                .get_mut(indicator.adapter_id.as_str())
+                .get_mut(adapter_id.as_str())
                 .and_then(|slot| slot.adapter.as_mut())
-                .ok_or_else(|| "adapter is not running".to_string())
-                .and_then(|adapter| {
-                    adapter
-                        .start_recall(indicator.room_id.clone(), native_id.clone())
-                        .map_err(|error| error.message)
-                });
-            match recall_result {
-                Ok(request_id) => {
-                    eprintln!(
-                        "ccb-gateway: recalling processing indicator {} room={} ({native_id})",
-                        indicator.message_id, indicator.room_id
-                    );
-                    self.pending_recalls.push(PendingRecall {
-                        adapter_id: indicator.adapter_id,
-                        request_id,
-                        room_id: indicator.room_id,
-                        native_message_id: native_id,
-                        indicator_message_id: indicator.message_id,
-                    });
-                }
-                Err(error) => eprintln!(
-                    "ccb-gateway: cannot recall processing indicator {} room={}: {error}",
-                    indicator.message_id, indicator.room_id
-                ),
+            else {
+                eprintln!(
+                    "ccb-gateway: cannot recall message {message_id} in room {room_id}: adapter {adapter_id} is not running"
+                );
+                return;
+            };
+            if !adapter.supports("recall") {
+                eprintln!(
+                    "ccb-gateway: cannot recall message {message_id} in room {room_id}: adapter {adapter_id} does not support recall"
+                );
+                return;
             }
+            adapter
+                .start_recall(room_id.clone(), native_message_id.clone())
+                .map_err(|error| error.message)
+        };
+        match recall_result {
+            Ok(request_id) => {
+                eprintln!(
+                    "ccb-gateway: recalling message {message_id} room={room_id} ({native_message_id})"
+                );
+                self.pending_recalls.push(PendingRecall {
+                    adapter_id,
+                    request_id,
+                    room_id,
+                    native_message_id,
+                    message_id,
+                    kind,
+                });
+            }
+            Err(error) => {
+                eprintln!("ccb-gateway: cannot recall message {message_id} room={room_id}: {error}")
+            }
+        }
+    }
+
+    /// 一条消息在某个 native room 被撤回后，级联撤回该消息在其他房间的副本。
+    /// 只对仍为 Sent 且已有 native_id、尚未标记删除且没有待处理 recall 的房间发起请求。
+    fn schedule_message_recalls(&mut self, message_id: &MessageId, kind: MessageRemovalKind) {
+        let targets: Vec<(RoomId, String)> = {
+            let repo = self.runtime.bridge().repository();
+            let Some(message) = repo.get_message(message_id) else {
+                return;
+            };
+            let mut targets: Vec<(RoomId, String)> = Vec::new();
+            for delivery in repo.all_deliveries() {
+                if &delivery.message_id != message_id || delivery.status != DeliveryStatus::Sent {
+                    continue;
+                }
+                let Some(native_id) = delivery.native_id.clone() else {
+                    continue;
+                };
+                if message
+                    .removals
+                    .iter()
+                    .any(|removal| removal.room_id == delivery.target_room_id)
+                    || targets
+                        .iter()
+                        .any(|(room_id, _)| room_id == &delivery.target_room_id)
+                {
+                    continue;
+                }
+                targets.push((delivery.target_room_id, native_id));
+            }
+            if let Some(origin_native_id) = &message.native_message_id {
+                let origin_room_id = message.origin_room_id.clone();
+                if !message
+                    .removals
+                    .iter()
+                    .any(|removal| removal.room_id == origin_room_id)
+                    && !targets
+                        .iter()
+                        .any(|(room_id, _)| room_id == &origin_room_id)
+                {
+                    targets.push((origin_room_id, origin_native_id.clone()));
+                }
+            }
+            targets
+        };
+        for (room_id, native_message_id) in targets {
+            self.start_tracked_recall(message_id.clone(), kind, room_id, native_message_id);
         }
     }
 

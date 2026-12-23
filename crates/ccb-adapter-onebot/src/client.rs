@@ -290,11 +290,24 @@ impl OneBotClient {
             message,
             retryable: false,
         })?;
-        self.call_outcome(
-            send_action,
-            &with_message(&send_base, parsed.segments),
-            timeout,
-        )
+        let mut segments = parsed.segments;
+        let attribution_pos = segments
+            .iter()
+            .take_while(|segment| {
+                matches!(
+                    segment.get("type").and_then(Value::as_str),
+                    Some("reply" | "at")
+                )
+            })
+            .count();
+        segments.insert(
+            attribution_pos,
+            json!({
+                "type": "text",
+                "data": {"text": format!("{}\n", attribution_text(request))}
+            }),
+        );
+        self.call_outcome(send_action, &with_message(&send_base, segments), timeout)
     }
 
     /// 尝试通过 delete_msg 撤回一条已发送消息。

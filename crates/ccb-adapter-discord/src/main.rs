@@ -1580,7 +1580,14 @@ fn deliver_ephemeral(
         retryable: false,
     })?;
     let payload = json!({
-        "content": truncate_chars(&rendered.text, 1900),
+        "content": truncate_chars(
+            &format!(
+                "{}\n{}",
+                ccb_proto::port::attribution_text(request),
+                rendered.text
+            ),
+            1900
+        ),
         "allowed_mentions": {"parse": []}
     });
     match post_webhook(agent, &with_wait_param(webhook_url), &payload, &[]) {
