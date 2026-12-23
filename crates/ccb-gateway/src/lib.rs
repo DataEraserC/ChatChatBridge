@@ -1083,7 +1083,7 @@ impl Gateway {
                                     let worker_command = command.clone();
                                     let message_id = message_id.clone();
                                     if let Err(error) =
-                                        self.start_processing_indicator(&message_id, &command)
+                                        self.start_processing_indicators(&message_id, &command)
                                     {
                                         eprintln!(
                                             "ccb-gateway: cannot send processing indicator for /{command}: {error}"
@@ -1242,8 +1242,9 @@ impl Gateway {
                                         self.processing_indicators[index].message_id.clone();
                                     self.processing_indicators[index].native_id =
                                         Some(native_id.clone());
+                                    let room_id = self.processing_indicators[index].room_id.clone();
                                     eprintln!(
-                                        "ccb-gateway: processing indicator sent for {message_id} ({native_id})"
+                                        "ccb-gateway: processing indicator sent for {message_id} room={room_id} ({native_id})"
                                     );
                                 }
                                 WireResult::Ok { value } => {
@@ -2257,42 +2258,57 @@ impl Gateway {
         }
     }
 
-    fn start_processing_indicator(
+    fn start_processing_indicators(
         &mut self,
         message_id: &MessageId,
         command: &str,
     ) -> Result<(), String> {
-        let prepared = self
+        let prepared = match self
             .runtime
             .bridge()
-            .prepare_ephemeral_reply(message_id, command)
-            .ok();
-        let Some((adapter_id, request)) = prepared else {
-            return Ok(());
+            .prepare_ephemeral_broadcast(message_id, command)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return Ok(()),
         };
-        let Some(slot) = self.external_adapters.get_mut(adapter_id.as_str()) else {
-            return Ok(());
-        };
-        let Some(adapter) = slot.adapter.as_mut() else {
-            return Ok(());
-        };
-        if !adapter.supports("ephemeral_reply") || !adapter.supports("recall") {
-            return Ok(());
+        let mut first_error = None;
+        for (adapter_id, request) in prepared {
+            let adapter_key = adapter_id.as_str().to_string();
+            let room_id = request.target_room_id.clone();
+            let request_id = {
+                let Some(slot) = self.external_adapters.get_mut(adapter_key.as_str()) else {
+                    continue;
+                };
+                let Some(adapter) = slot.adapter.as_mut() else {
+                    continue;
+                };
+                if !adapter.supports("ephemeral_reply") || !adapter.supports("recall") {
+                    continue;
+                }
+                match adapter.start_ephemeral_reply(request) {
+                    Ok(request_id) => request_id,
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error.message);
+                        }
+                        continue;
+                    }
+                }
+            };
+            self.processing_indicators.push(ProcessingIndicator {
+                message_id: message_id.clone(),
+                adapter_id: adapter_key,
+                request_id,
+                room_id,
+                native_id: None,
+                completed: false,
+                started_at: Instant::now(),
+            });
         }
-        let room_id = request.target_room_id.clone();
-        let request_id = adapter
-            .start_ephemeral_reply(request)
-            .map_err(|error| error.message)?;
-        self.processing_indicators.push(ProcessingIndicator {
-            message_id: message_id.clone(),
-            adapter_id: adapter_id.as_str().to_string(),
-            request_id,
-            room_id,
-            native_id: None,
-            completed: false,
-            started_at: Instant::now(),
-        });
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn drive_processing_indicators(&mut self) {

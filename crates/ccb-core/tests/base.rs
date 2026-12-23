@@ -1679,3 +1679,105 @@ fn truncated_reply_context_includes_original_message_id_hint() {
     assert!(text.contains("ccb:query_messages"), "{text}");
     assert!(text.ends_with("查询完整原文）"), "{text}");
 }
+
+#[test]
+fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
+    let mut bridge = bridge_with(&["P1", "P2", "P3", "L"]);
+    for (m, rooms) in [("M1", &["P1", "P2"][..]), ("M2", &["P1", "P3"][..])] {
+        bridge.register_merged_room(merged(m));
+        for r in rooms.iter().copied() {
+            bridge
+                .link_room(MergedRoomId::new(m), RoomId::new(r))
+                .unwrap();
+        }
+    }
+    let msg = accepted_id(bridge.ingest(envelope("P1", "native-p1", "hi")).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P2" => "native-p2",
+                "P3" => "native-p3",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+    let deliveries_before = bridge.repository().all_deliveries().len();
+
+    let prepared = bridge.prepare_ephemeral_broadcast(&msg, "content").unwrap();
+    assert_eq!(prepared.len(), 3);
+    let mut targets: Vec<(String, String, Vec<String>)> = prepared
+        .iter()
+        .map(|(adapter, request)| {
+            (
+                request.target_room_id.as_str().to_string(),
+                adapter.as_str().to_string(),
+                request
+                    .merged_room_ids
+                    .iter()
+                    .map(|id| id.as_str().to_string())
+                    .collect(),
+            )
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        vec![
+            (
+                "P1".to_string(),
+                "adapter-0".to_string(),
+                vec!["M1".to_string(), "M2".to_string()]
+            ),
+            (
+                "P2".to_string(),
+                "adapter-1".to_string(),
+                vec!["M1".to_string()]
+            ),
+            (
+                "P3".to_string(),
+                "adapter-2".to_string(),
+                vec!["M2".to_string()]
+            ),
+        ]
+    );
+    for (_, request) in &prepared {
+        assert_eq!(request.content["text"], json!("正在处理 /content，请稍候…"));
+        let quote = request.content["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|segment| segment["type"] == "quote")
+            .unwrap();
+        let expected_native = match request.target_room_id.as_str() {
+            "P1" => "native-p1",
+            "P2" => "native-p2",
+            "P3" => "native-p3",
+            other => panic!("unexpected target {other}"),
+        };
+        assert_eq!(quote["message_id"], json!(expected_native));
+    }
+    assert_eq!(
+        bridge.repository().all_deliveries().len(),
+        deliveries_before
+    );
+
+    let solo = accepted_id(bridge.ingest(envelope("L", "native-l", "solo")).unwrap());
+    let prepared_solo = bridge
+        .prepare_ephemeral_broadcast(&solo, "content")
+        .unwrap();
+    assert_eq!(prepared_solo.len(), 1);
+    let (adapter, request) = &prepared_solo[0];
+    assert_eq!(adapter.as_str(), "adapter-3");
+    assert_eq!(request.target_room_id, RoomId::new("L"));
+    assert!(request.merged_room_ids.is_empty());
+    let quote = request.content["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|segment| segment["type"] == "quote")
+        .unwrap();
+    assert_eq!(quote["message_id"], json!("native-l"));
+}

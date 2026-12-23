@@ -895,54 +895,61 @@ impl<R: Repository> Bridge<R> {
         Ok(message_id)
     }
 
-    /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
-    /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
-    /// 构造一条仅发往来源房间的临时回复（如“正在处理”），不写入消息/投递表，
+    /// 构造一条不落消息/投递表的临时广播（如“正在处理”），沿用回复类消息的
+    /// 广播域，投影到来源房间所在的所有 MergedRoom，并逐个房间生成投递请求，
     /// 供适配器发送后由宿主按需撤回。
-    pub fn prepare_ephemeral_reply(
+    pub fn prepare_ephemeral_broadcast(
         &self,
         reply_to: &MessageId,
         command: &str,
-    ) -> Result<(AdapterId, DeliverRequest), CoreError> {
+    ) -> Result<Vec<(AdapterId, DeliverRequest)>, CoreError> {
         let referenced = self.repo.get_message(reply_to).ok_or_else(|| {
             CoreError::new(
                 ErrorCode::TargetNotFound,
                 format!("unknown message {reply_to}"),
             )
         })?;
-        let room = self
-            .repo
-            .get_room(&referenced.origin_room_id)
-            .ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::TargetNotFound,
-                    format!("unknown origin room {}", referenced.origin_room_id),
-                )
-            })?;
+        let origin_memberships = self.repo.memberships_for_room(&referenced.origin_room_id);
+        let plan =
+            plan_reply_broadcast(&referenced.origin_room_id, &origin_memberships, |merged| {
+                self.repo.rooms_in_merged_room(merged)
+            });
         let room_snapshot = referenced
             .origin_room_snapshot_id
             .as_ref()
             .and_then(|id| self.repo.get_room_snapshot(id));
         let text = format!("正在处理 /{command}，请稍候…");
-        let mut segments = Vec::new();
-        if let Some(quote) = self.quote_segment_for(&referenced, &room.id) {
-            segments.push(quote);
+        let mut prepared = Vec::new();
+        for target_room_id in plan.target_rooms {
+            let Some(room) = self.repo.get_room(&target_room_id) else {
+                continue;
+            };
+            let mut segments = Vec::new();
+            if let Some(quote) = self.quote_segment_for(&referenced, &room.id) {
+                segments.push(quote);
+            }
+            segments.push(json!({"type": "text", "text": text}));
+            let target_memberships = self.repo.memberships_for_room(&room.id);
+            let merged_room_ids: Vec<MergedRoomId> = origin_memberships
+                .intersection(&target_memberships)
+                .cloned()
+                .collect();
+            let request = DeliverRequest {
+                message_id: MessageId::new(format!("pending-{}", reply_to.as_str())),
+                target_room_id: room.id.clone(),
+                origin_room_id: referenced.origin_room_id.clone(),
+                speaker: "content".into(),
+                content: json!({"text": text, "segments": segments}),
+                origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
+                origin_room_avatar: None,
+                sender_name: Some("content".into()),
+                sender_avatar: None,
+                merged_room_ids,
+                reply_targets: Vec::new(),
+            };
+            prepared.push((room.adapter_id, request));
         }
-        segments.push(json!({"type": "text", "text": text}));
-        let request = DeliverRequest {
-            message_id: MessageId::new(format!("pending-{}", reply_to.as_str())),
-            target_room_id: room.id.clone(),
-            origin_room_id: referenced.origin_room_id,
-            speaker: "content".into(),
-            content: json!({"text": text, "segments": segments}),
-            origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
-            origin_room_avatar: None,
-            sender_name: Some("content".into()),
-            sender_avatar: None,
-            merged_room_ids: Vec::new(),
-            reply_targets: Vec::new(),
-        };
-        Ok((room.adapter_id, request))
+        Ok(prepared)
     }
 
     pub fn prepare_delivery_request(
@@ -1016,6 +1023,8 @@ impl<R: Repository> Bridge<R> {
         Ok((room.adapter_id, request))
     }
 
+    /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
+    /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
     pub fn flush_outbox<F>(&mut self, mut deliver: F) -> Result<FlushReport, CoreError>
     where
         F: FnMut(&AdapterId, DeliverRequest) -> Result<DeliverOutcome, PortError>,
