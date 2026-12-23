@@ -26,7 +26,7 @@
 
 - `[[rooms]]`：平台/Agent 房间登记（`id`、`adapter_id`、可选 `capabilities`）；
 - `[[adapter_connections]]`：`id`、`adapter_id`、`settings`（不透明 JSON，连接级配置；例如 OneBot 的 `account`/`url`/`token`/`file_relay_base`，ACP 的 `argv`/`cwd`/`session_db_path` 等）；
-- `[[adapter_rooms]]`：`room_id`、`adapter_id`、`connection_id`、`settings`（不透明 JSON，房间级配置；例如 Discord `webhook_url`、ACP `sender_id`/`prompt_file`/`wake_condition`）；
+- `[[adapter_rooms]]`：`room_id`、`adapter_id`、`connection_id`、`settings`（不透明 JSON，房间级配置；例如 Discord `webhook_url`、ACP `sender_id`/`prompt_file`/`wake_condition`、OneBot/Discord 的 `card = { render = "text" 或 "image" }`）；
 - `[[merged_rooms]]`：`id` + `rooms`；
 - `[[adapters]]`：外部适配器子进程定义（`adapter_id`、`command`、`args`、`env`、`cwd`、超时）；
 - `[[plugins]]`：外部插件进程定义（`plugin_id`、`command`、`args`、`env`、`cwd`、超时）。

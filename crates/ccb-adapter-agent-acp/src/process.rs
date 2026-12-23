@@ -176,6 +176,9 @@ struct AcpRoomSettings {
     include_last_wake: bool,
     #[serde(default = "default_batch_max_messages")]
     batch_max_messages: usize,
+    /// ACP 适配器当前始终用文本渲染 card；接受配置但不发送图片。
+    #[serde(default)]
+    card: Option<serde_json::Value>,
 }
 
 /// 适配器配置来源：独立运行时读 TOML，网关托管时读数据库。
@@ -241,6 +244,19 @@ impl ProcessConfig {
             })?;
         let room_settings: AcpRoomSettings = serde_json::from_value(room.settings.clone())
             .map_err(|error| format!("room {} invalid settings: {error}", room.room_id))?;
+        let wants_card_image = room_settings
+            .card
+            .as_ref()
+            .is_some_and(|card| {
+                card.as_str() == Some("image")
+                    || card.get("render").and_then(serde_json::Value::as_str) == Some("image")
+            });
+        if wants_card_image {
+            eprintln!(
+                "ccb-adapter-agent-acp: room {} configures card.render=image, but ACP only renders cards as text; using text",
+                room.room_id
+            );
+        }
         let config = Self {
             adapter_id: adapter_id.to_string(),
             room_id: room.room_id.clone(),

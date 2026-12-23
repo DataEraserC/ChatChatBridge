@@ -84,9 +84,7 @@ fn status_engine(counter: SharedCell<usize>, reply_text: &'static str) -> Comman
                 Ok(CommandReply {
                     speaker: "tool:status".into(),
                     content: json!({
-                        "text": reply_text,
-                        "args": ctx.command.raw_args,
-                        "from": ctx.message.id.as_str()
+                        "text": format!("{} {}", reply_text, ctx.command.raw_args)
                     }),
                 })
             })),
@@ -176,7 +174,7 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
     assert_eq!(reply.speaker, "tool:status");
     assert_eq!(
         reply.content,
-        json!({"text": "all good", "args": "now", "from": instruction_id.as_str()})
+        json!({"text": "all good now"})
     );
 
     // 回复投递到 BroadCast 域，包含源房间 P1

@@ -1,6 +1,6 @@
 use ccb_adapter_onebot::client::{OneBotClient, parse_deliver_response};
 use ccb_adapter_onebot::event::{
-    attribution_text, content_from_onebot, content_to_onebot, parse_event, send_action_for_room,
+    attribution_text, content_from_onebot, content_to_onebot, content_to_onebot_with_card_mode, parse_event, send_action_for_room,
     upload_action_for_room,
 };
 use ccb_adapter_onebot::relay::{FileRelay, spawn_server};
@@ -448,6 +448,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert_eq!(
@@ -505,6 +506,7 @@ fn deliver_quote_sends_attribution_then_quoted_body_message() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert_eq!(
@@ -565,6 +567,7 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert_eq!(
@@ -640,6 +643,7 @@ fn deliver_file_path_with_relay_uploads_accessible_http_url() {
             },
             Duration::from_secs(2),
             Some(relay.as_ref()),
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert!(matches!(outcome, DeliverOutcome::Sent { .. }));
@@ -699,6 +703,7 @@ fn deliver_file_only_sends_attribution_and_upload() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert_eq!(
@@ -743,6 +748,7 @@ fn deliver_missing_file_fails_without_sending_anything() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert!(matches!(
@@ -782,6 +788,7 @@ fn pushed_event_is_queued_and_readable() {
             },
             Duration::from_secs(2),
             None,
+            ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
     assert!(matches!(outcome, DeliverOutcome::Sent { .. }));
@@ -874,5 +881,70 @@ fn platform_rejection_is_non_retryable_failed() {
             error: "bot muted (retcode 1200)".into(),
             retryable: false
         }
+    );
+}
+
+#[test]
+fn card_segment_renders_text_or_image_and_falls_back_to_text() {
+    let content = json!({
+        "text": "权限管理帮助\n\n[当前上下文]\n当前房间：qq:group/1",
+        "segments": [{
+            "type": "card",
+            "card": {
+                "title": "权限管理帮助",
+                "sections": [{
+                    "kind": "fields",
+                    "title": "当前上下文",
+                    "fields": [{"label": "当前房间", "value": "qq:group/1"}]
+                }]
+            }
+        }]
+    });
+
+    let text = content_to_onebot_with_card_mode(
+        &content,
+        ccb_card_render::CardRenderMode::Text,
+        &ccb_card_render::CardRenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(text.segments.len(), 1);
+    assert_eq!(text.segments[0]["type"], "text");
+    assert!(
+        text.segments[0]["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("当前房间：qq:group/1")
+    );
+
+    let image = content_to_onebot_with_card_mode(
+        &content,
+        ccb_card_render::CardRenderMode::Image,
+        &ccb_card_render::CardRenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(image.segments.len(), 1);
+    assert_eq!(image.segments[0]["type"], "image");
+    assert!(
+        image.segments[0]["data"]["file"]
+            .as_str()
+            .unwrap()
+            .starts_with("base64://iVBOR")
+    );
+
+    let mut broken = ccb_card_render::CardRenderOptions::default();
+    broken.magick_bin = Some("/definitely/missing/magick".into());
+    let fallback = content_to_onebot_with_card_mode(
+        &content,
+        ccb_card_render::CardRenderMode::Image,
+        &broken,
+    )
+    .unwrap();
+    assert_eq!(fallback.segments.len(), 1);
+    assert_eq!(fallback.segments[0]["type"], "text");
+    assert!(
+        fallback.segments[0]["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("权限管理帮助")
     );
 }

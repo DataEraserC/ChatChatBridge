@@ -1,0 +1,9 @@
+[package]
+name = "ccb-card-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde_json.workspace = true

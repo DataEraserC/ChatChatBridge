@@ -1,5 +1,5 @@
 use crate::event::{
-    attribution_text, content_to_onebot, send_action_for_room, upload_action_for_room,
+    attribution_text, content_to_onebot_with_card_mode, send_action_for_room, upload_action_for_room,
 };
 use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
@@ -123,6 +123,7 @@ impl OneBotClient {
         request: DeliverRequest,
         timeout: Duration,
         relay: Option<&FileRelay>,
+        card_mode: ccb_card_render::CardRenderMode,
     ) -> Result<DeliverOutcome, PortError> {
         let (send_action, send_base) =
             send_action_for_room(&request.target_room_id).map_err(|message| PortError {
@@ -136,7 +137,13 @@ impl OneBotClient {
                 message,
                 retryable: false,
             })?;
-        let parsed = content_to_onebot(&request.content).map_err(|message| PortError {
+        let card_options = ccb_card_render::CardRenderOptions::from_env();
+        let parsed = content_to_onebot_with_card_mode(
+            &request.content,
+            card_mode,
+            &card_options,
+        )
+        .map_err(|message| PortError {
             code: ErrorCode::InvalidArgument,
             message,
             retryable: false,

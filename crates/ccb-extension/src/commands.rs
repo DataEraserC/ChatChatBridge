@@ -171,6 +171,12 @@ pub fn execute_command_for_message<R: Repository>(
     };
     let command = match execution {
         CommandExecution::Replied { command, reply } => {
+            ccb_proto::content::parse_content(&reply.content).map_err(|message| {
+                CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid command reply content: {message}"),
+                )
+            })?;
             let reply_id = bridge.publish_reply(
                 &message.origin_room_id,
                 reply.speaker,

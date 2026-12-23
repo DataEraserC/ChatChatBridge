@@ -10,6 +10,8 @@ serde_json = { workspace = true }
 rusqlite = { workspace = true }
 ccb-proto = { path = "../ccb-proto" }
 ccb-store = { path = "../ccb-store" }
+ccb-card-render = { path = "../ccb-card-render" }
+base64 = "0.22"
 ureq = "3.5"
 
 [[bin]]

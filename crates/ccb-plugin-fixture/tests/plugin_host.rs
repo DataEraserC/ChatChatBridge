@@ -362,9 +362,12 @@ fn remote_approve_command_validates_approver_and_consumes_ticket_once() {
             assert_eq!(reply.speaker, "tool:approval");
             assert_eq!(
                 reply.content["text"],
-                format!("approved {}", approval.ticket_id)
+                format!(
+                    "已批准审批 {}，批准的动作已交给后台执行。",
+                    approval.ticket_id
+                )
             );
-            assert_eq!(reply.content["ticket_id"], approval.ticket_id.as_str());
+            assert!(reply.content.get("ticket_id").is_none());
         }
         other => panic!("expected reply, got {other:?}"),
     }
@@ -428,9 +431,12 @@ fn remote_reject_command_marks_ticket_rejected_without_ready_action() {
             assert_eq!(command, "reject");
             assert_eq!(
                 reply.content["text"],
-                format!("rejected {}", approval.ticket_id)
+                format!(
+                    "已拒绝审批 {}，原因：rejected by admin。",
+                    approval.ticket_id
+                )
             );
-            assert_eq!(reply.content["reason"], "rejected by admin");
+            assert!(reply.content.get("reason").is_none());
         }
         other => panic!("expected reply, got {other:?}"),
     }

@@ -496,19 +496,19 @@ fn approve_reject_commands_check_eligibility() {
             }
         }
     );
-    let empty = handle
-        .invoke_command(&invocation("approve", "", admin.clone(), vec![]))
-        .unwrap_err();
-    assert!(
-        matches!(
-            empty,
-            PluginCommandError::Plugin {
-                code: ccb_proto::error::ErrorCode::InvalidArgument,
-                ..
-            }
-        ),
-        "unexpected error: {empty:?}"
+    let empty_help = reply_text(
+        handle
+            .invoke_command(&invocation("approve", "", admin.clone(), vec![]))
+            .unwrap(),
     );
+    assert!(empty_help.contains("批准审批帮助"), "{empty_help}");
+    let reject_help = reply_text(
+        handle
+            .invoke_command(&invocation("reject", "help", admin.clone(), vec![]))
+            .unwrap(),
+    );
+    assert!(reject_help.contains("拒绝审批帮助"), "{reject_help}");
+
     handle.shutdown();
     let _ = fs::remove_file(&state);
 }
@@ -654,7 +654,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
     assert!(help.contains("当前 merged room：M1"), "{help}");
     assert!(help.contains("省略时使用当前 merged room"), "{help}");
     assert!(help.contains("显示本帮助"), "{help}");
-    assert!(help.contains("s=发送消息"), "{help}");
+    assert!(help.contains("s：发送消息/文件"), "{help}");
     let shorthand = reply_text(
         handle
             .invoke_command(&invocation("manage", "member list", admin.clone(), vec![]))
@@ -672,7 +672,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             .invoke_command(&invocation("manage", "member list M1", bob.clone(), vec![]))
             .unwrap(),
     );
-    assert!(denied.contains("permission denied"), "{denied}");
+    assert!(denied.contains("权限不足"), "{denied}");
 
     let denied_grant = reply_text(
         handle
@@ -684,7 +684,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             ))
             .unwrap(),
     );
-    assert!(denied_grant.contains("permission denied"), "{denied_grant}");
+    assert!(denied_grant.contains("权限不足"), "{denied_grant}");
     let denied_role = reply_text(
         handle
             .invoke_command(&invocation(
@@ -695,7 +695,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             ))
             .unwrap(),
     );
-    assert!(denied_role.contains("permission denied"), "{denied_role}");
+    assert!(denied_role.contains("权限不足"), "{denied_role}");
     let missing_role = reply_text(
         handle
             .invoke_command(&invocation(
@@ -706,7 +706,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             ))
             .unwrap(),
     );
-    assert!(missing_role.contains("not found"), "{missing_role}");
+    assert!(missing_role.contains("角色不存在"), "{missing_role}");
     let missing_role = reply_text(
         handle
             .invoke_command(&invocation(
@@ -717,7 +717,7 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             ))
             .unwrap(),
     );
-    assert!(missing_role.contains("not found"), "{missing_role}");
+    assert!(missing_role.contains("角色不存在"), "{missing_role}");
     handle
         .invoke_command(&invocation(
             "manage",

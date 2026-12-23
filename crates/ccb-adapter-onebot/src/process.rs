@@ -10,6 +10,7 @@ use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     WireResult,
 };
+use ccb_card_render::{CardRenderMode, render_mode_from_settings};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
@@ -33,6 +34,8 @@ pub struct ConnectionConfig {
     pub url: String,
     pub token: Option<String>,
     pub rooms: Vec<String>,
+    /// 目标房间的卡片渲染模式（缺省 text）。
+    pub card_render_modes: BTreeMap<String, CardRenderMode>,
     /// 该连接使用的文件中继公网基址；None 表示不中继，本地路径原样透传。
     pub file_relay_base: Option<String>,
 }
@@ -206,7 +209,11 @@ impl Config {
                 account,
                 url,
                 token: default_token.clone(),
-                rooms,
+                rooms: rooms.clone(),
+                card_render_modes: rooms
+                    .into_iter()
+                    .map(|room| (room, CardRenderMode::Text))
+                    .collect(),
                 file_relay_base: cli_file_relay_base,
             }]
         };
@@ -293,17 +300,31 @@ fn load_db_connections(
                 )
             })
             .transpose()?;
-        let rooms = adapter_rooms
+        let rooms: Vec<String> = adapter_rooms
             .iter()
             .filter(|room| room.connection_id == connection.id)
             .map(|room| room.room_id.clone())
             .collect();
+        let mut card_render_modes = BTreeMap::new();
+        for room in adapter_rooms
+            .iter()
+            .filter(|room| room.connection_id == connection.id)
+        {
+            let mode = render_mode_from_settings(&room.settings).map_err(|error| {
+                format!(
+                    "adapter room {} settings.card invalid: {error}",
+                    room.room_id
+                )
+            })?;
+            card_render_modes.insert(room.room_id.clone(), mode);
+        }
         connections.push(ConnectionConfig {
             id: connection.id.clone(),
             account,
             url,
             token,
             rooms,
+            card_render_modes,
             file_relay_base,
         });
     }
@@ -763,6 +784,7 @@ fn build_connection_runtimes(
                     runtime.link.timeout = config.send_timeout;
                     runtime.link.policy = policy_store.clone();
                     runtime.link.relay = connection_relay.clone();
+                    runtime.link.card_render_modes = connection.card_render_modes.clone();
                     Some(runtime)
                 } else {
                     None
@@ -779,6 +801,7 @@ fn build_connection_runtimes(
                 timeout: config.send_timeout,
                 policy: policy_store.clone(),
                 relay: connection_relay,
+                card_render_modes: connection.card_render_modes.clone(),
                 client: None,
                 next_connect: Instant::now(),
                 last_connect_log: Instant::now() - Duration::from_secs(10),
@@ -1063,6 +1086,7 @@ struct Link {
     timeout: Duration,
     policy: Option<DeliveryPolicyStore>,
     relay: Option<Arc<FileRelay>>,
+    card_render_modes: BTreeMap<String, CardRenderMode>,
     client: Option<OneBotClient>,
     next_connect: Instant,
     last_connect_log: Instant,
@@ -1165,9 +1189,14 @@ impl Link {
         }
         let timeout = self.timeout;
         let relay = self.relay.clone();
+        let card_mode = self
+            .card_render_modes
+            .get(request.target_room_id.as_str())
+            .copied()
+            .unwrap_or(CardRenderMode::Text);
         let outcome = self
             .ensure_client()?
-            .deliver(request, timeout, relay.as_deref());
+            .deliver(request, timeout, relay.as_deref(), card_mode);
         if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
             self.client = None;
             self.next_connect = Instant::now() + Duration::from_millis(500);
@@ -1343,6 +1372,7 @@ mod tests {
                     url: "ws://127.0.0.1:1/".into(),
                     token: None,
                     rooms: vec!["qq:group/1".into()],
+                    card_render_modes: BTreeMap::new(),
                     file_relay_base: Some("http://host.containers.internal:3131".into()),
                 },
                 ConnectionConfig {
@@ -1351,6 +1381,7 @@ mod tests {
                     url: "ws://127.0.0.1:2/".into(),
                     token: None,
                     rooms: vec!["qq:group/2".into()],
+                    card_render_modes: BTreeMap::new(),
                     file_relay_base: None,
                 },
             ],
@@ -1437,6 +1468,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),
@@ -1505,6 +1537,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),
@@ -1573,6 +1606,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),
             last_connect_log: Instant::now(),

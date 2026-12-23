@@ -556,6 +556,52 @@ impl<R: Repository> Bridge<R> {
         replace_quote_segments(&message.content, quotes)
     }
 
+
+    /// 目标房间显式声明不支持 `card` 时（`capabilities.card = false` 或
+    /// `capabilities.card.supported = false`），在投递前把卡片段降级为文本段。
+    fn downgrade_unsupported_cards(&self, content: Value, target_room_id: &RoomId) -> Value {
+        let Some(room) = self.repo.get_room(target_room_id) else {
+            return content;
+        };
+        let supported = match room.capabilities.get("card") {
+            None => true,
+            Some(Value::Bool(value)) => *value,
+            Some(Value::Object(object)) => object
+                .get("supported")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            Some(_) => true,
+        };
+        if supported {
+            return content;
+        }
+        let Some(segments) = content.get("segments").and_then(Value::as_array) else {
+            return content;
+        };
+        if !segments.iter().any(|segment| segment.get("type").and_then(Value::as_str) == Some("card")) {
+            return content;
+        }
+        let rendered_text = ccb_proto::content::render_text(&content);
+        let rewritten: Vec<Value> = segments
+            .iter()
+            .filter_map(|segment| {
+                if segment.get("type").and_then(Value::as_str) == Some("card") {
+                    let card: ccb_proto::card::Card =
+                        serde_json::from_value(segment.get("card")?.clone()).ok()?;
+                    Some(json!({"type": "text", "text": card.plain_text()}))
+                } else {
+                    Some(segment.clone())
+                }
+            })
+            .collect();
+        let mut out = content;
+        if let Some(object) = out.as_object_mut() {
+            object.insert("text".into(), Value::String(rendered_text));
+            object.insert("segments".into(), Value::Array(rewritten));
+        }
+        out
+    }
+
     fn rewrite_generated_quotes(&self, content: &Value, target_room_id: &RoomId) -> Value {
         let Some(segments) = content.get("segments").and_then(Value::as_array) else {
             return content.clone();
@@ -882,7 +928,8 @@ impl<R: Repository> Bridge<R> {
                 .intersection(&target_memberships)
                 .cloned()
                 .collect();
-            let content = self.content_for_target(&message, &delivery.target_room_id);
+            let mut content = self.content_for_target(&message, &delivery.target_room_id);
+            content = self.downgrade_unsupported_cards(content, &delivery.target_room_id);
             let reply_targets = self.reply_targets_for(&message);
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),

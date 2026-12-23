@@ -686,9 +686,10 @@ impl CommandHandler for RemoteCommandHandler {
                     Ok(CommandReply {
                         speaker: "tool:approval".into(),
                         content: json!({
-                            "text": format!("approved {}", approved.ticket_id),
-                            "approval_id": approved.approval_id,
-                            "ticket_id": approved.ticket_id,
+                            "text": format!(
+                                "已批准审批 {}，批准的动作已交给后台执行。",
+                                approved.ticket_id
+                            ),
                         }),
                     })
                 }
@@ -701,10 +702,10 @@ impl CommandHandler for RemoteCommandHandler {
                     Ok(CommandReply {
                         speaker: "tool:approval".into(),
                         content: json!({
-                            "text": format!("rejected {}", rejected.ticket_id),
-                            "approval_id": rejected.id,
-                            "ticket_id": rejected.ticket_id,
-                            "reason": reason,
+                            "text": format!(
+                                "已拒绝审批 {}，原因：{}。",
+                                rejected.ticket_id, reason
+                            ),
                         }),
                     })
                 }

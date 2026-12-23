@@ -256,6 +256,19 @@ pub struct ParsedOneBotContent {
 /// 文件段不混在正文消息里：OneBot 协议要求文件通过 `upload_group_file`/`upload_private_file`
 /// 单独发送，适配器会先发正文/其他段，再逐个上传文件。
 pub fn content_to_onebot(content: &Value) -> Result<ParsedOneBotContent, String> {
+    content_to_onebot_with_card_mode(
+        content,
+        ccb_card_render::CardRenderMode::Text,
+        &ccb_card_render::CardRenderOptions::default(),
+    )
+}
+
+pub fn content_to_onebot_with_card_mode(
+    content: &Value,
+    card_mode: ccb_card_render::CardRenderMode,
+    card_options: &ccb_card_render::CardRenderOptions,
+) -> Result<ParsedOneBotContent, String> {
+    use base64::Engine as _;
     use ccb_proto::content::ContentSegment;
     let parsed = ccb_proto::content::parse_content(content)?;
     let mut segments = Vec::new();
@@ -263,6 +276,32 @@ pub fn content_to_onebot(content: &Value) -> Result<ParsedOneBotContent, String>
     for segment in &parsed.segments {
         match segment {
             ContentSegment::File(file) => files.push(file.clone()),
+            ContentSegment::Card(card) => {
+                let mut rendered = false;
+                if card_mode == ccb_card_render::CardRenderMode::Image {
+                    match ccb_card_render::render_png(card, card_options) {
+                        Ok(bytes) => {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            segments.push(json!({
+                                "type": "image",
+                                "data": {"file": format!("base64://{encoded}")}
+                            }));
+                            rendered = true;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "ccb-adapter-onebot: card image render failed, falling back to text: {error}"
+                            );
+                        }
+                    }
+                }
+                if !rendered {
+                    segments.push(json!({
+                        "type": "text",
+                        "data": {"text": card.plain_text()}
+                    }));
+                }
+            }
             other => segments.push(segment_to_onebot(other)),
         }
     }

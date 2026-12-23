@@ -34,9 +34,22 @@
 | `quote` | `message_id`，可选 `sender` / `text` | 见下方“引用与回复”；可同时出现多个，按顺序处理 |
 | `image` | `url`（http/https），可选 `name` / `mime` / `width` / `height` / `size` | 适配器自行下载并作为图片上传/发送；失败按平台能力回落链接或占位 |
 | `file` | `url`（http/https）或 `path`（适配器本机绝对路径），可选 `name` / `mime` / `size` | 适配器自行读取/下载并上传为文件；不能把 `path` 直接当文本发送 |
+| `card` | `title`、可选 `subtitle`/`footer`、`sections`（`text`/`fields`/`list`） | 通用非交互式信息卡片；适配器按目标房间 `settings.card.render` 渲染为文本（默认）或自行上传图片；失败回退文本 |
 | `opaque` | `platform`、`payload` | 仅来源平台适配器可以还原；其他适配器降级为 `[<platform> 消息段: <type>]` 占位 |
 
 未知段必须降级为文本占位（例如 `[未知消息段: video]`），不能让整条投递失败。
+
+### 信息卡片 `card`
+
+`card` 是通用的非交互式结构化信息段，不绑定具体指令或插件；任何插件或 Agent 均可通过 `ccb:send` 或 `CommandAction::Reply` 返回它。典型用途包括指令帮助、成员/角色列表、系统状态概览等。
+
+- 段形态为 `{"type":"card","card":{"title":"...","sections":[...]}}`；`sections` 支持 `text`、`fields`、`list` 三种 `kind`。
+- 顶层 `content.text` 必须同时提供可检索、可复制的规范纯文本 fallback；`render_text` 对卡片段返回同样的纯文本。
+- 渲染触发条件是 canonical content 中存在 `card` 段，与 `/perm` 文本、发言者名称无关；卡片按普通消息链路入库、广播，由目标适配器在投递时决定呈现。
+- 目标房间可在 `adapter_rooms.settings` 配置 `card = { render = "text" 或 "image" }`，默认 `text`。配置只影响投递到该房间且含 `card` 段的消息。
+- 官方面向人类的适配器（OneBot、Discord）各自依赖 `ccb-card-render`，可选择文本或 PNG 图片；图片渲染或发送失败自动回退文本。官方 ACP 适配器当前投递模型是纯文本 prompt，始终使用文本渲染。
+- 第三方适配器可依赖 `ccb-card-render`、自行实现渲染，或配置房间能力 `capabilities.card = false` 让网关在投递前将卡片降级为文本段。
+- 仓库提供的公共渲染实现（`ccb-card-render`）同时包含文本和图片渲染；各官方适配器显式依赖它，编译结果各自包含一份；第三方可选使用。
 
 纯文本消费者（Agent prompt、唤醒匹配、日志）使用 `ccb_proto::content::render_text`：图片显示为 `[图片: url]`，引用显示为 `[引用: id]`，不透明/未知段使用占位文字。
 

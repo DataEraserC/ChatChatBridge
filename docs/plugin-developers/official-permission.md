@@ -79,6 +79,8 @@ member_roles(id, member_id, role_id, target_kind, target_id, granted_by, created
 
 权限字符：`s`=发送消息/文件，`r`=查询历史，`d`=dispatch 调度，`a`=申请审批，`u`=`ccb:su` 代理执行，`m`=权限管理，`*`=通配。
 
+官方权限插件默认把 `/perm help`、`member list`、`member get`、`role list`、`bindings` 以及 `/approve help`、`/reject help` 返回为通用 `card` 段（顶层带规范纯文本 fallback）；简单的 `member set`、`remove`、`role set` 等确认和错误返回人类可读文本。其他权限插件可以选择返回普通文本、使用同一 `card` 结构，或完全自行实现渲染。
+
 Agent 工具：`permission:manage`（Curated 层、Class C、权限字符 `m`），参数 `{ "op": "...", "merged_room_id": "...", ... }`，`op` 取值与上面的子命令对应：`member_list`、`member_get`、`member_set`、`member_remove`、`role_list`、`role_set`、`role_remove`、`assign`、`revoke`、`bindings`。多字符权限用 `permission_chars` 数组传递。
 
 授权规则：
@@ -123,4 +125,5 @@ ccb-plugin-official-permission --state "$DB" assign prod-verify qq:group/123 adm
 - 数据库损坏/不可读时，`evaluate_permission` 直接返回 `Deny`（不会返回错误触发宿主 strict fallback 放宽权限）；审批策略和批准人校验返回错误，`/approve`、`/reject` 返回显式错误。
 - 文件权限固定为 `0600`；写入使用 SQLite 事务，并开启 `foreign_keys` 与 5 秒 busy timeout。
 - 插件进程崩溃/超时由宿主按原 fail-closed 逻辑处理（见 [capabilities.md](capabilities.md)）。
-- 插件不提供查看/修改成员的聊天指令；`/approve`、`/reject` 仅返回审批动作意图，票据状态机、TTL、快照与一次性消费仍由宿主校验。
+- 插件提供查看/修改成员与角色的聊天指令和工具，同时保留本地 CLI；`/approve`、`/reject` 仅返回审批动作意图，票据状态机、TTL、快照与一次性消费仍由宿主校验。
+- `/perm help` 与 `/approve`/`/reject` 空参数或 `help` 返回人类可读的 `card` 信息；其他权限插件不强制使用该实现方式。

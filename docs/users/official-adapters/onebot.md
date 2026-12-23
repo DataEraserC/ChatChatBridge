@@ -45,7 +45,7 @@ args = ["--state-db", "/home/you/.local/state/ccb/onebot.sqlite3"]
 | 连接 `settings` | `url` | OneBot 正向 WebSocket 地址，如 `ws://127.0.0.1:<port>/` |
 | 连接 `settings` | `token` | 可选，OneBot access token；推荐用 `${var:onebot_token}` |
 | 连接 `settings` | `file_relay_base` | 可选，容器内可达的 HTTP 文件中继基地址，见下文 |
-| 房间 `settings` | — | 留空 `{}` |
+| 房间 `settings` | `card` | 可选，`{ render = "text" 或 "image" }`；`card` 信息卡片默认渲染为文本，设为 `image` 时由 OneBot 适配器自行渲染 PNG 并通过图片段发送；渲染或发送失败回退文本 |
 
 一个适配器进程可登记多条 OneBot 连接（多个 `[[adapter_connections]]`），每条连接独立 WebSocket，按 `adapter_rooms.connection_id` 路由目标房间；每条连接的房间 ID 使用自己的 `account` 前缀，房间不能跨连接重复。
 

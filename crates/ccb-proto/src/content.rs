@@ -178,6 +178,8 @@ pub enum ContentSegment {
     },
     Image(ImageSegment),
     File(FileSegment),
+    /// 通用非交互式信息卡片：由目标适配器决定渲染为文本或图片。
+    Card(crate::card::Card),
     Opaque {
         platform: String,
         payload: Value,
@@ -208,6 +210,7 @@ impl ContentSegment {
             ContentSegment::File(file) => {
                 format!("[文件: {} {}]", file.display_name(), file.source())
             }
+            ContentSegment::Card(card) => card.plain_text(),
         }
     }
 }
@@ -344,6 +347,7 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
         }
         "image" => ContentSegment::Image(parse_image_segment(object)?),
         "file" => ContentSegment::File(parse_file_segment(object)?),
+        "card" => ContentSegment::Card(parse_card_segment(object)?),
         "opaque" => ContentSegment::Opaque {
             platform: string_field("platform"),
             payload: object.get("payload").cloned().unwrap_or(Value::Null),
@@ -353,6 +357,19 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
             raw: segment.clone(),
         },
     })
+}
+
+fn parse_card_segment(object: &serde_json::Map<String, Value>) -> Result<crate::card::Card, String> {
+    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "type" | "card")) {
+        return Err(format!("unknown card segment field: {key}"));
+    }
+    let value = object
+        .get("card")
+        .ok_or_else(|| "card segment missing card".to_string())?;
+    let card: crate::card::Card = serde_json::from_value(value.clone())
+        .map_err(|error| format!("invalid card segment: {error}"))?;
+    card.validate()?;
+    Ok(card)
 }
 
 fn parse_image_segment(object: &serde_json::Map<String, Value>) -> Result<ImageSegment, String> {
@@ -582,6 +599,35 @@ mod tests {
         );
         assert!(
             parse_content(&json!({"segments": [{"type": "file", "url": "ftp://x/a"}]})).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_card_segments_and_renders_text_fallback() {
+        let content = json!({
+            "text": "权限管理帮助\n\n[当前上下文]\n当前房间：qq:group/1",
+            "segments": [{
+                "type": "card",
+                "card": {
+                    "title": "权限管理帮助",
+                    "sections": [{
+                        "kind": "fields",
+                        "title": "当前上下文",
+                        "fields": [{"label": "当前房间", "value": "qq:group/1"}]
+                    }]
+                }
+            }]
+        });
+        let parsed = parse_content(&content).unwrap();
+        let ContentSegment::Card(card) = &parsed.segments[0] else {
+            panic!("expected card segment");
+        };
+        assert_eq!(card.title, "权限管理帮助");
+        assert!(render_text(&content).contains("当前房间：qq:group/1"));
+        assert!(parse_content(&json!({"segments": [{"type": "card"}]})).is_err());
+        assert!(
+            parse_content(&json!({"segments": [{"type": "card", "card": {"title": "x", "sections": []}}]}))
+                .is_err()
         );
     }
 

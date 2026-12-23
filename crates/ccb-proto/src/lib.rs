@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod adapter_wire;
+pub mod card;
 pub mod content;
 pub mod dispatch;
 pub mod error;

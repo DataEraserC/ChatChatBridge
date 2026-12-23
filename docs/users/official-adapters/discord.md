@@ -52,6 +52,7 @@ deliver_timeout_secs = 15
 | 字段 | 说明 |
 | --- | --- |
 | `webhook_url` | 该频道对应的 Discord Webhook URL（每个房间可映射到不同频道 Webhook） |
+| `card` | 可选，`{ render = "text" 或 "image" }`；`card` 信息卡片默认渲染为文本，设为 `image` 时由 Discord 适配器自行渲染 PNG 并作为附件上传；渲染或发送失败回退文本 |
 
 `bot_token`、Webhook URL、R2 凭证不要写进参数、仓库或日志。用 `config_vars` 保存时可用 `${var:discord_bot_token}` / `${var:discord_webhook_url}` 引用。
 

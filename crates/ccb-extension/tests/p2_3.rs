@@ -824,9 +824,7 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
                 Ok(CommandReply {
                     speaker: "tool:status".into(),
                     content: json!({
-                        "text": "all good",
-                        "args": ctx.command.raw_args,
-                        "from": ctx.message.id.as_str()
+                        "text": format!("all good {}", ctx.command.raw_args)
                     }),
                 })
             })),

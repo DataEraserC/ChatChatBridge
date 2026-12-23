@@ -9,6 +9,7 @@ mod gateway;
 mod r2;
 
 use base64::Engine as _;
+use ccb_card_render::{CardRenderMode, CardRenderOptions, render_mode_from_settings};
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     WireResult,
@@ -109,6 +110,7 @@ struct Config {
     adapter_id: String,
     rooms: Vec<String>,
     webhooks: BTreeMap<String, String>,
+    card_render_modes: BTreeMap<String, CardRenderMode>,
     avatar_url_template: Option<String>,
     avatar_preference: Vec<AvatarSource>,
     r2: Option<r2::R2Config>,
@@ -178,6 +180,10 @@ impl Config {
             .iter()
             .map(|room| (room.clone(), webhook_url.clone()))
             .collect();
+        let card_render_modes = rooms
+            .iter()
+            .map(|room| (room.clone(), CardRenderMode::Text))
+            .collect();
         let bot_token = env_text(BOT_TOKEN_ENV);
         let r2 = r2::resolve_r2(
             env_text(R2_ENDPOINT_ENV),
@@ -190,6 +196,7 @@ impl Config {
             adapter_id,
             rooms,
             webhooks,
+            card_render_modes,
             avatar_url_template,
             avatar_preference,
             r2,
@@ -244,6 +251,7 @@ impl Config {
         }
         let mut rooms = Vec::new();
         let mut webhooks = BTreeMap::new();
+        let mut card_render_modes = BTreeMap::new();
         for room in &adapter_rooms {
             if room.connection_id != connection.id {
                 return Err(format!(
@@ -260,8 +268,12 @@ impl Config {
                 .ok_or_else(|| format!("room {} settings.webhook_url is required", room.room_id))?
                 .to_string();
             validate_webhook_url(&webhook_url, "room settings.webhook_url")?;
+            let card_mode = render_mode_from_settings(&room.settings).map_err(|error| {
+                format!("room {} settings.card invalid: {error}", room.room_id)
+            })?;
             rooms.push(room.room_id.clone());
             webhooks.insert(room.room_id.clone(), webhook_url);
+            card_render_modes.insert(room.room_id.clone(), card_mode);
         }
         if rooms.is_empty() {
             return Err(format!(
@@ -272,6 +284,7 @@ impl Config {
             adapter_id: adapter_id.to_string(),
             rooms,
             webhooks,
+            card_render_modes,
             avatar_url_template,
             avatar_preference,
             r2,
@@ -798,6 +811,7 @@ fn webhook_payloads(
         match item {
             MediaSegment::Image(image) => embed_urls.push(image.url.clone()),
             MediaSegment::File(file) => notes.push(file_fallback_note(file)),
+            MediaSegment::LocalImage { .. } => {}
         }
     }
     let body_text = body_text_with_notes(&rendered, &notes);
@@ -888,18 +902,35 @@ fn file_fallback_note(file: &ccb_proto::content::FileSegment) -> String {
 enum MediaSegment {
     Image(ccb_proto::content::ImageSegment),
     File(ccb_proto::content::FileSegment),
+    LocalImage { bytes: Vec<u8> },
 }
 
 struct RenderedContent {
     text: String,
+    card_fallback_text: String,
     media: Vec<MediaSegment>,
 }
 
+/// 测试用：默认文本模式渲染。
+#[cfg(test)]
 fn render_content(content: &Value) -> Result<RenderedContent, String> {
+    render_content_with_card_mode(
+        content,
+        CardRenderMode::Text,
+        &CardRenderOptions::default(),
+    )
+}
+
+fn render_content_with_card_mode(
+    content: &Value,
+    card_mode: CardRenderMode,
+    card_options: &CardRenderOptions,
+) -> Result<RenderedContent, String> {
     use ccb_proto::content::ContentSegment;
     let parsed = ccb_proto::content::parse_content(content)?;
     let mut text = String::new();
     let mut media = Vec::new();
+    let mut card_fallback_text = String::new();
     for segment in parsed.segments {
         match segment {
             ContentSegment::Text { text: part } => text.push_str(&part),
@@ -931,11 +962,43 @@ fn render_content(content: &Value) -> Result<RenderedContent, String> {
                     media.push(MediaSegment::File(file));
                 }
             }
+            ContentSegment::Card(card) => {
+                let fallback = card.plain_text();
+                if !card_fallback_text.is_empty() {
+                    card_fallback_text.push('\n');
+                }
+                card_fallback_text.push_str(&fallback);
+                let mut rendered = false;
+                if card_mode == CardRenderMode::Image && media.len() < MAX_IMAGES {
+                    match ccb_card_render::render_png(&card, card_options) {
+                        Ok(bytes) => {
+                            media.push(MediaSegment::LocalImage { bytes });
+                            rendered = true;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "ccb-adapter-discord: card image render failed, falling back to text: {error}"
+                            );
+                        }
+                    }
+                }
+                if !rendered {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&fallback);
+                }
+            }
             other => text.push_str(&other.placeholder_text()),
         }
     }
-    Ok(RenderedContent { text, media })
+    Ok(RenderedContent {
+        text,
+        card_fallback_text,
+        media,
+    })
 }
+
 
 fn append_quote_block(
     text: &mut String,
@@ -1002,6 +1065,14 @@ fn prepare_media(agent: &ureq::Agent, media: &[MediaSegment]) -> PreparedMedia {
                     continue;
                 }
             },
+            MediaSegment::LocalImage { bytes } => (
+                DownloadedAttachment {
+                    filename: format!("card-{index}.png"),
+                    mime: "image/png".into(),
+                    bytes: bytes.clone(),
+                },
+                Fallback::Note("[卡片图片过大，无法上传]".into()),
+            ),
         };
         if total_bytes + attachment.bytes.len() > MAX_IMAGE_TOTAL_BYTES {
             match fallback {
@@ -1407,7 +1478,13 @@ fn deliver(
     request: DeliverRequest,
     fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Result<DeliverOutcome, PortError> {
-    let rendered = render_content(&request.content).map_err(|message| PortError {
+    let card_mode = config
+        .card_render_modes
+        .get(request.target_room_id.as_str())
+        .copied()
+        .unwrap_or(CardRenderMode::Text);
+    let card_options = CardRenderOptions::from_env();
+    let rendered = render_content_with_card_mode(&request.content, card_mode, &card_options).map_err(|message| PortError {
         code: ErrorCode::InvalidArgument,
         message,
         retryable: false,
@@ -1450,6 +1527,27 @@ fn deliver(
     // 2) 正文消息独立承载文字与附件；Discord 支持文字+附件混发，合成一条请求。
     match post_webhook(agent, &url, &body, &prepared.attachments) {
         Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+        Err(DeliverOutcome::Failed { error, .. }) if !rendered.card_fallback_text.is_empty() => {
+            eprintln!(
+                "ccb-adapter-discord: card image delivery failed, falling back to text: {error}"
+            );
+            let fallback_text = if rendered.text.trim().is_empty() {
+                rendered.card_fallback_text.clone()
+            } else {
+                format!("{}\n{}", rendered.text, rendered.card_fallback_text)
+            };
+            let fallback_body = body_payload(
+                &request,
+                resolved_avatar.as_deref(),
+                &fallback_text,
+                &[],
+                &[],
+            );
+            match post_webhook(agent, &url, &fallback_body, &[]) {
+                Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+                Err(fallback_outcome) => Ok(fallback_outcome),
+            }
+        }
         Err(outcome) => Ok(outcome),
     }
 }
@@ -1906,6 +2004,7 @@ mod tests {
             adapter_id: "discord".into(),
             rooms: vec!["discord:channel/1".into()],
             webhooks: BTreeMap::new(),
+            card_render_modes: BTreeMap::new(),
             avatar_url_template: avatar_url_template.map(str::to_string),
             avatar_preference,
             r2: None,
@@ -2245,4 +2344,47 @@ mod tests {
             "https://discord.com/api/webhooks/1/t?thread_id=5&wait=true"
         );
     }
+    #[test]
+    fn card_segment_renders_text_or_local_image_and_falls_back_to_text() {
+        let content = json!({
+            "text": "权限管理帮助\n\n[当前上下文]\n当前房间：qq:group/1",
+            "segments": [{
+                "type": "card",
+                "card": {
+                    "title": "权限管理帮助",
+                    "sections": [{
+                        "kind": "fields",
+                        "title": "当前上下文",
+                        "fields": [{"label": "当前房间", "value": "qq:group/1"}]
+                    }]
+                }
+            }]
+        });
+        let text = render_content_with_card_mode(
+            &content,
+            CardRenderMode::Text,
+            &CardRenderOptions::default(),
+        )
+        .unwrap();
+        assert!(text.text.contains("当前房间：qq:group/1"));
+        assert!(text.media.is_empty());
+
+        let image = render_content_with_card_mode(
+            &content,
+            CardRenderMode::Image,
+            &CardRenderOptions::default(),
+        )
+        .unwrap();
+        assert!(image.text.is_empty());
+        assert_eq!(image.media.len(), 1);
+        assert!(matches!(image.media[0], MediaSegment::LocalImage { .. }));
+        assert!(image.card_fallback_text.contains("权限管理帮助"));
+
+        let mut broken = CardRenderOptions::default();
+        broken.magick_bin = Some("/definitely/missing/magick".into());
+        let fallback = render_content_with_card_mode(&content, CardRenderMode::Image, &broken).unwrap();
+        assert!(fallback.media.is_empty());
+        assert!(fallback.text.contains("权限管理帮助"));
+    }
+
 }

@@ -1,6 +1,7 @@
 //! CCB 官方权限插件：SQLite 中按逻辑房间成员 + 角色 + 目标绑定做 RBAC 判定，
 //! 并为 `ccb:su` 等动作提供审批策略及 `/approve`、`/reject` 指令。
 
+use ccb_proto::card::{Card, CardField, CardItem};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{MergedRoomId, PluginId, RoomId, SenderId};
 use ccb_proto::permission::{
@@ -81,21 +82,6 @@ impl ManageOp {
             | Self::Assign { merged_room_id, .. }
             | Self::Revoke { merged_room_id, .. }
             | Self::Bindings { merged_room_id, .. } => merged_room_id,
-        }
-    }
-
-    fn name(&self) -> &'static str {
-        match self {
-            Self::MemberList { .. } => "member_list",
-            Self::MemberGet { .. } => "member_get",
-            Self::MemberSet { .. } => "member_set",
-            Self::MemberRemove { .. } => "member_remove",
-            Self::RoleList { .. } => "role_list",
-            Self::RoleSet { .. } => "role_set",
-            Self::RoleRemove { .. } => "role_remove",
-            Self::Assign { .. } => "assign",
-            Self::Revoke { .. } => "revoke",
-            Self::Bindings { .. } => "bindings",
         }
     }
 }
@@ -257,7 +243,7 @@ fn member_permissions(connection: &Connection, member_id: i64) -> Result<Permiss
     Ok(chars)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct BindingView {
     role: String,
     target_kind: String,
@@ -292,7 +278,7 @@ fn member_bindings(connection: &Connection, member_id: i64) -> Result<Vec<Bindin
     Ok(bindings)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct MemberView {
     merged_room_id: String,
     room_id: String,
@@ -1123,46 +1109,174 @@ fn parse_manage_tokens(tokens: &[String], default_merged: Option<&str>) -> Resul
     }
 }
 
-const PERM_HELP_BODY: &str = "权限字符：s=发送消息/文件；r=查询历史；d=dispatch 调度；a=申请审批；u=ccb:su 代理执行；m=权限管理；*=通配\n\
-\n\
-用法（以下命令中的 [merged_room_id] 可省略，省略时使用当前 merged room）：\n\
-/perm help\n\
-  显示本帮助、当前房间和当前 merged room。\n\
-/perm member list [merged_room_id]\n\
-  列出成员及其直授权限字符、角色绑定。\n\
-/perm member get [merged_room_id] <room_id> <sender_id>\n\
-  查看指定成员详情。\n\
-/perm member set [merged_room_id] <room_id> <sender_id> <chars|->\n\
-  整条替换成员直授权限字符；- 表示清空。\n\
-/perm member remove [merged_room_id] <room_id> <sender_id>\n\
-  从权限库移除成员。\n\
-/perm role list [merged_room_id]\n\
-  列出角色定义（权限字符、target_kind、是否 delegable）。\n\
-/perm role set [merged_room_id] <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]\n\
-  新建或更新角色定义；仅 system_admin 可操作。\n\
-/perm role remove [merged_room_id] <role>\n\
-  删除角色定义。\n\
-/perm assign [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>\n\
-  给成员绑定角色；普通 m 管理者只能分配 delegable 且 target 为当前 merged room 的角色。\n\
-/perm revoke [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>\n\
-  解除成员角色绑定。\n\
-/perm bindings [merged_room_id] <room_id> <sender_id>\n\
-  查看成员的角色绑定列表。\n\
-\n\
-管理权限：调用者必须是当前 merged room 的登记成员，并拥有 system_admin、* 或 m。";
+fn permission_char_meaning(ch: &str) -> &'static str {
+    match ch {
+        "s" => "发送消息/文件",
+        "r" => "查询历史",
+        "d" => "dispatch 调度",
+        "a" => "申请审批",
+        "u" => "ccb:su 代理执行",
+        "m" => "权限管理",
+        "*" => "通配",
+        _ => "未知权限字符",
+    }
+}
 
-fn render_perm_help(invocation: &CommandInvocation) -> String {
+fn describe_chars(chars: &[String]) -> String {
+    if chars.is_empty() {
+        "无".into()
+    } else {
+        chars
+            .iter()
+            .map(|ch| format!("{ch}（{}）", permission_char_meaning(ch)))
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+fn binding_summary(bindings: &[BindingView]) -> String {
+    if bindings.is_empty() {
+        "无角色绑定".into()
+    } else {
+        bindings
+            .iter()
+            .map(|binding| {
+                format!(
+                    "{}@{}/{}",
+                    binding.role, binding.target_kind, binding.target_id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
+fn render_perm_help_card(invocation: &CommandInvocation) -> Card {
     let merged = if invocation.source_merged_room_ids.is_empty() {
         "未识别（当前房间不属于任何 merged room，或宿主未提供上下文）".to_string()
     } else {
         invocation.source_merged_room_ids.join("、")
     };
-    format!(
-        "权限管理帮助（别名 /permission）\n当前房间：{}\n当前 merged room：{}\n\n{}",
-        invocation.sender.room_id.as_str(),
-        merged,
-        PERM_HELP_BODY
-    )
+    let chars = vec![
+        "s", "r", "d", "a", "u", "m", "*",
+    ]
+    .into_iter()
+    .map(|ch| CardItem {
+        title: ch.to_string(),
+        description: Some(permission_char_meaning(ch).to_string()),
+    })
+    .collect();
+    let commands = vec![
+        ("/perm help", "显示本帮助、当前房间和当前 merged room。"),
+        ("/perm member list [merged_room_id]", "列出成员及其直授权限字符、角色绑定。"),
+        ("/perm member get [merged_room_id] <room_id> <sender_id>", "查看指定成员详情。"),
+        ("/perm member set [merged_room_id] <room_id> <sender_id> <chars|->", "整条替换成员直授权限字符；- 表示清空。"),
+        ("/perm member remove [merged_room_id] <room_id> <sender_id>", "从权限库移除成员。"),
+        ("/perm role list [merged_room_id]", "列出角色定义（权限字符、target_kind、是否 delegable）。"),
+        ("/perm role set [merged_room_id] <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]", "新建或更新角色定义；仅 system_admin 可操作。"),
+        ("/perm role remove [merged_room_id] <role>", "删除角色定义。"),
+        ("/perm assign [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>", "给成员绑定角色；普通 m 管理者只能分配 delegable 且 target 为当前 merged room 的角色。"),
+        ("/perm revoke [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>", "解除成员角色绑定。"),
+        ("/perm bindings [merged_room_id] <room_id> <sender_id>", "查看成员的角色绑定列表。"),
+        ("/approve help", "查看批准审批的帮助说明。"),
+        ("/reject help", "查看拒绝审批的帮助说明。"),
+    ]
+    .into_iter()
+    .map(|(title, description)| CardItem {
+        title: title.to_string(),
+        description: Some(description.to_string()),
+    })
+    .collect();
+    Card::new("权限管理帮助（别名 /permission）")
+        .subtitle("用法（以下命令中的 [merged_room_id] 可省略，省略时使用当前 merged room）")
+        .fields(
+            Some("当前上下文"),
+            vec![
+                CardField {
+                    label: "当前房间".into(),
+                    value: invocation.sender.room_id.as_str().to_string(),
+                },
+                CardField {
+                    label: "当前 merged room".into(),
+                    value: merged,
+                },
+            ],
+        )
+        .list(Some("权限字符"), chars)
+        .list(Some("指令"), commands)
+        .footer("管理权限：调用者必须是当前 merged room 的登记成员，并拥有 system_admin、* 或 m。")
+}
+
+fn render_approval_help_card(handler: &str) -> Card {
+    let (title, action, detail, example) = if handler == "reject" {
+        (
+            "拒绝审批帮助",
+            "拒绝一个待处理的审批",
+            "只有该审批指定的批准人可以拒绝；拒绝后待执行动作不会执行。",
+            "/reject approval-ticket-1",
+        )
+    } else {
+        (
+            "批准审批帮助",
+            "批准一个待处理的审批",
+            "只有该审批指定的批准人可以批准；批准后内层动作会转后台异步执行，不会阻塞其他消息处理。",
+            "/approve approval-ticket-1",
+        )
+    };
+    Card::new(title)
+        .fields(
+            Some("说明"),
+            vec![
+                CardField {
+                    label: "用途".into(),
+                    value: action.into(),
+                },
+                CardField {
+                    label: "票据 ID".into(),
+                    value: "待审批票据 ID 会出现在 ccb:su 或其他审批申请提示中。".into(),
+                },
+            ],
+        )
+        .text_section(Some("权限与执行"), detail)
+        .list(
+            Some("用法"),
+            vec![
+                CardItem {
+                    title: format!("/{} <ticket_id>", if handler == "reject" { "reject" } else { "approve" }),
+                    description: Some("对指定票据执行操作。".into()),
+                },
+                CardItem {
+                    title: format!("/{} help", if handler == "reject" { "reject" } else { "approve" }),
+                    description: Some("显示本帮助。".into()),
+                },
+            ],
+        )
+        .footer(format!("示例：{example}"))
+}
+
+fn card_reply(speaker: &str, card: Card) -> PluginCommandResult {
+    let text = card.plain_text();
+    let content = json!({
+        "text": text,
+        "segments": [{
+            "type": "card",
+            "card": card,
+        }],
+    });
+    PluginCommandResult::Handled {
+        action: CommandAction::Reply {
+            speaker: speaker.into(),
+            content,
+        },
+    }
+}
+
+fn permission_card_reply(card: Card) -> PluginCommandResult {
+    card_reply("tool:permission", card)
+}
+
+fn approval_card_reply(card: Card) -> PluginCommandResult {
+    card_reply("tool:approval", card)
 }
 
 fn manage_reply(text: String) -> PluginCommandResult {
@@ -1172,6 +1286,303 @@ fn manage_reply(text: String) -> PluginCommandResult {
             speaker: "tool:permission".into(),
             content,
         },
+    }
+}
+
+fn member_card(title: &str, view: MemberView) -> Card {
+    let permission_text = describe_chars(&view.permission_chars);
+    let bindings: Vec<CardItem> = if view.bindings.is_empty() {
+        vec![CardItem {
+            title: "无角色绑定".into(),
+            description: None,
+        }]
+    } else {
+        view.bindings
+            .iter()
+            .map(|binding| CardItem {
+                title: format!(
+                    "{} @ {}/{}",
+                    binding.role, binding.target_kind, binding.target_id
+                ),
+                description: Some(match &binding.granted_by {
+                    Some(granted_by) if !granted_by.trim().is_empty() => {
+                        format!("授权人：{}", granted_by.trim())
+                    }
+                    _ => "授权人：未记录".into(),
+                }),
+            })
+            .collect()
+    };
+    Card::new(title)
+        .subtitle(format!("merged room：{}", view.merged_room_id))
+        .fields(
+            Some("成员"),
+            vec![
+                CardField {
+                    label: "房间".into(),
+                    value: view.room_id,
+                },
+                CardField {
+                    label: "发送者".into(),
+                    value: view.sender_id,
+                },
+                CardField {
+                    label: "直接权限".into(),
+                    value: permission_text,
+                },
+            ],
+        )
+        .list(Some("角色绑定"), bindings)
+}
+
+fn render_role_list(value: Value) -> Result<Card, String> {
+    let roles = value
+        .as_array()
+        .ok_or_else(|| "role list result is not an array".to_string())?;
+    let mut items = Vec::new();
+    for role in roles {
+        let name = role
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("未命名角色");
+        let permissions: Vec<String> = role
+            .get("permissions")
+            .and_then(Value::as_array)
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_kind = role
+            .get("target_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("未知");
+        let delegable = role
+            .get("delegable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let builtin = role
+            .get("builtin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        items.push(CardItem {
+            title: name.to_string(),
+            description: Some(format!(
+                "权限：{}；目标类型：{}；可委派：{}；内置：{}",
+                describe_chars(&permissions),
+                target_kind,
+                if delegable { "是" } else { "否" },
+                if builtin { "是" } else { "否" }
+            )),
+        });
+    }
+    if items.is_empty() {
+        items.push(CardItem {
+            title: "暂无角色".into(),
+            description: None,
+        });
+    }
+    Ok(Card::new("角色列表").list(Some("角色"), items))
+}
+
+fn render_manage_result(op: &ManageOp, value: Value) -> PluginCommandResult {
+    match op {
+        ManageOp::MemberList { merged_room_id } => {
+            let members: Vec<MemberView> = match serde_json::from_value(value) {
+                Ok(members) => members,
+                Err(error) => return manage_reply(format!("成员列表生成失败：{error}")),
+            };
+            let mut items: Vec<CardItem> = members
+                .iter()
+                .map(|view| CardItem {
+                    title: format!("{} / {}", view.room_id, view.sender_id),
+                    description: Some(format!(
+                        "直授权限：{}；角色绑定：{}",
+                        describe_chars(&view.permission_chars),
+                        binding_summary(&view.bindings)
+                    )),
+                })
+                .collect();
+            if items.is_empty() {
+                items.push(CardItem {
+                    title: "暂无成员".into(),
+                    description: None,
+                });
+            }
+            permission_card_reply(
+                Card::new("权限成员列表")
+                    .subtitle(format!("merged room：{merged_room_id}"))
+                    .list(Some("成员"), items),
+            )
+        }
+        ManageOp::MemberGet { .. } => match serde_json::from_value::<MemberView>(value) {
+            Ok(view) => permission_card_reply(member_card("成员详情", view)),
+            Err(error) => manage_reply(format!("成员详情生成失败：{error}")),
+        },
+        ManageOp::MemberSet {
+            merged_room_id,
+            room_id,
+            sender_id,
+            ..
+        } => {
+            let view = serde_json::from_value::<MemberView>(value).ok();
+            let chars = view
+                .as_ref()
+                .map(|view| describe_chars(&view.permission_chars))
+                .unwrap_or_else(|| "未知".into());
+            manage_reply(format!(
+                "已更新成员 {merged_room_id}/{room_id}/{sender_id} 的直接权限为：{chars}。"
+            ))
+        }
+        ManageOp::MemberRemove {
+            merged_room_id,
+            room_id,
+            sender_id,
+        } => manage_reply(format!(
+            "已从权限库移除成员 {merged_room_id}/{room_id}/{sender_id}。"
+        )),
+        ManageOp::RoleList { .. } => match render_role_list(value) {
+            Ok(card) => permission_card_reply(card),
+            Err(error) => manage_reply(format!("角色列表生成失败：{error}")),
+        },
+        ManageOp::RoleSet {
+            role,
+            target_kind,
+            delegable,
+            ..
+        } => {
+            let permissions: Vec<String> = value
+                .get("permissions")
+                .and_then(Value::as_array)
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            manage_reply(format!(
+                "已保存角色 {role}：权限 {}；目标类型 {}；{}委派。",
+                describe_chars(&permissions),
+                target_kind_str(*target_kind),
+                if *delegable { "可" } else { "不可" }
+            ))
+        }
+        ManageOp::RoleRemove { role, .. } => manage_reply(format!("已删除角色 {role}。")),
+        ManageOp::Assign {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        } => manage_reply(format!(
+            "已为成员 {merged_room_id}/{room_id}/{sender_id} 绑定角色 {role}，目标：{}:{target_id}。",
+            target_kind_str(*target_kind)
+        )),
+        ManageOp::Revoke {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        } => manage_reply(format!(
+            "已解除成员 {merged_room_id}/{room_id}/{sender_id} 的角色 {role}（目标 {}:{target_id}）。",
+            target_kind_str(*target_kind)
+        )),
+        ManageOp::Bindings {
+            merged_room_id,
+            room_id,
+            sender_id,
+        } => {
+            let bindings: Vec<BindingView> = match serde_json::from_value(value) {
+                Ok(bindings) => bindings,
+                Err(error) => return manage_reply(format!("角色绑定列表生成失败：{error}")),
+            };
+            let items: Vec<CardItem> = if bindings.is_empty() {
+                vec![CardItem {
+                    title: "无角色绑定".into(),
+                    description: None,
+                }]
+            } else {
+                bindings
+                    .into_iter()
+                    .map(|binding| CardItem {
+                        title: format!(
+                            "{} @ {}/{}",
+                            binding.role, binding.target_kind, binding.target_id
+                        ),
+                        description: Some(match binding.granted_by {
+                            Some(granted_by) if !granted_by.trim().is_empty() => {
+                                format!("授权人：{}", granted_by.trim())
+                            }
+                            _ => "授权人：未记录".into(),
+                        }),
+                    })
+                    .collect()
+            };
+            permission_card_reply(
+                Card::new("成员角色绑定")
+                    .subtitle(format!(
+                        "merged room：{merged_room_id}；成员：{room_id}/{sender_id}"
+                    ))
+                    .list(Some("绑定"), items),
+            )
+        }
+    }
+}
+
+fn friendly_manage_error(message: &str) -> String {
+    let message = message.trim();
+    if let Some(rest) = message.strip_prefix("permission denied: ") {
+        let translated = match rest {
+            "role management requires system_admin" => "角色管理需要 system_admin。",
+            "requires permission char m or system_admin" => "需要权限字符 m 或 system_admin。",
+            "cannot modify system_admin" => "不能修改 system_admin 成员。",
+            "cannot grant capabilities you do not hold" => "不能授予自己不具备的权限。",
+            "target has capabilities you do not hold" => "目标成员拥有你不具备的权限。",
+            "cannot remove system_admin" => "不能移除 system_admin 成员。",
+            "target has role bindings you cannot manage" => "目标成员拥有你无法管理的角色绑定。",
+            "role is not delegable by this manager" => "该角色不能由当前管理者委派。",
+            "managers may only bind roles to their own mergedroom" => {
+                "管理者只能把角色绑定到当前 merged room。"
+            }
+            "cannot assign capabilities you do not hold" => "不能分配自己不具备的权限。",
+            other => other,
+        };
+        return format!("权限不足：{translated}");
+    }
+    match message {
+        "member not found" => "成员不存在。".into(),
+        "merged_room_id must not be empty" => "merged_room_id 不能为空。".into(),
+        "refusing to remove the last system admin" => "不能移除最后一个 system_admin。".into(),
+        "role name must not be empty" => "角色名不能为空。".into(),
+        other => {
+            if let Some(role) = other
+                .strip_prefix("role ")
+                .and_then(|rest| rest.strip_suffix(" not found"))
+            {
+                return format!("角色不存在：{role}。");
+            }
+            if let Some(member) = other
+                .strip_prefix("member ")
+                .and_then(|rest| rest.strip_suffix(" not found"))
+            {
+                return format!("成员不存在：{member}。");
+            }
+            if let Some(builtin) = other
+                .strip_prefix("builtin role ")
+                .and_then(|rest| rest.strip_suffix(" cannot be modified"))
+            {
+                return format!("内置角色 {builtin} 不能修改。");
+            }
+            format!("操作失败：{other}")
+        }
     }
 }
 
@@ -1185,7 +1596,7 @@ fn handle_manage_command(
         .map(str::to_string)
         .collect();
     if tokens.is_empty() || matches!(tokens[0].as_str(), "help" | "?" | "--help") {
-        return Ok(manage_reply(render_perm_help(invocation)));
+        return Ok(permission_card_reply(render_perm_help_card(invocation)));
     }
     let default_merged = if invocation.source_merged_room_ids.len() == 1 {
         Some(invocation.source_merged_room_ids[0].as_str())
@@ -1195,13 +1606,16 @@ fn handle_manage_command(
     let op = match parse_manage_tokens(&tokens, default_merged) {
         Ok(op) => op,
         Err(message) => {
-            return Ok(manage_reply(format!("{message}\n\n{}", render_perm_help(invocation))));
+            return Ok(manage_reply(format!(
+                "{message}\n\n{}",
+                render_perm_help_card(invocation).plain_text()
+            )));
         }
     };
     let mut connection = match open_db(state_path) {
         Ok(connection) => connection,
         Err(error) => {
-            return Ok(manage_reply(format!("permission error: database unavailable: {error}")));
+            return Ok(manage_reply(format!("权限操作失败：数据库不可用（{error}）")));
         }
     };
     let granted_by = format!(
@@ -1212,15 +1626,11 @@ fn handle_manage_command(
     let result = authorize_manage(&connection, &invocation.sender, &op)
         .and_then(|()| execute_op(&mut connection, &op, Some(granted_by)));
     match result {
-        Ok(value) => {
-            let text = format!(
-                "permission {}: {}",
-                op.name(),
-                serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
-            );
-            Ok(manage_reply(text))
-        }
-        Err(message) => Ok(manage_reply(format!("permission error: {message}"))),
+        Ok(value) => Ok(render_manage_result(&op, value)),
+        Err(message) => Ok(manage_reply(format!(
+            "操作失败：{}",
+            friendly_manage_error(&message)
+        ))),
     }
 }
 
@@ -1291,11 +1701,10 @@ fn handle_command(
         return handle_manage_command(state_path, invocation);
     }
     let handle = invocation.raw_args.trim();
-    if handle.is_empty() {
-        return Ok(PluginCommandResult::Error {
-            code: ErrorCode::InvalidArgument,
-            message: "approval command requires a ticket id".into(),
-        });
+    if handle.is_empty() || matches!(handle, "help" | "?" | "--help" | "-h") {
+        return Ok(approval_card_reply(render_approval_help_card(
+            invocation.handler.as_str(),
+        )));
     }
     let Some(approval) = find_approval(invocation, handle) else {
         return Ok(PluginCommandResult::Error {

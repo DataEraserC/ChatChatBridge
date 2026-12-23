@@ -693,9 +693,10 @@ where
         Ok(CommandReply {
             speaker: "tool:approval".into(),
             content: json!({
-                "text": format!("approved {}", approved.ticket_id),
-                "approval_id": approved.approval_id.clone(),
-                "ticket_id": approved.ticket_id.clone(),
+                "text": format!(
+                    "已批准审批 {}，批准的动作已交给后台执行。",
+                    approved.ticket_id
+                ),
             }),
         })
     }))
@@ -751,10 +752,10 @@ where
         Ok(CommandReply {
             speaker: "tool:approval".into(),
             content: json!({
-                "text": format!("rejected {}", rejected.ticket_id),
-                "approval_id": rejected.id.clone(),
-                "ticket_id": rejected.ticket_id.clone(),
-                "reason": format!("rejected by {}", approver.sender_id),
+                "text": format!(
+                    "已拒绝审批 {}，原因：由 {} 拒绝。",
+                    rejected.ticket_id, approver.sender_id
+                ),
             }),
         })
     }))

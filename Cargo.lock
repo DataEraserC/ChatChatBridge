@@ -68,6 +68,7 @@ name = "ccb-adapter-discord"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ccb-card-render",
  "ccb-proto",
  "ccb-store",
  "futures-util",
@@ -90,12 +91,22 @@ dependencies = [
 name = "ccb-adapter-onebot"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "ccb-card-render",
  "ccb-proto",
  "ccb-store",
  "rusqlite",
  "serde",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "ccb-card-render"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde_json",
 ]
 
 [[package]]
