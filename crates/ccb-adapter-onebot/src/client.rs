@@ -4,8 +4,9 @@ use crate::event::{
 };
 use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
-use ccb_proto::content::FileSegment;
+use ccb_proto::content::{FileSegment, MessagePartRef};
 use ccb_proto::error::ErrorCode;
+use ccb_proto::message::DeliveryPart;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -145,11 +146,27 @@ impl OneBotClient {
             message,
             retryable: false,
         })?;
+        let resolve_source = |parsed_source: Option<u32>| -> Option<u32> {
+            let index = parsed_source? as usize;
+            match request.content_sources.get(index) {
+                Some(Some(source)) => Some(*source),
+                Some(None) => None,
+                None => Some(index as u32),
+            }
+        };
+        let parsed_segments: Vec<(Value, Option<u32>)> = parsed
+            .segments
+            .iter()
+            .cloned()
+            .zip(parsed.segment_sources.iter().copied())
+            .map(|(segment, source)| (segment, resolve_source(source)))
+            .collect();
         // 先准备好全部文件（校验本地路径并按需中继，或原样透传 URL），失败时不发送任何消息。
         let mut prepared = Vec::new();
-        for file in &parsed.files {
+        for (index, file) in parsed.files.iter().enumerate() {
+            let source = resolve_source(parsed.file_sources.get(index).copied().flatten());
             match prepare_file(file, relay) {
-                Ok(item) => prepared.push(item),
+                Ok(item) => prepared.push((item, source)),
                 Err(error) => {
                     return Ok(DeliverOutcome::Failed {
                         error,
@@ -201,7 +218,7 @@ impl OneBotClient {
                     }
                 }),
             ];
-            for file in &prepared {
+            for (file, _) in &prepared {
                 nodes.push(json!({
                     "type": "node",
                     "data": {
@@ -216,8 +233,13 @@ impl OneBotClient {
             }
             let params = with_messages(&forward_base, nodes);
             match self.call_outcome(forward_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_ids } => {
-                    return Ok(DeliverOutcome::Sent { native_ids });
+                DeliverOutcome::Sent { parts } => {
+                    return Ok(DeliverOutcome::Sent {
+                        parts: parts
+                            .into_iter()
+                            .map(|part| DeliveryPart::whole(part.native_id))
+                            .collect(),
+                    });
                 }
                 DeliverOutcome::Failed { error, .. } => {
                     eprintln!(
@@ -237,55 +259,83 @@ impl OneBotClient {
             timeout,
         )?;
         let attribution_id = match attribution_outcome {
-            DeliverOutcome::Sent { native_ids } => {
-                native_ids.into_iter().next().unwrap_or_default()
-            }
+            DeliverOutcome::Sent { parts } => parts
+                .into_iter()
+                .map(|part| part.native_id)
+                .next()
+                .unwrap_or_default(),
             other => return Ok(other),
         };
 
-        let mut body_ids = Vec::new();
-        for group in split_onebot_message_groups(parsed.segments) {
+        let mut body_parts = Vec::new();
+        for (group, sources) in split_onebot_message_groups(parsed_segments) {
             if group.is_empty() {
                 continue;
             }
             let params = with_message(&send_base, group);
             match self.call_outcome(send_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_ids } => {
-                    body_ids.extend(native_ids.into_iter().filter(|id| !id.trim().is_empty()));
+                DeliverOutcome::Sent { parts } => {
+                    let body_part = MessagePartRef::Body { segments: sources };
+                    for part in parts {
+                        let native_id = part.native_id.trim();
+                        if !native_id.is_empty() {
+                            body_parts.push(DeliveryPart::new(native_id, body_part.clone()));
+                        }
+                    }
                 }
                 other => return Ok(other),
             }
         }
 
-        let mut file_ids = Vec::new();
-        for file in &prepared {
+        let mut file_parts = Vec::new();
+        for (file, source) in &prepared {
             let mut params = upload_base.clone();
             if let Some(object) = params.as_object_mut() {
                 object.insert("file".into(), Value::String(file.source.clone()));
                 object.insert("name".into(), Value::String(file.name.clone()));
             }
             match self.call_outcome(upload_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_ids } => {
-                    file_ids.extend(
-                        native_ids
-                            .into_iter()
-                            .filter(|native_id| !native_id.trim().is_empty()),
-                    );
+                DeliverOutcome::Sent { parts } => {
+                    for part in parts {
+                        let native_id = part.native_id.trim();
+                        if native_id.is_empty() {
+                            continue;
+                        }
+                        match source {
+                            Some(segment) => file_parts.push(DeliveryPart::new(
+                                native_id,
+                                MessagePartRef::File { segment: *segment },
+                            )),
+                            None => file_parts.push(DeliveryPart::whole(native_id)),
+                        }
+                    }
                 }
                 other => return Ok(other),
             }
         }
 
-        let mut native_ids = if body_ids.is_empty() {
-            vec![attribution_id.clone()]
+        let mut parts = if body_parts.is_empty() {
+            if attribution_id.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![DeliveryPart::new(
+                    attribution_id.clone(),
+                    MessagePartRef::Attribution,
+                )]
+            }
         } else {
-            body_ids
+            body_parts
         };
-        if !native_ids.contains(&attribution_id) {
-            native_ids.push(attribution_id);
+        if !attribution_id.trim().is_empty()
+            && !parts.iter().any(|part| part.native_id == attribution_id)
+        {
+            parts.push(DeliveryPart::new(
+                attribution_id,
+                MessagePartRef::Attribution,
+            ));
         }
-        native_ids.extend(file_ids);
-        Ok(deliver_outcome_from_ids(native_ids))
+        parts.extend(file_parts);
+        Ok(deliver_outcome_from_parts(parts))
     }
 
     /// 发送一条不落库的单消息临时回复（不附归属、不拆文件），用于“正在处理”提示。
@@ -440,30 +490,43 @@ fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<Prepare
     })
 }
 
-fn split_onebot_message_groups(segments: Vec<Value>) -> Vec<Vec<Value>> {
-    let mut groups: Vec<Vec<Value>> = Vec::new();
-    for segment in segments {
+fn split_onebot_message_groups(segments: Vec<(Value, Option<u32>)>) -> Vec<(Vec<Value>, Vec<u32>)> {
+    let mut groups: Vec<(Vec<Value>, Vec<u32>)> = Vec::new();
+    for (segment, source) in segments {
         let is_reply = segment.get("type").and_then(Value::as_str) == Some("reply");
         if is_reply || groups.is_empty() {
-            groups.push(vec![segment]);
-        } else if let Some(current) = groups.last_mut() {
+            groups.push((vec![segment], Vec::new()));
+        } else if let Some((current, _)) = groups.last_mut() {
             current.push(segment);
+        }
+        if let Some(source) = source {
+            if let Some((_, sources)) = groups.last_mut() {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
         }
     }
     groups
 }
 
-fn deliver_outcome_from_ids(native_ids: Vec<String>) -> DeliverOutcome {
-    let mut deduped = Vec::new();
-    for native_id in native_ids {
-        let trimmed = native_id.trim();
-        if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
-            deduped.push(trimmed.to_string());
+fn deliver_outcome_from_parts(parts: Vec<DeliveryPart>) -> DeliverOutcome {
+    let mut deduped: Vec<DeliveryPart> = Vec::new();
+    for part in parts {
+        let native_id = part.native_id.trim();
+        if native_id.is_empty()
+            || deduped
+                .iter()
+                .any(|existing| existing.native_id == native_id)
+        {
+            continue;
         }
+        deduped.push(DeliveryPart {
+            native_id: native_id.to_string(),
+            part: part.part,
+        });
     }
-    DeliverOutcome::Sent {
-        native_ids: deduped,
-    }
+    DeliverOutcome::Sent { parts: deduped }
 }
 
 fn sanitize_upload_name(name: &str) -> String {
@@ -508,6 +571,6 @@ pub fn parse_deliver_response(response: &Value) -> DeliverOutcome {
         })
         .unwrap_or_default();
     DeliverOutcome::Sent {
-        native_ids: vec![native_id],
+        parts: vec![DeliveryPart::whole(native_id)],
     }
 }

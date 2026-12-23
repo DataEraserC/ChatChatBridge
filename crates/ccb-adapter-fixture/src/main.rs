@@ -349,7 +349,10 @@ fn run() -> Result<(), String> {
                         request_id,
                         result: WireResult::Ok {
                             value: DeliverOutcome::Sent {
-                                native_ids: vec![format!("fixture-{}", request.message_id)],
+                                parts: vec![ccb_proto::message::DeliveryPart::whole(format!(
+                                    "fixture-{}",
+                                    request.message_id
+                                ))],
                             },
                         },
                     },

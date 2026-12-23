@@ -156,7 +156,7 @@ fn flush_requests_list_shared_merged_rooms_per_delivery() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-1".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-1".into()]),
             })
         })
         .unwrap();
@@ -276,7 +276,7 @@ fn flush_requests_carry_canonical_content_and_source_per_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-1".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-1".into()]),
             })
         })
         .unwrap();
@@ -361,7 +361,7 @@ fn echo_of_own_delivery_is_ignored() {
     bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-42".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-42".into()]),
             })
         })
         .unwrap();
@@ -407,7 +407,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
                     error: Some("ack lost".into()),
                 }),
                 "P4" => Ok(DeliverOutcome::Sent {
-                    native_ids: vec!["native-4".into()],
+                    parts: ccb_proto::message::whole_parts(vec!["native-4".into()]),
                 }),
                 other => panic!("unexpected target {other}"),
             }
@@ -438,7 +438,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
     assert_eq!(by_room("P2").error.as_deref(), Some("temporary"));
     assert_eq!(by_room("P3").status, DeliveryStatus::Unknown);
     assert_eq!(by_room("P4").status, DeliveryStatus::Sent);
-    assert_eq!(by_room("P4").native_ids, vec!["native-4"]);
+    assert_eq!(by_room("P4").native_ids(), vec!["native-4"]);
     for d in &deliveries {
         assert_eq!(d.message_id, msg);
     }
@@ -455,7 +455,10 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
         .flush_outbox(|_, req| {
             seen.borrow_mut().push(req.clone());
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("native-{}", req.target_room_id)],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "native-{}",
+                    req.target_room_id
+                )]),
             })
         })
         .unwrap();
@@ -540,11 +543,13 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
     let report = bridge
         .flush_outbox(|_, req| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![if req.message_id == MessageId::new("bridge-1-msg-1") {
+                parts: ccb_proto::message::whole_parts(vec![if req.message_id
+                    == MessageId::new("bridge-1-msg-1")
+                {
                     "".into()
                 } else {
                     "   ".into()
-                }],
+                }]),
             })
         })
         .unwrap();
@@ -561,7 +566,7 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
     );
     for delivery in bridge.repository().all_deliveries() {
         assert_eq!(delivery.status, DeliveryStatus::Failed);
-        assert!(delivery.native_ids.is_empty());
+        assert!(delivery.native_ids().is_empty());
         assert!(
             delivery
                 .error
@@ -588,7 +593,11 @@ fn sent_tracks_all_native_ids() {
     let report = bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["body-1".into(), "attr-1".into(), "file-1".into()],
+                parts: ccb_proto::message::whole_parts(vec![
+                    "body-1".into(),
+                    "attr-1".into(),
+                    "file-1".into(),
+                ]),
             })
         })
         .unwrap();
@@ -600,7 +609,7 @@ fn sent_tracks_all_native_ids() {
             target_room_id: RoomId::new("P2"),
         })
         .unwrap();
-    assert_eq!(delivery.native_ids, vec!["body-1", "attr-1", "file-1"]);
+    assert_eq!(delivery.native_ids(), vec!["body-1", "attr-1", "file-1"]);
     let room = RoomId::new("P2");
     for native_id in ["body-1", "attr-1", "file-1"] {
         assert_eq!(
@@ -633,7 +642,7 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
     let report = bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-dup".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-dup".into()]),
             })
         })
         .unwrap();
@@ -659,8 +668,8 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
         .collect();
     assert_eq!(sent.len(), 1);
     assert_eq!(failed.len(), 1);
-    assert_eq!(sent[0].native_ids, vec!["native-dup"]);
-    assert!(failed[0].native_ids.is_empty());
+    assert_eq!(sent[0].native_ids(), vec!["native-dup"]);
+    assert!(failed[0].native_ids().is_empty());
     assert!(
         failed[0]
             .error
@@ -698,7 +707,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
     let report = bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-1".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-1".into()]),
             })
         })
         .unwrap();
@@ -718,7 +727,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Failed);
-    assert!(updated.native_ids.is_empty());
+    assert!(updated.native_ids().is_empty());
     assert_eq!(updated.error.as_deref(), Some("session/load failed"));
     assert_eq!(
         bridge
@@ -731,12 +740,12 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
         .apply_delivery_update(
             key,
             DeliverOutcome::Sent {
-                native_ids: vec!["late-native".into()],
+                parts: ccb_proto::message::whole_parts(vec!["late-native".into()]),
             },
         )
         .unwrap();
     assert_eq!(ignored.status, DeliveryStatus::Failed);
-    assert!(ignored.native_ids.is_empty());
+    assert!(ignored.native_ids().is_empty());
     let report = bridge
         .flush_outbox(|_, _| panic!("failed delivery must not retry"))
         .unwrap();
@@ -780,12 +789,12 @@ fn delivery_update_reconciles_unknown_to_sent() {
         .apply_delivery_update(
             key,
             DeliverOutcome::Sent {
-                native_ids: vec!["native-late".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-late".into()]),
             },
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Sent);
-    assert_eq!(updated.native_ids, vec!["native-late"]);
+    assert_eq!(updated.native_ids(), vec!["native-late"]);
     assert_eq!(updated.error, None);
     assert_eq!(
         bridge
@@ -820,7 +829,7 @@ fn retry_delivery_requeues_only_unknown_delivery() {
 
     let requeued = bridge.retry_delivery(key.clone()).unwrap();
     assert_eq!(requeued.status, DeliveryStatus::Pending);
-    assert!(requeued.native_ids.is_empty());
+    assert!(requeued.native_ids().is_empty());
     assert_eq!(requeued.error, None);
     let conflict = bridge.retry_delivery(key.clone()).unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
@@ -830,7 +839,7 @@ fn retry_delivery_requeues_only_unknown_delivery() {
         .flush_outbox(|_, req| {
             seen.borrow_mut().push(req.clone());
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-retry".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-retry".into()]),
             })
         })
         .unwrap();
@@ -904,7 +913,7 @@ fn skipped_outcome_preserves_history_and_never_retries() {
         deliveries[0].skip_reason.as_deref(),
         Some("room policy mention_all_only")
     );
-    assert!(deliveries[0].native_ids.is_empty());
+    assert!(deliveries[0].native_ids().is_empty());
     assert_eq!(deliveries[0].error, None);
 
     assert_eq!(
@@ -931,7 +940,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
     bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["queued-native".into()],
+                parts: ccb_proto::message::whole_parts(vec!["queued-native".into()]),
             })
         })
         .unwrap();
@@ -949,7 +958,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         )
         .unwrap();
     assert_eq!(updated.status, DeliveryStatus::Skipped);
-    assert!(updated.native_ids.is_empty());
+    assert!(updated.native_ids().is_empty());
     assert_eq!(updated.error, None);
     assert_eq!(
         updated.skip_reason.as_deref(),
@@ -966,7 +975,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         .apply_delivery_update(
             key.clone(),
             DeliverOutcome::Sent {
-                native_ids: vec!["late-native".into()],
+                parts: ccb_proto::message::whole_parts(vec!["late-native".into()]),
             },
         )
         .unwrap();
@@ -975,7 +984,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         ignored.skip_reason.as_deref(),
         Some("only @all is broadcast")
     );
-    assert!(ignored.native_ids.is_empty());
+    assert!(ignored.native_ids().is_empty());
     assert_eq!(
         bridge.retry_delivery(key).unwrap_err().code,
         ErrorCode::Conflict
@@ -996,12 +1005,12 @@ fn delivery_dedup_key_holds_at_store_level() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("P2"),
         status: DeliveryStatus::Pending,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: None,
         skip_reason: None,
     };
     assert!(repo.insert_delivery(delivery.clone()));
-    delivery.native_ids = vec!["native-2".into()];
+    delivery.parts = ccb_proto::message::whole_parts(vec!["native-2".into()]);
     delivery.error = Some("different".into());
     assert!(!repo.insert_delivery(delivery.clone()));
     delivery.target_room_id = RoomId::new("P3");
@@ -1125,7 +1134,7 @@ fn deliveries_use_per_message_profile_snapshots_and_deduplicate_avatars() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("native-{}", counter.get())],
+                parts: ccb_proto::message::whole_parts(vec![format!("native-{}", counter.get())]),
             })
         })
         .unwrap();
@@ -1219,7 +1228,7 @@ fn public_avatar_urls_are_deduplicated_and_expanded_for_delivery() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("native-{}", counter.get())],
+                parts: ccb_proto::message::whole_parts(vec![format!("native-{}", counter.get())]),
             })
         })
         .unwrap();
@@ -1254,7 +1263,7 @@ fn public_avatar_urls_are_deduplicated_and_expanded_for_delivery() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("native-{}", counter.get())],
+                parts: ccb_proto::message::whole_parts(vec![format!("native-{}", counter.get())]),
             })
         })
         .unwrap();
@@ -1317,7 +1326,7 @@ fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1335,7 +1344,10 @@ fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("sent-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "sent-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1374,7 +1386,7 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1392,7 +1404,10 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("sent-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "sent-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1419,7 +1434,7 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1447,7 +1462,10 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("generated-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "generated-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1494,7 +1512,10 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("generated-unknown-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "generated-unknown-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1534,7 +1555,7 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
                 "agent"
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("{prefix}-{index}")],
+                parts: ccb_proto::message::whole_parts(vec![format!("{prefix}-{index}")]),
             })
         })
         .unwrap();
@@ -1558,7 +1579,10 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("multi-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "multi-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1594,7 +1618,7 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1613,7 +1637,10 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("reply-sent-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "reply-sent-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1662,7 +1689,10 @@ fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("sent-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "sent-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1687,7 +1717,7 @@ fn truncated_reply_context_includes_original_message_id_hint() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1700,7 +1730,10 @@ fn truncated_reply_context_includes_original_message_id_hint() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![format!("sent-{}", seen.borrow().len())],
+                parts: ccb_proto::message::whole_parts(vec![format!(
+                    "sent-{}",
+                    seen.borrow().len()
+                )]),
             })
         })
         .unwrap();
@@ -1738,7 +1771,7 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1855,7 +1888,7 @@ fn mark_message_removed_records_room_removal_and_delivery() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_ids: vec![native_id.into()],
+                parts: ccb_proto::message::whole_parts(vec![native_id.into()]),
             })
         })
         .unwrap();
@@ -1883,4 +1916,123 @@ fn mark_message_removed_records_room_removal_and_delivery() {
     assert_eq!(message.removals.len(), 2);
     assert_eq!(message.removals[1].room_id, RoomId::new("P1"));
     assert_eq!(message.removals[1].kind, MessageRemovalKind::Recalled);
+}
+
+#[test]
+fn cross_room_quote_preserves_delivery_part_semantics() {
+    use ccb_proto::content::MessagePartRef;
+    use ccb_proto::message::DeliveryPart;
+
+    let mut bridge = bridge_with(&["Q1", "Q2", "Q3", "D"]);
+    bridge.register_merged_room(merged("M1"));
+    for room_id in ["Q1", "Q2", "Q3", "D"] {
+        bridge
+            .link_room(MergedRoomId::new("M1"), RoomId::new(room_id))
+            .unwrap();
+    }
+    let content = ccb_proto::content::segments_content(vec![
+        json!({"type": "text", "text": "第一段"}),
+        json!({"type": "text", "text": "第二段"}),
+        json!({"type": "text", "text": "第三段"}),
+        json!({"type": "file", "url": "https://cdn.example/demo.txt", "name": "demo.txt"}),
+    ]);
+    let mut original = envelope("Q1", "native-q1", "ignored");
+    original.content = content;
+    let original_id = accepted_id(bridge.ingest(original).unwrap());
+
+    let targets = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            assert_eq!(
+                request.content_sources,
+                vec![Some(0), Some(1), Some(2), Some(3)]
+            );
+            targets.borrow_mut().push(request.target_room_id.clone());
+            let parts = match request.target_room_id.as_str() {
+                "Q2" => vec![
+                    DeliveryPart::new("q2-body-0", MessagePartRef::Body { segments: vec![0] }),
+                    DeliveryPart::new("q2-body-1", MessagePartRef::Body { segments: vec![1] }),
+                    DeliveryPart::new("q2-body-2", MessagePartRef::Body { segments: vec![2] }),
+                    DeliveryPart::new("q2-file", MessagePartRef::File { segment: 3 }),
+                    DeliveryPart::new("q2-attr", MessagePartRef::Attribution),
+                ],
+                "Q3" => vec![
+                    DeliveryPart::new("q3-body-0", MessagePartRef::Body { segments: vec![0] }),
+                    DeliveryPart::new("q3-body-1", MessagePartRef::Body { segments: vec![1] }),
+                    DeliveryPart::new("q3-body-2", MessagePartRef::Body { segments: vec![2] }),
+                    DeliveryPart::new("q3-file", MessagePartRef::File { segment: 3 }),
+                    DeliveryPart::new("q3-attr", MessagePartRef::Attribution),
+                ],
+                "D" => vec![DeliveryPart::whole("discord-msg")],
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent { parts })
+        })
+        .unwrap();
+    assert_eq!(targets.borrow().len(), 3);
+
+    let mut reply = envelope("Q2", "q2-reply", "收到");
+    reply.reply_to_native_ids = vec!["q2-body-2".into()];
+    let reply_id = accepted_id(bridge.ingest(reply).unwrap());
+    let stored = bridge.repository().get_message(&reply_id).unwrap();
+    let stored_quote = &stored.content["segments"][0];
+    assert_eq!(stored_quote["type"], "quote");
+    assert_eq!(stored_quote["message_id"], original_id.as_str());
+    assert_eq!(
+        stored_quote["part"],
+        json!({"kind": "body", "segments": [2]})
+    );
+
+    fn quote_for(
+        bridge: &Bridge<MemoryRepository>,
+        room_id: &str,
+        message_id: &MessageId,
+    ) -> serde_json::Value {
+        let (_, request) = bridge
+            .prepare_delivery_request(&DeliveryKey {
+                message_id: message_id.clone(),
+                target_room_id: RoomId::new(room_id),
+            })
+            .unwrap();
+        request.content["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|segment| segment["type"] == "quote")
+            .cloned()
+            .unwrap()
+    }
+    let q3_quote = quote_for(&bridge, "Q3", &reply_id);
+    assert_eq!(q3_quote["message_id"], json!("q3-body-2"));
+    assert_eq!(q3_quote["text"], json!("第三段"));
+    let d_quote = quote_for(&bridge, "D", &reply_id);
+    assert_eq!(d_quote["message_id"], json!("discord-msg"));
+    assert_eq!(d_quote["text"], json!("第三段"));
+    let q1_quote = quote_for(&bridge, "Q1", &reply_id);
+    assert_eq!(q1_quote["message_id"], json!("native-q1"));
+    assert_eq!(q1_quote["text"], json!("第三段"));
+
+    let mut file_reply = envelope("Q2", "q2-reply-file", "收到文件");
+    file_reply.reply_to_native_ids = vec!["q2-file".into()];
+    let file_reply_id = accepted_id(bridge.ingest(file_reply).unwrap());
+    let file_stored = bridge.repository().get_message(&file_reply_id).unwrap();
+    assert_eq!(
+        file_stored.content["segments"][0]["part"],
+        json!({"kind": "file", "segment": 3})
+    );
+    let file_q3_quote = quote_for(&bridge, "Q3", &file_reply_id);
+    assert_eq!(file_q3_quote["message_id"], json!("q3-file"));
+    assert!(file_q3_quote["text"].as_str().unwrap().contains("demo.txt"));
+
+    let mut attr_reply = envelope("Q2", "q2-reply-attr", "收到归属");
+    attr_reply.reply_to_native_ids = vec!["q2-attr".into()];
+    let attr_reply_id = accepted_id(bridge.ingest(attr_reply).unwrap());
+    let attr_stored = bridge.repository().get_message(&attr_reply_id).unwrap();
+    assert_eq!(
+        attr_stored.content["segments"][0]["part"],
+        json!({"kind": "attribution"})
+    );
+    let attr_q3_quote = quote_for(&bridge, "Q3", &attr_reply_id);
+    assert_eq!(attr_q3_quote["message_id"], json!("q3-attr"));
+    assert_eq!(attr_q3_quote["text"], json!("来源归属"));
 }

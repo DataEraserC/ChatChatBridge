@@ -63,7 +63,7 @@ deliver_timeout_secs = 15
 1. 每条投递先发送独立的**来源归属消息**：内容为 spoiler 遮罩 `||[房间名(room_id)/发送者名(sender_id)]||`（内部 `|` 替换为全角 `｜`；多个共同 MergedRoom 时追加 `@M1,M2`）。归属发送失败则不发送正文。
 2. 再发送正文消息：去掉来源归属后的正文/提及/未知段占位；Discord 支持文字与附件放在**同一条** Webhook 消息中，所以正文与附件合并为一次 multipart 请求（`payload_json` + `files[n]`）。消息带引用关系时，正文消息开头用引用块（`> 发送者: 原消息摘要`）呈现被引用消息——Discord Webhook 不支持原生 `message_reference`，因此不会伪装成原生回复，仍保持“来源归属消息 + 带引用的正文消息”两条投影。
 3. 附件：规范 `image` / `file` 段最多合计 10 个；适配器自行下载图片或读取/下载文件字节后上传，单文件 ≤ 8 MiB、合计 ≤ 24 MiB。图片失败或超限回落 `embeds[].image.url`，文件失败回落为文件链接文本或 `[文件不可用: 名称]` 占位。
-4. 发送请求带 `?wait=true`，返回消息 ID；正文（含附件）消息 ID 与归属消息 ID 一起通过 `Sent { native_ids }` 返回，`Delivery.native_ids` 数组按「正文主 ID、归属 ID」保存；Discord 一条正文消息承载若干图片和文件，所以这里只有两条平台消息。撤回时两者都会尝试删除，不因消息年龄预先跳过（允许平台拒绝）；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试 `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间未配置 Webhook 时返回 `Skipped`。
+4. 发送请求带 `?wait=true`，返回消息 ID；正文（含附件）消息与归属消息通过 `Sent { parts }` 返回，`Delivery.parts` 按「正文主 ID（`part=null`，承载整条 canonical 消息）、归属 ID（`part=attribution`）」保存；Discord 一条正文消息承载若干图片和文件，所以这里只有两条平台消息。撤回时两者都会尝试删除，不因消息年龄预先跳过（允许平台拒绝）；HTTP 429/5xx 记为可重试 `failed`，其它非 2xx 记为不可重试 `failed`，传输错误或成功响应缺 `id` 记为 `unknown`（不自动重试）；目标房间未配置 Webhook 时返回 `Skipped`。
 5. 展示名使用发送者名称（清洗 `@#:\` 等禁用字符；为空或含 `discord`/`clyde` 时回退 `speaker` ID，截断到 80 字符），并按头像偏好设置 Webhook `username` / `avatar_url`。
 
 ## 4. 入站行为

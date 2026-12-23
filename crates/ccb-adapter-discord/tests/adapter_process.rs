@@ -153,6 +153,7 @@ fn request(message_id: &str, sender: &str, speaker: &str, avatar_hash: &str) -> 
         origin_room_id: RoomId::new("qq:group/9"),
         speaker: speaker.to_string(),
         content: ccb_proto::content::text_content("hello"),
+        content_sources: Vec::new(),
         origin_room_name: Some("Room".into()),
         origin_room_avatar: None,
         sender_name: Some(sender.to_string()),
@@ -255,7 +256,13 @@ fn discord_process_posts_per_message_presentation() {
                         assert_eq!(
                             value,
                             DeliverOutcome::Sent {
-                                native_ids: vec!["d-msg-1".into(), "d-attr-1".into()]
+                                parts: vec![
+                                    ccb_proto::message::DeliveryPart::whole("d-msg-1"),
+                                    ccb_proto::message::DeliveryPart::new(
+                                        "d-attr-1",
+                                        ccb_proto::content::MessagePartRef::Attribution
+                                    ),
+                                ]
                             }
                         );
                     }
@@ -263,7 +270,13 @@ fn discord_process_posts_per_message_presentation() {
                         assert_eq!(
                             value,
                             DeliverOutcome::Sent {
-                                native_ids: vec!["d-msg-2".into(), "d-attr-2".into()]
+                                parts: vec![
+                                    ccb_proto::message::DeliveryPart::whole("d-msg-2"),
+                                    ccb_proto::message::DeliveryPart::new(
+                                        "d-attr-2",
+                                        ccb_proto::content::MessagePartRef::Attribution
+                                    ),
+                                ]
                             }
                         );
                     }
@@ -390,7 +403,13 @@ fn discord_process_uses_public_avatar_url_without_fetching_blob() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["d-pub".into(), "d-attr-pub".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::whole("d-pub"),
+                ccb_proto::message::DeliveryPart::new(
+                    "d-attr-pub",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
 
@@ -536,7 +555,13 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
         } => assert_eq!(
             value,
             DeliverOutcome::Sent {
-                native_ids: vec!["d-1".into(), "d-attr-1".into()]
+                parts: vec![
+                    ccb_proto::message::DeliveryPart::whole("d-1"),
+                    ccb_proto::message::DeliveryPart::new(
+                        "d-attr-1",
+                        ccb_proto::content::MessagePartRef::Attribution
+                    ),
+                ]
             }
         ),
         other => panic!("expected deliver result, got {other:?}"),
@@ -612,7 +637,13 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
         } => assert_eq!(
             value,
             DeliverOutcome::Sent {
-                native_ids: vec!["d-2".into(), "d-attr-2".into()]
+                parts: vec![
+                    ccb_proto::message::DeliveryPart::whole("d-2"),
+                    ccb_proto::message::DeliveryPart::new(
+                        "d-attr-2",
+                        ccb_proto::content::MessagePartRef::Attribution
+                    ),
+                ]
             }
         ),
         other => panic!("expected deliver result, got {other:?}"),
@@ -759,7 +790,13 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
         assert_eq!(
             outcome,
             DeliverOutcome::Sent {
-                native_ids: vec![native_id.into(), format!("a-{request_id}")]
+                parts: vec![
+                    ccb_proto::message::DeliveryPart::whole(native_id),
+                    ccb_proto::message::DeliveryPart::new(
+                        format!("a-{request_id}"),
+                        ccb_proto::content::MessagePartRef::Attribution,
+                    ),
+                ]
             }
         );
     }
@@ -927,7 +964,13 @@ fn discord_process_downloads_images_and_uploads_multipart_attachments() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["d-img-1".into(), "d-attr-img".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::whole("d-img-1"),
+                ccb_proto::message::DeliveryPart::new(
+                    "d-attr-img",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
     writeln!(
@@ -1042,7 +1085,13 @@ fn discord_process_uploads_local_file_with_text_in_one_message() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["d-file-1".into(), "d-attr-file".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::whole("d-file-1"),
+                ccb_proto::message::DeliveryPart::new(
+                    "d-attr-file",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
     writeln!(
@@ -1152,7 +1201,13 @@ fn discord_process_falls_back_to_embed_when_image_download_fails() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["d-img-2".into(), "d-attr-fallback".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::whole("d-img-2"),
+                ccb_proto::message::DeliveryPart::new(
+                    "d-attr-fallback",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
     writeln!(

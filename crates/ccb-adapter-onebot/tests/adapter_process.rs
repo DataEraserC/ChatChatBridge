@@ -423,6 +423,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             origin_room_id: RoomId::new("qq:group/1"),
             speaker: "u1".into(),
             content: ccb_proto::content::text_content("hello group"),
+            content_sources: Vec::new(),
             origin_room_name: Some("来源群".into()),
             origin_room_avatar: None,
             sender_name: Some("小明".into()),
@@ -439,7 +440,10 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
                 result,
                 WireResult::Ok {
                     value: DeliverOutcome::Sent {
-                        native_ids: vec!["9001".into()]
+                        parts: vec![ccb_proto::message::DeliveryPart::new(
+                            "9001",
+                            ccb_proto::content::MessagePartRef::Body { segments: vec![0] },
+                        )]
                     }
                 }
             );
@@ -663,6 +667,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                 "segments": [{"type": "text", "text": "ordinary"}]
             }),
             origin_room_name: None,
+            content_sources: Vec::new(),
             origin_room_avatar: None,
             sender_name: None,
             sender_avatar: None,
@@ -701,6 +706,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                 ]
             }),
             origin_room_name: None,
+            content_sources: Vec::new(),
             origin_room_avatar: None,
             sender_name: None,
             sender_avatar: None,
@@ -715,7 +721,12 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                 result,
                 WireResult::Ok {
                     value: DeliverOutcome::Sent {
-                        native_ids: vec!["9002".into()]
+                        parts: vec![ccb_proto::message::DeliveryPart::new(
+                            "9002",
+                            ccb_proto::content::MessagePartRef::Body {
+                                segments: vec![0, 1]
+                            },
+                        )]
                     }
                 }
             );
@@ -901,6 +912,7 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
                 origin_room_id: RoomId::new("qq:group/9"),
                 speaker: "u1".into(),
                 content: ccb_proto::content::text_content(format!("hello {room_id}")),
+                content_sources: Vec::new(),
                 origin_room_name: None,
                 origin_room_avatar: None,
                 sender_name: None,
@@ -986,6 +998,7 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
             origin_room_id: RoomId::new("qq:group/9"),
             speaker: "u1".into(),
             content: ccb_proto::content::text_content("hello reload"),
+            content_sources: Vec::new(),
             origin_room_name: None,
             origin_room_avatar: None,
             sender_name: None,

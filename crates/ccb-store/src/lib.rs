@@ -484,7 +484,8 @@ fn insert_delivery_native_ids_tx(
     tx: &rusqlite::Transaction<'_>,
     delivery: &Delivery,
 ) -> Result<(), StoreError> {
-    for native_id in &delivery.native_ids {
+    for part in &delivery.parts {
+        let native_id = &part.native_id;
         tx.execute(
             "INSERT INTO delivery_native_ids(target_room_id, native_id, message_id)
              VALUES (?1, ?2, ?3)",

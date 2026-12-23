@@ -47,13 +47,13 @@ sequenceDiagram
     A->>B: session/prompt
     B->>G: MCP ccb:send
     G->>P: deliver(DeliverRequest)
-    P-->>G: Sent(native_ids)
+    P-->>G: Sent(parts)
 ```
 
 1. 适配器将平台事件标准化为 `InboundEnvelope`（`room_id`、`sender_id`、`native_message_id`、`content`、可选 `reply_to_native_ids` 数组、`origin_bridge_id`、`sender_profile`），通过 `ingest` 发给网关。
 2. 网关去重并保存消息与投影，返回 `Accepted` / `Duplicate` / `IgnoredEcho`（适配器回显桥自己的投递应得到 `IgnoredEcho`）。
 3. 网关按 MergedRoom 广播生成 outbox `DeliverRequest`，通过 `deliver` 发给目标适配器。
-4. 适配器渲染规范内容并返回 `DeliverOutcome`：`Sent { native_ids }`、`Failed { error, retryable }`、`Unknown { error? }` 或 `Skipped { reason }`。一次投递拆成归属/正文/附件等多条平台消息时也统一通过 `Sent { native_ids }` 返回全部 ID，第一项为主消息 ID；`Delivery.native_ids` 数组持久化全部原生消息 ID，任一 ID 都能反查回 canonical 消息并参与撤回。
+4. 适配器渲染规范内容并返回 `DeliverOutcome`：`Sent { parts }`、`Failed { error, retryable }`、`Unknown { error? }` 或 `Skipped { reason }`。`parts` 每项是 `DeliveryPart { native_id, part? }`，第一项为主消息；`part` 表示该平台原生消息承载 canonical 消息的哪个语义部分（`attribution`、`body{segments}`、`file{segment}`；空表示整条 canonical 消息）。网关写入 `Delivery.parts`，任一原生消息都能反查回 canonical 消息、保留其被引用时的语义部分，并在撤回时逐个尝试撤回。
 5. 适配器可异步发送 `delivery_update` 纠正已回 `Sent` 的后台失败或跳过状态；网关校验目标房间归属后更新终态，不自动重试。
 6. 确认/重试语义：桥级 at-most-once；`unknown` 不自动重试，仅可通过内置工具 `ccb:retry_delivery`（参数 `message_id` + `target_room_id`）显式重新入队为 `pending`；`skipped` 是终态，对 `retry_delivery` 返回冲突。
 
@@ -73,8 +73,8 @@ sequenceDiagram
 
 - 唯一规范形态为 `{"text": "<纯文本摘要>", "segments": [...]}`：纯字符串、仅有 `text` 的对象、仅有 `segments` 的对象都不再接受。纯文本消息也包含一个 `text` 段；`text` 是由全部 `text` 段按顺序拼接得到的纯文本摘要，供查询与纯文本消费者使用，图片/文件等非文本段不进入 `text`。
 - 顶层对象只接受 `text` / `segments`，未知顶层字段（例如旧误用的 `files`）解析失败；`ccb:send` 在调用时校验内容。
-- 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`，可选 `sender`/`text` 展示摘要）、`image`（`url` + 可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一 + 可选 `name`/`mime`/`size`）、`card`（通用非交互式信息卡片，`title`/可选 `subtitle`/`footer`/`sections`）、`opaque`（`platform` + `payload`）。
-- 跨平台引用解析完全由 core 负责：入站适配器只通过 `InboundEnvelope.reply_to_native_ids` 上报本平台原生消息 ID（数组，按引用顺序，core 入站时 trim/去重）。core 在当前房间入站消息或历史投递中逐个解析为 canonical `MessageId`，剥离来源内容中不可信的 quote 占位，再把 canonical `quote` 段按顺序写入 `Message.content.segments`；无法解析的来源平台 ID 直接丢弃。Agent/插件生成消息时直接在 `content.segments` 写 canonical `quote` 段，只保留确实存在于消息库的目标。投递时 core 按目标房间把每个 canonical `quote` 改写为目标平台原生 ID（保持顺序并附中性 `sender`/`text` 摘要），无法解析的引用移除，绝不把来源平台 ID 或 canonical ID 透传；平台词法层的组合/拆条由适配器负责。每次 `DeliverRequest` 仍独立携带 `reply_targets`（canonical `message_id`、原发送者 `speaker`、可选展示名与摘要），供需要识别“回复了原发送者”的消费者使用（例如 ACP 适配器回复唤醒）；它与 `quote` 展示段解耦，即使目标房间没有平台原生消息 ID，`reply_targets` 仍完整保留。
+- 规范段：`text`、`at`（`target`/`all`）、`quote`（`message_id`，可选 `sender`/`text` 展示摘要；canonical 入站引用另可带 `part` 记录被引用投递分块的语义部分）、`image`（`url` + 可选 `name`/`mime`/`width`/`height`/`size`）、`file`（`url` 与 `path` 二选一 + 可选 `name`/`mime`/`size`）、`card`（通用非交互式信息卡片，`title`/可选 `subtitle`/`footer`/`sections`）、`opaque`（`platform` + `payload`）。
+- 跨平台引用解析完全由 core 负责：入站适配器只通过 `InboundEnvelope.reply_to_native_ids` 上报本平台原生消息 ID（数组，按引用顺序，core 入站时 trim/去重）。core 在当前房间入站消息或历史投递中逐个解析为 canonical `MessageId`，剥离来源内容中不可信的 quote 占位，再把 canonical `quote` 段按顺序写入 `Message.content.segments`；解析投递分块时同步保留 `DeliveryPart.part`，并按 `(message_id, part)` 去重，无法解析的来源平台 ID 直接丢弃。投递时 core 按目标房间把每个 canonical `quote` 改写为目标平台原生 ID：优先匹配目标房间语义完全相同的分块，其次匹配覆盖该语义的最小分块（如整条单消息平台），仍不存在则回退主分块；保持顺序并附基于源 `quote.part` 生成的中性 `sender`/`text` 摘要，无法解析的引用移除，绝不把来源平台 ID 或 canonical ID 透传；`DeliverRequest.content_sources` 给出目标 segments 到原 canonical segments 下标的平行映射，供适配器拆条时上报语义归属。平台词法层的组合/拆条由适配器负责。每次 `DeliverRequest` 仍独立携带 `reply_targets`（canonical `message_id`、原发送者 `speaker`、可选展示名与摘要），供需要识别“回复了原发送者”的消费者使用（例如 ACP 适配器回复唤醒）；它与 `quote` 展示段解耦，即使目标房间没有平台原生消息 ID，`reply_targets` 仍完整保留。
 - 文件契约：`file.url` 必须是 http(s)；`file.path` 必须是适配器本机可读的绝对路径；消费适配器必须自行读取/下载并上传为附件，不能把路径当文本发送。
 - 图片契约：`image.url` 是投递时任意 CCB 适配器可直接 GET 的 http(s) 地址（可用来源平台短期签名 URL）。消费适配器自己下载再上传，不假设目标服务器能抓取来源 URL；平台私有引用（如 QQ `base64://`）保留为 `opaque` 占位。
 - 未知段必须降级为文本占位（如 `[未知消息段: video]`），不能让整条投递失败；`opaque` 只在来源平台适配器还原，其他适配器降级为占位（如 `[qq 消息段: face]`）。
@@ -84,8 +84,8 @@ sequenceDiagram
 
 | 适配器 | 入站 | 出站 |
 | --- | --- | --- |
-| OneBot | `text`/`at`/多个 `reply` 只按顺序去重上报到 `reply_to_native_ids`（不把来源 quote 留进 canonical content）/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文按 `reply` 分组拆成多条消息（遇到 `reply` 开启新组，初始文字在首个 `reply` 前独立成组，如 `{文字, 引用, 文字, 引用, 引用, 文字}` → `文字` / `{引用 文字}` / `{引用}` / `{引用 文字}`），每个 `quote` 映射为 OneBot `reply` 段；`file` 随后逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位 |
-| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件；`message_reference/message_id` 上报为 `reply_to_native_ids` 单元素数组（平台单条消息仅有一个原生回复目标） | 独立归属 spoiler 消息；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个）；每个 `quote` 在正文中渲染为引用块（`> 发送者: 摘要`）；Discord 原生消息本身支持 `message_reference` 回复，但官方适配器出站走 Webhook Execute，该接口不支持该字段，因此当前用引用块；未来若切换到支持原生回复的发送通路，可直接复用已解析的 `quote.message_id`；图片失败回落 embeds，文件失败回落链接/占位 |
+| OneBot | `text`/`at`/多个 `reply` 只按顺序去重上报到 `reply_to_native_ids`（不把来源 quote 留进 canonical content）/`image`（仅 http(s) URL，否则 opaque）；`file`（仅 http(s) URL，否则 opaque(qq)）；其它段 opaque(qq) | 独立归属文本；正文按 `reply` 分组拆成多条消息（遇到 `reply` 开启新组，初始文字在首个 `reply` 前独立成组，如 `{文字, 引用, 文字, 引用, 引用, 文字}` → `文字` / `{引用 文字}` / `{引用}` / `{引用 文字}`），每个 `quote` 映射为 OneBot `reply` 段；`file` 随后逐个 `upload_group_file`/`upload_private_file`（本地路径经文件中继转 URL，http(s) 原样透传）；`opaque(qq)` 还原，其他 opaque/未知段降级为文本占位。`Sent.parts` 中归属消息标记 `attribution`，每个正文/引用组按其 `content_sources` 上报 `body{segments}`，每个上传成功的文件上报 `file{segment}`；合并转发视为整条 canonical 消息（`part=null`）。 |
+| Discord | 文本 + `attachments`：图片 → `image`，非图片附件 → `file`（仅 http(s) URL）；忽略无有效 URL 附件；`message_reference/message_id` 上报为 `reply_to_native_ids` 单元素数组（平台单条消息仅有一个原生回复目标） | 独立归属 spoiler 消息（`Sent.parts` 标记 `attribution`）；正文与附件合并为单条 multipart（合计 ≤ 24 MiB、单文件 ≤ 8 MiB，最多 10 个；`Sent.parts` 中 `part=null` 表示整条 canonical 消息）；每个 `quote` 在正文中渲染为引用块（`> 发送者: 摘要`）；Discord 原生消息本身支持 `message_reference` 回复，但官方适配器出站走 Webhook Execute，该接口不支持该字段，因此当前用引用块；未来若切换到支持原生回复的发送通路，可直接复用已解析的 `quote.message_id`；图片失败回落 embeds，文件失败回落链接/占位 |
 | ACP Agent | — | `render_text` 作为 prompt 正文；图片 `[图片: url]`；文件 `[文件: 名称 来源]` |
 
 ## 5. 头像与房间资料

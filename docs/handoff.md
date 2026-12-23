@@ -1,6 +1,6 @@
 # CCB 交接文档
 
-更新：2026-12-22
+更新：2026-12-24
 
 ## 1. 当前仓库状态
 
@@ -59,7 +59,7 @@
 
 - 当前项目**不由 Nix 构建/打包**：`~/nix-config` 只生成 systemd 用户服务，运行本地 `target/release` 二进制。
 - nix-config 仓库 `/home/nixos/nix-config`（分支 `replay/upstream-2026-11-22`）已提交 `69d9f0b8 feat(ccb): 新增 CCB 本地仓库开机自启服务`；模块 `modules/nixos/base/downstream/ai/ccb/default.nix`，`hosts/idols-ai/downstream.nix` 启用，`preservation-downstream.nix` 已同步到 3 个 host；`just build-host ai-gnome-wayland` 已通过，用户已执行 `just gnome-wayland`。
-- systemd 用户服务：`ccb-gateway.service`，`wantedBy = default.target`（用户 linger 已启用），当前 `active (running)`；最新 release 已于 2026-12-22 05:05:00 重启生效（包含连接级文件中继），Discord Gateway 已就绪。`qq-main` 在 `adapter_connections.settings.file_relay_base = "http://host.containers.internal:3131"` 启用中继；OneBot 适配器仅以进程级共享服务端参数 `--file-relay-listen 0.0.0.0:3131 --file-relay-dir /home/nixos/.local/state/ccb/relay` 启动（无 `--file-relay-base`），文件服务按需监听 `0.0.0.0:3131`，`runtime_config(key='gateway')` 已同步上述连接级配置。
+- systemd 用户服务：`ccb-gateway.service`，`wantedBy = default.target`（用户 linger 已启用），当前 `active (running)`；最新 release 已于 2026-12-24 02:20:52 重启生效（包含 `Delivery.parts` 引用语义、适配器线协议 v8 与连接级文件中继）；生产 `deliveries` 表 4266 行已迁移为 `parts` 并全量反序列化校验，迁移前备份为 `~/.local/state/ccb/ccb.sqlite3.bak-before-delivery-parts-20261224`，Discord Gateway 已就绪。`qq-main` 在 `adapter_connections.settings.file_relay_base = "http://host.containers.internal:3131"` 启用中继；OneBot 适配器仅以进程级共享服务端参数 `--file-relay-listen 0.0.0.0:3131 --file-relay-dir /home/nixos/.local/state/ccb/relay` 启动（无 `--file-relay-base`），文件服务按需监听 `0.0.0.0:3131`，`runtime_config(key='gateway')` 已同步上述连接级配置。
   - 两个豆包 ACP 连接（`doubao-prod-main`、`doubao-test-main`）的 `argv` 均追加 `--model person-deepseek-v4-1-flash-261017`；因 `session/load` 会恢复会话原模型，两个 `session_db_path` 的 `acp_agent_sessions.config_options` 也持久化为 `{"model":"person-deepseek-v4-1-flash-261017"}`。已验证 `doubao-test` 触发后日志出现 `acp session config model=person-deepseek-v4-1-flash-261017`，`doubao-prod` 下次 `session/load` 时应用同一配置。
   - 非登录 shell 查询需：`XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user status ccb-gateway`
   - 日志：`journalctl --user -u ccb-gateway`。
@@ -82,6 +82,7 @@
 - **真实 QQ 群触发与容器文件投递已验证（2026-12-22 04:40）**：从 SnowLuma 账号 `100000000002` 的 OneBot HTTP（端口 `53020`）以群 `200000000001` 发送触发消息（`message_id=40000001`），网关入站 `qq:group/200000000001`、ACP 加载会话 `00000000-0000-4000-8000-000000000001`，豆包 `ccb:send` 生成 `bridge-prod-msg-67`（文字 + `file.path=/tmp/ccb_e2e_test.txt`），5 个目标房间全部 `sent`：QQ 群 `200000000001` 独立归属消息 `40000003`、正文 `-40000004`、文件消息 `-40000005`（`get_msg` 读回 `file=ccb_e2e_test.txt`、83 字节）；QQ 另外三个房间与 Discord 均收到文件（Discord 消息 `900000000000000015` 附件 83 字节 `text/plain`）。
 - 文件中继真实网络已单独验证（2026-12-22 04:40）：SnowLuma 容器通过 `http://host.containers.internal:3131/f/<token>/...` 下载宿主文件并成功执行 `upload_group_file`（日志 `staged http source ccb_e2e_test.txt (83 bytes)`、`highway upload done`），证明容器到宿主 `3131` 端口可达。
 - **连接级文件中继迁移已验证（2026-12-22 05:05）**：生产 `qq-main` 连接配置 `file_relay_base`、适配器 args 移除 `--file-relay-base` 后重启，文件中继按需监听 `0.0.0.0:3131`；再次从 `100000000002` 触发群 `200000000001`（触发消息 `40000002`），`bridge-prod-msg-79` 五个目标房间全部 `sent`；SnowLuma 日志显示 `200000000002`、`200000000001` 群文件及 `100000000002`、`100000000001` 私聊文件共 4 次上传均从 `http://host.containers.internal:3131/f/...` 拉取（`staged http source ccb_e2e_test.txt (83 bytes)`）。
+- **跨平台拆分投递引用语义（2026-12-24）**：全工作区 `cargo test --offline --workspace` 全绿，release 构建并重启 `ccb-gateway` 成功；Adapters 均以 v8 连接，OneBot 已连接 SnowLuma WS。核心验收 `cross_room_quote_preserves_delivery_part_semantics` 覆盖拆分正文第三段跨 QQ 房间引用、文件块、独立归属与 Discord 单消息整条引用及预览。
 - 说明：本次真实 QQ 测试在 04:39 重启后立即触发，未单独等待 10 分钟空闲窗口；ACP 断开自动重连逻辑由代码与测试覆盖，如需复现真实空闲断线可在下次空闲后触发并查 `ccb-adapter-agent-acp` 日志。
 ## 5. 下一步建议
 

@@ -18,7 +18,7 @@ impl OutboundPort for FakeAdapter {
     fn deliver(&self, request: DeliverRequest) -> Result<DeliverOutcome, PortError> {
         self.sent.borrow_mut().push(request);
         Ok(DeliverOutcome::Sent {
-            native_ids: vec!["native-1".into()],
+            parts: ccb_proto::message::whole_parts(vec!["native-1".into()]),
         })
     }
 }
@@ -93,13 +93,13 @@ fn deliver_outcome_distinguishes_sent_failed_unknown() {
     assert_eq!(
         serde_json::from_value::<DeliverOutcome>(
             serde_json::to_value(DeliverOutcome::Sent {
-                native_ids: vec!["n1".into()]
+                parts: ccb_proto::message::whole_parts(vec!["n1".into()])
             })
             .unwrap()
         )
         .unwrap(),
         DeliverOutcome::Sent {
-            native_ids: vec!["n1".into()]
+            parts: ccb_proto::message::whole_parts(vec!["n1".into()])
         }
     );
     assert_eq!(
@@ -183,6 +183,7 @@ fn ports_are_usable_by_fake_implementations() {
         origin_room_id: RoomId::new("qq:1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("hello"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -193,7 +194,7 @@ fn ports_are_usable_by_fake_implementations() {
     assert_eq!(
         adapter.push(req.clone()).unwrap(),
         DeliverOutcome::Sent {
-            native_ids: vec!["native-1".into()]
+            parts: ccb_proto::message::whole_parts(vec!["native-1".into()])
         }
     );
     assert_eq!(adapter.sent.borrow().as_slice(), &[req]);

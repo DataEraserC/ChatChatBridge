@@ -1262,9 +1262,10 @@ impl Gateway {
                                 }
                             };
                             let sent_native_id = match &outcome {
-                                DeliverOutcome::Sent { native_ids } if native_ids.len() == 1 => {
-                                    native_ids.first().cloned()
-                                }
+                                DeliverOutcome::Sent { parts } if parts.len() == 1 => parts
+                                    .first()
+                                    .map(|part| part.native_id.trim().to_string())
+                                    .filter(|id| !id.is_empty()),
                                 _ => None,
                             };
                             if let Some(native_id) = sent_native_id {
@@ -2598,8 +2599,8 @@ impl Gateway {
                 if &delivery.message_id != message_id || delivery.status != DeliveryStatus::Sent {
                     continue;
                 }
-                for native_id in &delivery.native_ids {
-                    let native_id = native_id.clone();
+                for part in &delivery.parts {
+                    let native_id = part.native_id.clone();
                     if message.removals.iter().any(|removal| {
                         removal.room_id == delivery.target_room_id
                             && removal.native_message_id == native_id

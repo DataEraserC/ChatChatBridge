@@ -1,6 +1,7 @@
 use crate::action::Action;
 use crate::error::ErrorCode;
 use crate::ids::{ActionId, MergedRoomId, MessageId, RoomId, SenderId};
+use crate::message::DeliveryPart;
 use crate::profile::{AvatarRepresentation, AvatarSet, SenderProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,6 +66,10 @@ pub struct DeliverRequest {
     pub origin_room_id: RoomId,
     pub speaker: String,
     pub content: Value,
+    /// 与 `content.segments` 平行的原始 canonical segment 下标映射。
+    /// `None` 表示该段由 core 合成（例如引用被丢弃后回落的文本），不对应原 canonical 段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_sources: Vec<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_room_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,9 +124,9 @@ pub fn attribution_text(request: &DeliverRequest) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeliverOutcome {
-    /// 一次投递产生的全部平台原生消息 ID；第一项为主消息 ID。
+    /// 一次投递产生的平台原生消息及各自承载的 canonical 语义部分；第一项为主消息。
     Sent {
-        native_ids: Vec<String>,
+        parts: Vec<DeliveryPart>,
     },
     Failed {
         error: String,
@@ -140,6 +145,16 @@ pub enum DeliverOutcome {
 pub enum ActionAck {
     Accepted { action_id: ActionId },
     Rejected { action_id: ActionId, reason: String },
+}
+
+/// 为当前 canonical 内容的每个 segment 生成恒等来源映射（尚未经过目标房间改写时）。
+pub fn identity_content_sources(content: &Value) -> Vec<Option<u32>> {
+    let count = content
+        .get("segments")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    (0..count as u32).map(Some).collect()
 }
 
 /// 适配器接收核心投递的端口（平台适配器实现 `OutboundPort`）。

@@ -38,6 +38,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// 平台投递分块对应的 canonical 消息语义部分。
+///
+/// - `Attribution`：独立来源归属消息；
+/// - `Body { segments }`：承载 canonical `content.segments` 中这些下标的内容；
+/// - `File { segment }`：承载 canonical `content.segments` 中该下标的文件段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessagePartRef {
+    Attribution,
+    Body { segments: Vec<u32> },
+    File { segment: u32 },
+}
+
 /// 规范 `image` 段的媒体描述。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageSegment {
@@ -261,6 +274,78 @@ pub fn quote_preview_with_truncated(content: &Value) -> (String, bool) {
     (out, truncated)
 }
 
+/// 按 canonical 语义 part 生成引用预览；`None` 表示整条消息。
+pub fn quote_preview_for_part_with_truncated(
+    content: &Value,
+    part: Option<&MessagePartRef>,
+) -> (String, bool) {
+    let Some(part) = part else {
+        return quote_preview_with_truncated(content);
+    };
+    let text = match part {
+        MessagePartRef::Attribution => "来源归属".to_string(),
+        MessagePartRef::Body { segments } => match parse_content(content) {
+            Ok(parsed) => {
+                let mut text = String::new();
+                for index in segments {
+                    if let Some(segment) = parsed.segments.get(*index as usize) {
+                        if !matches!(segment, ContentSegment::Quote { .. }) {
+                            text.push_str(&segment.placeholder_text());
+                        }
+                    }
+                }
+                if text.trim().is_empty() {
+                    "引用消息".to_string()
+                } else {
+                    text
+                }
+            }
+            Err(_) => render_text(content),
+        },
+        MessagePartRef::File { segment } => match parse_content(content) {
+            Ok(parsed) => parsed
+                .segments
+                .get(*segment as usize)
+                .map(ContentSegment::placeholder_text)
+                .unwrap_or_else(|| "文件".to_string()),
+            Err(_) => "文件".to_string(),
+        },
+    };
+    let trimmed = text.trim();
+    let truncated = trimmed.chars().count() > QUOTE_PREVIEW_LIMIT;
+    let mut out: String = trimmed.chars().take(QUOTE_PREVIEW_LIMIT).collect();
+    if truncated {
+        out.push('…');
+    }
+    (out, truncated)
+}
+
+/// 提取 canonical 内容中所有 `quote` 段的 (message_id, part)（按顺序去重）。
+pub fn quote_refs(content: &Value) -> Vec<(String, Option<MessagePartRef>)> {
+    let mut refs: Vec<(String, Option<MessagePartRef>)> = Vec::new();
+    let Some(segments) = content.get("segments").and_then(Value::as_array) else {
+        return refs;
+    };
+    for segment in segments {
+        if segment.get("type").and_then(Value::as_str) != Some("quote") {
+            continue;
+        }
+        let Some(message_id) = segment
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let item = (message_id.to_string(), quote_part(segment));
+        if !refs.contains(&item) {
+            refs.push(item);
+        }
+    }
+    refs
+}
+
 /// 校验媒体取回地址：必须是 http(s) URL。
 pub fn validate_media_url(url: &str) -> Result<(), String> {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -298,6 +383,14 @@ fn text_summary_from_segments(segments: &[Value]) -> String {
         }
     }
     text
+}
+
+/// 解析 `quote` 段上可选的 canonical 语义 part 元数据；格式非法时返回 None。
+pub fn quote_part(segment: &Value) -> Option<MessagePartRef> {
+    segment
+        .get("part")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
 /// 提取 canonical 内容中所有 `quote` 段引用的 canonical `MessageId`（按顺序去重）。
@@ -409,6 +502,10 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
             };
+            if let Some(part) = object.get("part") {
+                let _: MessagePartRef = serde_json::from_value(part.clone())
+                    .map_err(|error| format!("invalid quote.part: {error}"))?;
+            }
             ContentSegment::Quote {
                 message_id: string_field("message_id"),
                 sender: optional_field("sender"),

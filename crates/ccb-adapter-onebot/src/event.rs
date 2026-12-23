@@ -286,7 +286,11 @@ fn unescape_cq(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedOneBotContent {
     pub segments: Vec<Value>,
+    /// 与 `segments` 平行：该 OneBot 段来自 canonical `content.segments` 的下标。
+    pub segment_sources: Vec<Option<u32>>,
     pub files: Vec<ccb_proto::content::FileSegment>,
+    /// 与 `files` 平行：该文件来自 canonical `content.segments` 的下标。
+    pub file_sources: Vec<Option<u32>>,
     pub has_card: bool,
 }
 
@@ -311,11 +315,17 @@ pub fn content_to_onebot_with_card_mode(
     use ccb_proto::content::ContentSegment;
     let parsed = ccb_proto::content::parse_content(content)?;
     let mut segments = Vec::new();
+    let mut segment_sources = Vec::new();
     let mut files = Vec::new();
+    let mut file_sources = Vec::new();
     let mut has_card = false;
-    for segment in &parsed.segments {
+    for (index, segment) in parsed.segments.iter().enumerate() {
+        let source = Some(index as u32);
         match segment {
-            ContentSegment::File(file) => files.push(file.clone()),
+            ContentSegment::File(file) => {
+                files.push(file.clone());
+                file_sources.push(source);
+            }
             ContentSegment::Card(card) => {
                 has_card = true;
                 let mut rendered = false;
@@ -342,13 +352,19 @@ pub fn content_to_onebot_with_card_mode(
                         "data": {"text": card.plain_text()}
                     }));
                 }
+                segment_sources.push(source);
             }
-            other => segments.push(segment_to_onebot(other)),
+            other => {
+                segments.push(segment_to_onebot(other));
+                segment_sources.push(source);
+            }
         }
     }
     Ok(ParsedOneBotContent {
         segments,
+        segment_sources,
         files,
+        file_sources,
         has_card,
     })
 }

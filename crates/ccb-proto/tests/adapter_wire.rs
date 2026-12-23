@@ -91,6 +91,7 @@ fn adapter_wire_messages_round_trip() {
             origin_room_id: RoomId::new("fixture:room/1"),
             speaker: "u1".into(),
             content: ccb_proto::content::text_content("hi"),
+            content_sources: Vec::new(),
             origin_room_name: Some("Room".into()),
             origin_room_avatar: Some(AvatarSet::new(vec![
                 AvatarRepresentation::PublicUrl {
@@ -113,7 +114,7 @@ fn adapter_wire_messages_round_trip() {
         request_id: 2,
         result: WireResult::Ok {
             value: DeliverOutcome::Sent {
-                native_ids: vec!["out-1".into()],
+                parts: ccb_proto::message::whole_parts(vec!["out-1".into()]),
             },
         },
     };

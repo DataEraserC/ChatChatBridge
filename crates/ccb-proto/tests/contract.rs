@@ -94,7 +94,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         message_id: msg.id.clone(),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -107,6 +107,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         origin_room_id: msg.origin_room_id,
         speaker: msg.speaker,
         content: msg.content.clone(),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -163,13 +164,13 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: None,
         skip_reason: None,
     };
     let mut retried = base.clone();
     retried.status = DeliveryStatus::Sent;
-    retried.native_ids = vec!["native-9".into()];
+    retried.parts = ccb_proto::message::whole_parts(vec!["native-9".into()]);
     retried.error = Some("transient".into());
     assert_eq!(base.key(), retried.key());
     assert_eq!(
@@ -190,25 +191,31 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
 }
 
 #[test]
-fn delivery_roundtrips_native_ids_and_rejects_legacy_fields() {
+fn delivery_roundtrips_parts_and_rejects_legacy_fields() {
     let delivery = Delivery {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Sent,
-        native_ids: vec!["part-1".into(), "part-2".into()],
+        parts: ccb_proto::message::whole_parts(vec!["part-1".into(), "part-2".into()]),
         error: None,
         skip_reason: None,
     };
     let value = serde_json::to_value(&delivery).unwrap();
     assert_eq!(value["status"], "sent");
-    assert_eq!(value["native_ids"], json!(["part-1", "part-2"]));
+    assert_eq!(
+        value["parts"],
+        json!([
+            {"native_id": "part-1"},
+            {"native_id": "part-2"}
+        ])
+    );
     assert_eq!(serde_json::from_value::<Delivery>(value).unwrap(), delivery);
 
     let skipped = Delivery {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Skipped,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: None,
         skip_reason: Some("only @all is broadcast".into()),
     };
@@ -448,7 +455,7 @@ fn all_contract_types_round_trip() {
         message_id: message.id.clone(),
         target_room_id: RoomId::new("discord:1"),
         status: DeliveryStatus::Unknown,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: Some("ack lost".into()),
         skip_reason: None,
     };

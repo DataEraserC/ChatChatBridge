@@ -91,8 +91,8 @@ settings = {
 
 - 先发一条独立的来源归属文本消息（`[房间名(room_id)/发送者名(sender_id)]...`）；归属发送失败时不再发正文/附件。
 - OneBot 不支持文字与文件混发：正文/提及/引用按 `reply` 分组拆成多条消息（遇到 `quote` 开启新组，初始文字在第一个 `quote` 前独立成组，例如 `{文字, 引用, 文字, 引用, 引用, 文字}` → `文字` / `{引用 文字}` / `{引用}` / `{引用 文字}`），每个 `quote` 映射为对应消息里的 OneBot `reply` 段；`file` 段随后逐个通过 `upload_group_file` / `upload_private_file` 上传为文件消息。
-- 一次投递产生多条平台消息时返回 `Sent { native_ids }`：正文消息（或纯归属消息）为主 ID，归属消息及平台返回了消息 ID 的附件消息按发送顺序一起保存在 `Delivery.native_ids` 数组中。Discord 的一条消息可同时承载文字、图片和文件，所以其 `native_ids` 通常只有正文和归属两项；QQ 不能混发文件，同一条内容通常会拆成正文/图片消息、文件消息、文件消息等多条，因此 `native_ids` 会有对应多项。撤回时逐个尝试 `delete_msg`，不按消息年龄预先跳过；平台不允许或返回无 ID 时记录失败/跳过，不误标为已撤回。
-- 入站消息含一个或多个 `reply` 段时，目标原生 ID 按出现顺序放入 `reply_to_native_ids` 数组（core 会 trim 并去重），不把来源 `quote` 留在 canonical content；网关解析为 canonical `quote` 段，跨平台投递时再按目标房间解析成原生引用。
+- 一次投递产生多条平台消息时返回 `Sent { parts }`：正文消息（或纯归属消息）为主消息；归属消息标记 `part=attribution`，每个正文/引用组根据 `content_sources` 标记 `part=body{segments}`（原 canonical 段下标），每个上传成功的文件标记 `part=file{segment}`；合并转发视为整条 canonical 消息（`part=null`）。这些项保存在 `Delivery.parts` 中。撤回时逐个尝试 `delete_msg`，不按消息年龄预先跳过；平台不允许或返回无 ID 时记录失败/跳过，不误标为已撤回。
+- 入站消息含一个或多个 `reply` 段时，目标原生 ID 按出现顺序放入 `reply_to_native_ids` 数组（core 会 trim 并按 canonical 目标与语义 part 去重），不把来源 `quote` 留在 canonical content；若回复的是拆分投递的某一分块，网关会把 `DeliveryPart.part` 写入 canonical `quote.part`。跨平台投递时 core 优先选择目标房间对应语义分块的原生 ID，再交给本适配器生成 `reply` 段。
 - 在 Discord/其他平台回复由 QQ 广播过去的消息，会以“独立来源归属消息 + 带引用回复的正文消息”回到 QQ；QQ 原生回复段由 core 解析成目标 QQ 消息 ID。无法解析到目标消息时不会发送指向不存在消息的 `reply` 段；多个引用目标只保留能解析的部分。
 - 所有文件在发送任何动作前先准备：本地路径校验可读并复制进中继，http(s) URL 原样透传；任一文件准备失败则整次投递失败且不发送已准备的消息，不会只发文字却报告成功。
 - 未知内容段降级为文本占位；`opaque(qq)` 可还原为 OneBot 原始段。

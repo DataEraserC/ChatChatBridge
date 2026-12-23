@@ -14,9 +14,10 @@ use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     RecallOutcome, WireResult,
 };
+use ccb_proto::content::MessagePartRef;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
-use ccb_proto::message::MessageRemovalKind;
+use ccb_proto::message::{DeliveryPart, MessageRemovalKind};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, PortError};
 use ccb_proto::profile::{AvatarData, AvatarInput, AvatarRepresentation, AvatarSet, SenderProfile};
 use ccb_proto::room::Room;
@@ -1587,7 +1588,7 @@ fn deliver_ephemeral(
         "allowed_mentions": {"parse": []}
     });
     match post_webhook(agent, &with_wait_param(webhook_url), &payload, &[]) {
-        Ok(id) => Ok(deliver_outcome_with_ids(vec![id])),
+        Ok(id) => Ok(deliver_outcome_with_parts(vec![DeliveryPart::whole(id)])),
         Err(outcome) => Ok(outcome),
     }
 }
@@ -1695,12 +1696,18 @@ fn deliver(
         || !prepared.attachments.is_empty()
         || !prepared.embed_urls.is_empty();
     if !has_body {
-        return Ok(deliver_outcome_with_ids(vec![attribution_id]));
+        return Ok(deliver_outcome_with_parts(vec![DeliveryPart::new(
+            attribution_id,
+            MessagePartRef::Attribution,
+        )]));
     }
     // 2) 正文消息独立承载文字与附件；Discord 支持文字+附件混发，合成一条请求。
     // 返回 [主正文, 归属] 两条原生消息 ID，供撤回时一并处理。
     match post_webhook(agent, &url, &body, &prepared.attachments) {
-        Ok(id) => Ok(deliver_outcome_with_ids(vec![id, attribution_id])),
+        Ok(id) => Ok(deliver_outcome_with_parts(vec![
+            DeliveryPart::whole(id),
+            DeliveryPart::new(attribution_id, MessagePartRef::Attribution),
+        ])),
         Err(DeliverOutcome::Failed { error, .. }) if !rendered.card_fallback_text.is_empty() => {
             eprintln!(
                 "ccb-adapter-discord: card image delivery failed, falling back to text: {error}"
@@ -1718,7 +1725,10 @@ fn deliver(
                 &[],
             );
             match post_webhook(agent, &url, &fallback_body, &[]) {
-                Ok(id) => Ok(deliver_outcome_with_ids(vec![id, attribution_id])),
+                Ok(id) => Ok(deliver_outcome_with_parts(vec![
+                    DeliveryPart::whole(id),
+                    DeliveryPart::new(attribution_id, MessagePartRef::Attribution),
+                ])),
                 Err(fallback_outcome) => Ok(fallback_outcome),
             }
         }
@@ -1726,17 +1736,23 @@ fn deliver(
     }
 }
 
-fn deliver_outcome_with_ids(native_ids: Vec<String>) -> DeliverOutcome {
-    let mut deduped = Vec::new();
-    for native_id in native_ids {
-        let trimmed = native_id.trim();
-        if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
-            deduped.push(trimmed.to_string());
+fn deliver_outcome_with_parts(parts: Vec<DeliveryPart>) -> DeliverOutcome {
+    let mut deduped: Vec<DeliveryPart> = Vec::new();
+    for part in parts {
+        let native_id = part.native_id.trim();
+        if native_id.is_empty()
+            || deduped
+                .iter()
+                .any(|existing| existing.native_id == native_id)
+        {
+            continue;
         }
+        deduped.push(DeliveryPart {
+            native_id: native_id.to_string(),
+            part: part.part,
+        });
     }
-    DeliverOutcome::Sent {
-        native_ids: deduped,
-    }
+    DeliverOutcome::Sent { parts: deduped }
 }
 
 fn post_webhook(
@@ -1844,6 +1860,7 @@ mod tests {
             origin_room_id: RoomId::new("qq:group/100"),
             speaker: speaker.to_string(),
             content: ccb_proto::content::text_content("hello"),
+            content_sources: Vec::new(),
             origin_room_name: Some("Room A".into()),
             origin_room_avatar: None,
             sender_name: sender_name.map(str::to_string),

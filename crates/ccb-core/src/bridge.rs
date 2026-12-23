@@ -3,12 +3,14 @@ use crate::error::CoreError;
 use crate::profile::{decode_avatar, normalize_name, normalize_public_url, sha256_hex};
 use crate::query::{MessageQuery, MessageQueryResult};
 use crate::repository::Repository;
+use ccb_proto::content::MessagePartRef;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{
     AdapterId, MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId,
 };
 use ccb_proto::message::{
-    Delivery, DeliveryKey, DeliveryStatus, Message, MessageRemoval, MessageRemovalKind,
+    Delivery, DeliveryKey, DeliveryPart, DeliveryStatus, Message, MessageRemoval,
+    MessageRemovalKind,
 };
 use ccb_proto::port::{
     DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError, ReplyTarget,
@@ -43,23 +45,22 @@ enum DeliveryEffect {
     Skipped,
 }
 
-fn apply_sent_native_ids<R: Repository>(
-    repo: &R,
-    delivery: &mut Delivery,
-    native_ids: Vec<String>,
-) {
-    let mut ids: Vec<String> = Vec::new();
+fn apply_sent_parts<R: Repository>(repo: &R, delivery: &mut Delivery, parts: Vec<DeliveryPart>) {
+    let mut cleaned: Vec<DeliveryPart> = Vec::new();
     let mut error: Option<String> = None;
-    if native_ids.is_empty() {
+    if parts.is_empty() {
         error = Some("adapter returned Sent with no native_id".to_string());
     }
-    for raw in native_ids {
-        let native_id = raw.trim();
+    for part in parts {
+        let native_id = part.native_id.trim();
         if native_id.is_empty() {
             error = Some("adapter returned Sent with empty native_id".to_string());
             break;
         }
-        if ids.iter().any(|existing| existing == native_id) {
+        if cleaned
+            .iter()
+            .any(|existing| existing.native_id == native_id)
+        {
             continue;
         }
         if let Some(existing) = repo
@@ -72,15 +73,18 @@ fn apply_sent_native_ids<R: Repository>(
             ));
             break;
         }
-        ids.push(native_id.to_string());
+        cleaned.push(DeliveryPart {
+            native_id: native_id.to_string(),
+            part: part.part,
+        });
     }
     if let Some(error) = error {
         delivery.status = DeliveryStatus::Failed;
-        delivery.clear_native_ids();
+        delivery.clear_parts();
         delivery.error = Some(error);
         delivery.skip_reason = None;
     } else {
-        delivery.native_ids = ids;
+        delivery.parts = cleaned;
         delivery.status = DeliveryStatus::Sent;
         delivery.error = None;
         delivery.skip_reason = None;
@@ -93,8 +97,8 @@ fn apply_delivery_outcome<R: Repository>(
     outcome: DeliverOutcome,
 ) -> DeliveryEffect {
     match outcome {
-        DeliverOutcome::Sent { native_ids } => {
-            apply_sent_native_ids(repo, delivery, native_ids);
+        DeliverOutcome::Sent { parts } => {
+            apply_sent_parts(repo, delivery, parts);
             if delivery.status == DeliveryStatus::Sent {
                 DeliveryEffect::Sent
             } else {
@@ -102,7 +106,7 @@ fn apply_delivery_outcome<R: Repository>(
             }
         }
         DeliverOutcome::Failed { error, retryable } => {
-            delivery.clear_native_ids();
+            delivery.clear_parts();
             delivery.error = Some(error);
             delivery.skip_reason = None;
             if retryable {
@@ -115,19 +119,39 @@ fn apply_delivery_outcome<R: Repository>(
         }
         DeliverOutcome::Unknown { error } => {
             delivery.status = DeliveryStatus::Unknown;
-            delivery.clear_native_ids();
+            delivery.clear_parts();
             delivery.error = error;
             delivery.skip_reason = None;
             DeliveryEffect::Unknown
         }
         DeliverOutcome::Skipped { reason } => {
             delivery.status = DeliveryStatus::Skipped;
-            delivery.clear_native_ids();
+            delivery.clear_parts();
             delivery.error = None;
             delivery.skip_reason = Some(reason);
             DeliveryEffect::Skipped
         }
     }
+}
+
+fn part_covers(target: &MessagePartRef, source: &MessagePartRef) -> bool {
+    match (target, source) {
+        (MessagePartRef::Attribution, MessagePartRef::Attribution) => true,
+        (MessagePartRef::File { segment: a }, MessagePartRef::File { segment: b }) => a == b,
+        (MessagePartRef::Body { segments: a }, MessagePartRef::Body { segments: b }) => {
+            b.iter().all(|segment| a.contains(segment))
+        }
+        (MessagePartRef::Body { segments: a }, MessagePartRef::File { segment }) => {
+            a.contains(segment)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedReplyTarget {
+    message_id: MessageId,
+    part: Option<MessagePartRef>,
 }
 
 fn is_quote_segment(segment: &Value) -> bool {
@@ -136,7 +160,7 @@ fn is_quote_segment(segment: &Value) -> bool {
 
 fn set_canonical_quotes(
     content: &Value,
-    targets: &[MessageId],
+    targets: &[ResolvedReplyTarget],
     strip_existing: bool,
 ) -> Result<Value, CoreError> {
     let canonical = ccb_proto::content::canonicalize_content(content).map_err(|message| {
@@ -165,10 +189,18 @@ fn set_canonical_quotes(
     for target in targets.iter().rev() {
         let already_present = segments.iter().any(|segment| {
             is_quote_segment(segment)
-                && segment.get("message_id").and_then(Value::as_str) == Some(target.as_str())
+                && segment.get("message_id").and_then(Value::as_str)
+                    == Some(target.message_id.as_str())
+                && ccb_proto::content::quote_part(segment) == target.part
         });
         if !already_present {
-            segments.insert(0, json!({"type": "quote", "message_id": target.as_str()}));
+            let mut quote = json!({"type": "quote", "message_id": target.message_id.as_str()});
+            if let Some(part) = &target.part {
+                if let Ok(value) = serde_json::to_value(part) {
+                    quote["part"] = value;
+                }
+            }
+            segments.insert(0, quote);
         }
     }
     object.insert("segments".into(), Value::Array(segments));
@@ -447,22 +479,41 @@ impl<R: Repository> Bridge<R> {
             .map_err(|e| CoreError::new(ErrorCode::InvalidArgument, e.to_string()))
     }
 
-    /// 解析平台原生回复目标：先查该房间自己的入站消息，再查该房间内的历史投递。
-    /// 后者让“回复桥接过来的消息”能映射回最初那条 canonical Message。
-    fn resolve_reply_target(&self, room_id: &RoomId, native_id: &str) -> Option<MessageId> {
-        self.repo.message_by_native(room_id, native_id).or_else(|| {
-            self.repo
-                .delivery_by_native_id(room_id, native_id)
-                .map(|key| key.message_id)
+    /// 解析平台原生回复目标：先查该房间自己的入站消息，再查该房间内的历史投递，
+    /// 并保留该原生消息承载的 canonical 语义部分。
+    fn resolve_reply_target(
+        &self,
+        room_id: &RoomId,
+        native_id: &str,
+    ) -> Option<ResolvedReplyTarget> {
+        if let Some(message_id) = self.repo.message_by_native(room_id, native_id) {
+            return Some(ResolvedReplyTarget {
+                message_id,
+                part: None,
+            });
+        }
+        let key = self.repo.delivery_by_native_id(room_id, native_id)?;
+        let part = self
+            .repo
+            .get_delivery(&key)
+            .and_then(|delivery| {
+                delivery
+                    .part_for_native_id(native_id)
+                    .map(|part| part.part.clone())
+            })
+            .flatten();
+        Some(ResolvedReplyTarget {
+            message_id: key.message_id,
+            part,
         })
     }
 
-    /// 取一条 canonical Message 在目标房间里的原生消息 ID：
-    /// 目标就是来源房间时用入站原生 ID，否则查该消息投递到目标房间后的 `native_id`。
-    fn native_message_id_in_room(
+    /// 取一条 canonical Message 在目标房间中承载指定语义部分的原生消息 ID。
+    fn quote_native_id_in_room(
         &self,
         message: &Message,
         target_room_id: &RoomId,
+        source_part: Option<&MessagePartRef>,
     ) -> Option<String> {
         if &message.origin_room_id == target_room_id {
             return message
@@ -470,26 +521,72 @@ impl<R: Repository> Bridge<R> {
                 .clone()
                 .filter(|id| !id.trim().is_empty());
         }
-        self.repo
+        let delivery = self
+            .repo
             .get_delivery(&DeliveryKey {
                 message_id: message.id.clone(),
                 target_room_id: target_room_id.clone(),
             })
-            .filter(|delivery| delivery.status == DeliveryStatus::Sent)
-            .and_then(|delivery| delivery.native_ids.first().cloned())
-            .filter(|id| !id.trim().is_empty())
+            .filter(|delivery| delivery.status == DeliveryStatus::Sent)?;
+        let primary = || {
+            delivery
+                .primary_native_id()
+                .map(str::to_string)
+                .filter(|id| !id.trim().is_empty())
+        };
+        let Some(source_part) = source_part else {
+            return primary();
+        };
+        if let Some(exact) = delivery
+            .parts
+            .iter()
+            .find(|part| part.part.as_ref() == Some(source_part))
+            .filter(|part| !part.native_id.trim().is_empty())
+        {
+            return Some(exact.native_id.clone());
+        }
+        let mut covering: Vec<(usize, usize, &DeliveryPart)> = Vec::new();
+        for (index, part) in delivery.parts.iter().enumerate() {
+            if part.native_id.trim().is_empty() {
+                continue;
+            }
+            let cost = match &part.part {
+                None => usize::MAX / 2,
+                Some(target_part) if part_covers(target_part, source_part) => match target_part {
+                    MessagePartRef::Body { segments } => segments.len(),
+                    MessagePartRef::Attribution => 0,
+                    MessagePartRef::File { .. } => 1,
+                },
+                Some(_) => continue,
+            };
+            covering.push((cost, index, part));
+        }
+        covering.sort_by_key(|(cost, index, _)| (*cost, *index));
+        covering
+            .first()
+            .map(|(_, _, part)| part.native_id.clone())
+            .or_else(primary)
     }
 
     /// 构造投递到目标房间的 `quote` 段；目标房间无法原生引用时返回 `None`。
-    fn quote_segment_for(&self, referenced: &Message, target_room_id: &RoomId) -> Option<Value> {
-        let target_native_id = self.native_message_id_in_room(referenced, target_room_id)?;
+    fn quote_segment_for(
+        &self,
+        referenced: &Message,
+        target_room_id: &RoomId,
+        source_part: Option<&MessagePartRef>,
+    ) -> Option<Value> {
+        let target_native_id =
+            self.quote_native_id_in_room(referenced, target_room_id, source_part)?;
         let sender = referenced
             .sender_snapshot_id
             .as_ref()
             .and_then(|id| self.repo.get_sender_snapshot(id))
             .and_then(|snapshot| snapshot.display_name().map(str::to_string))
             .unwrap_or_else(|| referenced.speaker.clone());
-        let preview = ccb_proto::content::quote_preview(&referenced.content);
+        let (preview, _) = ccb_proto::content::quote_preview_for_part_with_truncated(
+            &referenced.content,
+            source_part,
+        );
         let mut segment = json!({
             "type": "quote",
             "message_id": target_native_id,
@@ -500,7 +597,6 @@ impl<R: Repository> Bridge<R> {
         }
         Some(segment)
     }
-
     /// 收集本次投递应携带的 canonical 回复目标摘要。
     /// 引用关系完全来自 canonical `content.segments` 中的 `quote` 段。
     fn reply_targets_for(&self, message: &Message) -> Vec<ReplyTarget> {
@@ -537,20 +633,34 @@ impl<R: Repository> Bridge<R> {
         targets
     }
 
-    /// 为一次具体投递重写正文里的 `quote` 段：
+    /// 为一次具体投递重写正文里的 `quote` 段，并给出与最终 segments 平行的原 canonical 下标映射。
     /// 引用关系只由 core 这一处按目标房间解析成该房间的原生消息 ID，
     /// 适配器不需要知道来源平台，也不会看到目标平台无法解析的外部 ID。
-    fn content_for_target(&self, message: &Message, target_room_id: &RoomId) -> Value {
+    fn content_for_target(
+        &self,
+        message: &Message,
+        target_room_id: &RoomId,
+    ) -> (Value, Vec<Option<u32>>) {
         let Some(segments) = message.content.get("segments").and_then(Value::as_array) else {
-            return message.content.clone();
+            return (
+                message.content.clone(),
+                ccb_proto::port::identity_content_sources(&message.content),
+            );
+        };
+        let identity = || {
+            (0..segments.len())
+                .map(|index| Some(index as u32))
+                .collect()
         };
         if !segments.iter().any(is_quote_segment) {
-            return message.content.clone();
+            return (message.content.clone(), identity());
         }
         let mut rewritten = Vec::with_capacity(segments.len());
-        for segment in segments {
+        let mut sources: Vec<Option<u32>> = Vec::with_capacity(segments.len());
+        for (index, segment) in segments.iter().enumerate() {
             if !is_quote_segment(segment) {
                 rewritten.push(segment.clone());
+                sources.push(Some(index as u32));
                 continue;
             }
             let Some(quoted_id) = segment
@@ -564,8 +674,11 @@ impl<R: Repository> Bridge<R> {
             let Some(referenced) = self.repo.get_message(&MessageId::new(quoted_id)) else {
                 continue;
             };
-            if let Some(quote) = self.quote_segment_for(&referenced, target_room_id) {
+            let part = ccb_proto::content::quote_part(segment);
+            if let Some(quote) = self.quote_segment_for(&referenced, target_room_id, part.as_ref())
+            {
                 rewritten.push(quote);
+                sources.push(Some(index as u32));
             }
         }
         if rewritten.is_empty() {
@@ -574,20 +687,29 @@ impl<R: Repository> Bridge<R> {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            return ccb_proto::content::text_content(text);
+            return (ccb_proto::content::text_content(text), vec![None]);
         }
         let mut out = message.content.clone();
         if let Some(object) = out.as_object_mut() {
             object.insert("segments".into(), Value::Array(rewritten));
         }
-        ccb_proto::content::canonicalize_content(&out).unwrap_or(out)
+        (
+            ccb_proto::content::canonicalize_content(&out).unwrap_or(out),
+            sources,
+        )
     }
 
     /// 目标房间显式声明不支持 `card` 时（`capabilities.card = false` 或
-    /// `capabilities.card.supported = false`），在投递前把卡片段降级为文本段。
-    fn downgrade_unsupported_cards(&self, content: Value, target_room_id: &RoomId) -> Value {
+    /// `capabilities.card.supported = false`），在投递前把卡片段降级为文本段，
+    /// 同时保持 `content_sources` 与 segments 的平行映射。
+    fn downgrade_unsupported_cards(
+        &self,
+        content: Value,
+        sources: Vec<Option<u32>>,
+        target_room_id: &RoomId,
+    ) -> (Value, Vec<Option<u32>>) {
         let Some(room) = self.repo.get_room(target_room_id) else {
-            return content;
+            return (content, sources);
         };
         let supported = match room.capabilities.get("card") {
             None => true,
@@ -599,34 +721,44 @@ impl<R: Repository> Bridge<R> {
             Some(_) => true,
         };
         if supported {
-            return content;
+            return (content, sources);
         }
         let Some(segments) = content.get("segments").and_then(Value::as_array) else {
-            return content;
+            return (content, sources);
         };
         if !segments
             .iter()
             .any(|segment| segment.get("type").and_then(Value::as_str) == Some("card"))
         {
-            return content;
+            return (content, sources);
         }
-        let rewritten: Vec<Value> = segments
-            .iter()
-            .filter_map(|segment| {
-                if segment.get("type").and_then(Value::as_str) == Some("card") {
-                    let card: ccb_proto::card::Card =
-                        serde_json::from_value(segment.get("card")?.clone()).ok()?;
-                    Some(json!({"type": "text", "text": card.plain_text()}))
-                } else {
-                    Some(segment.clone())
-                }
-            })
-            .collect();
+        let mut rewritten = Vec::with_capacity(segments.len());
+        let mut rewritten_sources = Vec::with_capacity(sources.len());
+        for (index, segment) in segments.iter().enumerate() {
+            let source = sources.get(index).copied().flatten();
+            if segment.get("type").and_then(Value::as_str) == Some("card") {
+                let Some(card_value) = segment.get("card") else {
+                    continue;
+                };
+                let Ok(card) = serde_json::from_value::<ccb_proto::card::Card>(card_value.clone())
+                else {
+                    continue;
+                };
+                rewritten.push(json!({"type": "text", "text": card.plain_text()}));
+                rewritten_sources.push(source);
+            } else {
+                rewritten.push(segment.clone());
+                rewritten_sources.push(source);
+            }
+        }
         let mut out = content;
         if let Some(object) = out.as_object_mut() {
             object.insert("segments".into(), Value::Array(rewritten));
         }
-        ccb_proto::content::canonicalize_content(&out).unwrap_or(out)
+        (
+            ccb_proto::content::canonicalize_content(&out).unwrap_or(out),
+            rewritten_sources,
+        )
     }
 
     /// 入站消息：落 canonical Message、按 origin_room 投影并创建投递。
@@ -656,7 +788,7 @@ impl<R: Repository> Bridge<R> {
         }
 
         let message_id = self.allocate_message_id();
-        let mut reply_targets: Vec<MessageId> = Vec::new();
+        let mut reply_targets: Vec<ResolvedReplyTarget> = Vec::new();
         for raw in &envelope.reply_to_native_ids {
             let native_id = raw.trim();
             if native_id.is_empty() {
@@ -722,7 +854,14 @@ impl<R: Repository> Bridge<R> {
         let sender_snapshot =
             self.ensure_sender_snapshot(&room.id, &SenderId::new(speaker.clone()))?;
         let content = match reply_to {
-            Some(target) => set_canonical_quotes(&content, &[target], false)?,
+            Some(target) => set_canonical_quotes(
+                &content,
+                &[ResolvedReplyTarget {
+                    message_id: target,
+                    part: None,
+                }],
+                false,
+            )?,
             None => ccb_proto::content::canonicalize_content(&content).map_err(|message| {
                 CoreError::new(
                     ErrorCode::InvalidArgument,
@@ -808,7 +947,7 @@ impl<R: Repository> Bridge<R> {
                 message_id: message_id.clone(),
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
-                native_ids: Vec::new(),
+                parts: Vec::new(),
                 error: None,
                 skip_reason: None,
             });
@@ -950,7 +1089,7 @@ impl<R: Repository> Bridge<R> {
             ));
         };
         delivery.status = DeliveryStatus::Sending;
-        delivery.clear_native_ids();
+        delivery.clear_parts();
         delivery.error = None;
         delivery.skip_reason = None;
         self.repo.put_delivery(delivery);
@@ -999,8 +1138,10 @@ impl<R: Repository> Bridge<R> {
             .intersection(&target_memberships)
             .cloned()
             .collect();
-        let mut content = self.content_for_target(&message, &delivery.target_room_id);
-        content = self.downgrade_unsupported_cards(content, &delivery.target_room_id);
+        let (content, content_sources) =
+            self.content_for_target(&message, &delivery.target_room_id);
+        let (content, content_sources) =
+            self.downgrade_unsupported_cards(content, content_sources, &delivery.target_room_id);
         let reply_targets = self.reply_targets_for(&message);
         let request = DeliverRequest {
             message_id: delivery.message_id.clone(),
@@ -1008,6 +1149,7 @@ impl<R: Repository> Bridge<R> {
             origin_room_id: message.origin_room_id,
             speaker: message.speaker,
             content,
+            content_sources,
             origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
             origin_room_avatar: self.resolve_avatar(
                 room_snapshot
@@ -1072,8 +1214,13 @@ impl<R: Repository> Bridge<R> {
                 .intersection(&target_memberships)
                 .cloned()
                 .collect();
-            let mut content = self.content_for_target(&message, &delivery.target_room_id);
-            content = self.downgrade_unsupported_cards(content, &delivery.target_room_id);
+            let (content, content_sources) =
+                self.content_for_target(&message, &delivery.target_room_id);
+            let (content, content_sources) = self.downgrade_unsupported_cards(
+                content,
+                content_sources,
+                &delivery.target_room_id,
+            );
             let reply_targets = self.reply_targets_for(&message);
             let request = DeliverRequest {
                 message_id: delivery.message_id.clone(),
@@ -1081,6 +1228,7 @@ impl<R: Repository> Bridge<R> {
                 origin_room_id: message.origin_room_id,
                 speaker: message.speaker,
                 content,
+                content_sources,
                 origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
                 origin_room_avatar: self.resolve_avatar(
                     room_snapshot
@@ -1109,7 +1257,7 @@ impl<R: Repository> Bridge<R> {
                     DeliveryEffect::Skipped => report.skipped += 1,
                 },
                 Err(port_error) => {
-                    delivery.clear_native_ids();
+                    delivery.clear_parts();
                     delivery.error = Some(port_error.message);
                     delivery.skip_reason = None;
                     if port_error.retryable {
@@ -1176,7 +1324,7 @@ impl<R: Repository> Bridge<R> {
             ));
         }
         delivery.status = DeliveryStatus::Pending;
-        delivery.clear_native_ids();
+        delivery.clear_parts();
         delivery.error = None;
         delivery.skip_reason = None;
         self.repo.put_delivery(delivery.clone());

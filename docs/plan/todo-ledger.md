@@ -1,6 +1,6 @@
 # CCB 待办台账
 
-更新：2026-12-23
+更新：2026-12-24
 
 状态说明：`pending` 可排期 / `hold` 需求或设计未明确，先不做 / `drop` 不再做 / `done` 已完成。
 所有标为 `未实现` 的条目都只是提案或待办，不是当前已有行为。
@@ -36,6 +36,7 @@
 | T25 | done | 结构化信息卡片与按房间文本/图片渲染 | 新增通用 `card` 规范段及校验/纯文本 fallback；新增公共 `ccb-card-render` crate，提供文本与 PNG（SVG + ImageMagick）渲染；OneBot、Discord 各自依赖并按目标房间 `adapter_rooms.settings.card = { render = "text" | "image" }` 决定渲染（默认文本，图片失败/发送失败回退文本）；ACP 保持文本并记录降级，`capabilities.card=false` 时网关投递前降级；官方权限插件 `/perm help`、成员/角色列表与详情、`/approve help`、`/reject help` 返回卡片，简单操作/错误返回人类可读文本；修复宿主审批回执顶层非法字段导致 QQ/Discord 投递失败，命令回复发布前校验 canonical content；文档、全工作区测试、release 部署及真实 SnowLuma QQ 验收完成。 |
 | T26 | done | 外部系统工具插件接入（content-extractor / cua-sandbox） | 已实现并接入网关。`content-extractor` 在自身仓库 `crates/ccb-plugin` 打包为 CCB 插件（tool + `/content` command），经 `~/nix-config` 打包安装、由网关 `[[plugins]]` 启动；输出限制在受管根目录（不接受调用方指定 out_dir 或任意路径），工具返回 `ccb_send_content` 可读摘要 + 文本/文件段，人类 `/content` 指令成功时直接带附件发布并由适配器渲染。`cua-sandbox` 在 ChatChatBridge `crates/ccb-plugin-cua-sandbox` 作为 Agent 工具代理插件（启动 `cua mcp`、白名单声明 `cua:<name>` 工具，无人类指令），所有工具调用走统一权限、审计与审批。注：当前上游 content-extractor 只有 Twitter 平台有原生 content implementation，其它 extractor（如 generic.file）会返回可读的未实现错误；真实成功提取链路受上游平台实现范围限制。 |
 | T27 | done | 清理历史兼容包袱：canonical content、引用段与头像形状统一 | `Message.content` 统一为唯一 `{text, segments}` 形态（纯文本也带 `text` 段，`text` 为全部 text 段拼接摘要）；`Message` 删除 `reply_to`/`reply_to_message_ids`，引用只存在 `content.segments` 的有序 canonical `quote` 段中；`InboundEnvelope` 改为 `reply_to_native_ids: Vec<String>`，入站由 core 解析并重建 quote，出站按目标房间解析并由适配器组合/拆条（OneBot 按 reply 分组拆消息，Discord 用引用块）；头像兼容删除，`AvatarSet` 仅数组、`AvatarRef` 必须带 `kind`；适配器线协议升级 v7；删除启动时旧数据回填，执行一次性生产库迁移；补齐协议/架构/适配器文档与全工作区测试。 |
+| T28 | done | 跨平台拆分投递的引用语义保留 | 新增 `MessagePartRef`（`attribution` / `body{segments}` / `file{segment}`）与 `DeliveryPart { native_id, part? }`；`Delivery.native_ids` 替换为 `Delivery.parts`，`Sent { native_ids }` 替换为 `Sent { parts }`，适配器线协议升级 v8。`DeliverRequest` 新增与目标 segments 平行的 `content_sources`，OneBot 上报归属 `attribution`、按 reply 分组正文 `body{segments}`、文件 `file{segment}`，Discord 归属 `attribution` + 正文整条 `part=null`，ACP/fixture 整条 `part=null`。canonical `quote` 段新增可选 `part`，入站按 `(message_id, part)` 去重保存分块语义；出站优先匹配目标房间同语义分块，其次覆盖该语义的最小分块（含整条单消息平台），回退主分块，并按源 part 生成引用预览。完成生产库 `deliveries` 一次性迁移、全工作区测试、release 构建与服务重启、文档同步。 |
 
 ## 最近已验证
 

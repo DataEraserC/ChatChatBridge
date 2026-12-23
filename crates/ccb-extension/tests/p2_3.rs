@@ -774,7 +774,7 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
         .bridge_mut()
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_ids: vec!["native-retry".into()],
+                parts: ccb_proto::message::whole_parts(vec!["native-retry".into()]),
             })
         })
         .unwrap();
@@ -788,7 +788,7 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
         .next()
         .unwrap();
     assert_eq!(delivery.status, DeliveryStatus::Sent);
-    assert_eq!(delivery.native_ids, vec!["native-retry"]);
+    assert_eq!(delivery.native_ids(), vec!["native-retry"]);
 
     let bad_args = runtime.call_tool(action(
         "act-retry-bad",

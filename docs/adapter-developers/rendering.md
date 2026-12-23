@@ -66,13 +66,14 @@ flowchart LR
 
 入站侧：
 
-- 适配器只通过 `InboundEnvelope.reply_to_native_ids` 上报本房间内的平台原生消息 ID（数组，按引用顺序，core 会 trim 并去重），不需要判断被回复的是本平台用户消息还是桥接投递。
+- 适配器只通过 `InboundEnvelope.reply_to_native_ids` 上报本房间内的平台原生消息 ID（数组，按引用顺序，core 会 trim 并按 `(canonical MessageId, part)` 去重），不需要判断被回复的是本平台用户消息还是桥接投递。若目标原生 ID 命中的是历史投递分块，core 会把该分块在 `Delivery.parts` 中的语义归属写入 canonical `quote.part`（`body{segments}` / `file{segment}` / `attribution`），同一 canonical 消息的不同分块引用可同时保留。
 - 一条消息含多个回复目标时，全部按顺序放进数组；适配器不应把来源平台 quote 保留进 canonical content，core 入站时会剥离不可信的 quote 占位并按解析结果重建 canonical 段，无法解析的来源平台 ID 被丢弃。
 - 平台只支持单引用（例如 Discord 的 `message_reference.message_id`）时数组只含一个元素。
 
 出站侧：
 
-- `quote.message_id` 已是目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是 core 生成的中性摘要。
+- `quote.message_id` 已是目标房间可直接引用的原生消息 ID；可选 `sender` / `text` 是 core 基于源 `quote.part` 生成的中性摘要。core 优先选择目标房间语义完全相同的 `DeliveryPart`，其次选覆盖该语义的最小分块（例如整条单消息平台），找不到时回退主分块；目标没有已发送投递则移除该引用。
+- 适配器拆条、分组或单独上传文件时，必须依据 `DeliverRequest.content_sources`（与目标 `content.segments` 平行的原 canonical 下标映射）在 `Sent.parts` 中上报每个平台原生消息的语义 `part`：独立归属为 `attribution`，正文组为 `body{segments}`，文件为 `file{segment}`；单条平台消息承载整条 canonical 消息时省略 `part`。
 - 支持原生引用的平台只使用 `message_id`。若平台单条消息只能带一个原生引用（如 OneBot 的 `reply` 段），适配器可将正文按引用分组拆成多条消息：遇到 `quote` 开启新组，初始文字在第一个 `quote` 前独立成组，例如 `{文字, 引用, 文字, 引用, 引用, 文字}` → `文字` / `{引用 文字}` / `{引用}` / `{引用 文字}`；平台若不接受仅含引用的消息，适配器需补最小可见文本或降级。
 - 不支持原生引用的平台按顺序渲染引用块，例如 `> 发送者: 摘要`；摘要缺失时使用 `[引用消息 <message_id>]` 占位。注意像 Discord 平台本身支持原生 `message_reference` 回复，但官方适配器当前走 Webhook Execute，该接口不支持此字段，因此官方实现用引用块；其他适配器若有支持原生引用的发送通路，应直接复用 `quote.message_id`。
 - 多个 `quote` 不得合并丢失目标；若平台一条消息只能引用一个，适配器按平台能力选择拆分正文或全部以引用块呈现，但不得把多个目标拼成伪造的原生引用。

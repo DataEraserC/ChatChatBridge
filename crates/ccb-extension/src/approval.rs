@@ -764,6 +764,7 @@ mod tests {
     use ccb_proto::action::{Action, ActionStatus, TargetKind};
     use ccb_proto::ids::{ActionId, RoomId, SenderId};
     use ccb_proto::permission::{PermissionChars, ToolClass};
+    use serde_json::json;
 
     fn request_and_action() -> (PermissionRequest, Action) {
         let sender = SenderRef::new(RoomId::new("P1"), SenderId::new("u1"));

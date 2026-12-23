@@ -464,6 +464,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
                 content: ccb_proto::content::text_content("hello group"),
+                content_sources: Vec::new(),
                 origin_room_name: None,
                 origin_room_avatar: None,
                 sender_name: None,
@@ -479,7 +480,16 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["9001".into(), "9000".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "9001",
+                    ccb_proto::content::MessagePartRef::Body { segments: vec![0] }
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "9000",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
     let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -523,6 +533,7 @@ fn deliver_quote_sends_attribution_then_quoted_body_message() {
                     ]
                 }),
                 origin_room_name: Some("Discord".into()),
+                content_sources: vec![Some(3), Some(4)],
                 origin_room_avatar: None,
                 sender_name: Some("Alice".into()),
                 sender_avatar: None,
@@ -537,7 +548,18 @@ fn deliver_quote_sends_attribution_then_quoted_body_message() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["9101".into(), "9100".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "9101",
+                    ccb_proto::content::MessagePartRef::Body {
+                        segments: vec![3, 4],
+                    },
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "9100",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
         }
     );
     let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -586,6 +608,7 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
                     {"type": "file", "path": path.to_string_lossy(), "name": "ccb_test.txt"}
                 ]}),
                 origin_room_name: Some("来源群".into()),
+                content_sources: Vec::new(),
                 origin_room_avatar: None,
                 sender_name: Some("小明".into()),
                 sender_avatar: None,
@@ -600,7 +623,20 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["101".into(), "100".into(), "102".into()]
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "101",
+                    ccb_proto::content::MessagePartRef::Body { segments: vec![0] }
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "100",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "102",
+                    ccb_proto::content::MessagePartRef::File { segment: 1 }
+                ),
+            ]
         }
     );
     let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -664,6 +700,7 @@ fn deliver_file_path_with_relay_uploads_accessible_http_url() {
                     {"type": "file", "path": path.to_string_lossy(), "name": "ccb_relay_测试.txt"}
                 ]}),
                 origin_room_name: None,
+                content_sources: Vec::new(),
                 origin_room_avatar: None,
                 sender_name: None,
                 sender_avatar: None,
@@ -726,6 +763,7 @@ fn deliver_file_only_sends_attribution_and_upload() {
                     {"type": "file", "path": path.to_string_lossy(), "name": "only.txt"}
                 ]}),
                 origin_room_name: None,
+                content_sources: Vec::new(),
                 origin_room_avatar: None,
                 sender_name: None,
                 sender_avatar: None,
@@ -740,7 +778,10 @@ fn deliver_file_only_sends_attribution_and_upload() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["7".into()]
+            parts: vec![ccb_proto::message::DeliveryPart::new(
+                "7",
+                ccb_proto::content::MessagePartRef::Attribution,
+            )]
         }
     );
     let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -773,6 +814,7 @@ fn deliver_missing_file_fails_without_sending_anything() {
                     {"type": "file", "path": "/tmp/ccb-definitely-missing-file-xyz"}
                 ]}),
                 origin_room_name: None,
+                content_sources: Vec::new(),
                 origin_room_avatar: None,
                 sender_name: None,
                 sender_avatar: None,
@@ -812,6 +854,7 @@ fn pushed_event_is_queued_and_readable() {
                 origin_room_id: RoomId::new("qq:group/1"),
                 speaker: "u1".into(),
                 content: ccb_proto::content::text_content("x"),
+                content_sources: Vec::new(),
                 origin_room_name: None,
                 origin_room_avatar: None,
                 sender_name: None,
@@ -843,6 +886,7 @@ fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("hi"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -854,6 +898,7 @@ fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
 
     let named = DeliverRequest {
         origin_room_name: Some("来源群".into()),
+        content_sources: Vec::new(),
         sender_name: Some("小明".into()),
         ..request.clone()
     };
@@ -861,6 +906,7 @@ fn attribution_text_formats_source_with_optional_names_and_merged_rooms() {
 
     let room_only = DeliverRequest {
         origin_room_name: Some("来源群".into()),
+        content_sources: Vec::new(),
         ..request.clone()
     };
     assert_eq!(attribution_text(&room_only), "[来源群(qq:group/1)/(u1)]");

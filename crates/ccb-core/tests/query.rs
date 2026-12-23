@@ -605,7 +605,10 @@ fn query_returns_deliveries_and_keeps_skipped_messages() {
                 })
             } else {
                 Ok(DeliverOutcome::Sent {
-                    native_ids: vec![format!("native-{}", request.message_id.as_str())],
+                    parts: ccb_proto::message::whole_parts(vec![format!(
+                        "native-{}",
+                        request.message_id.as_str()
+                    )]),
                 })
             }
         })

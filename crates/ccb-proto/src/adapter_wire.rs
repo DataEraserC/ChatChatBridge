@@ -9,7 +9,7 @@ use crate::profile::{AvatarData, AvatarInput, AvatarSet, RoomProfile, SenderProf
 use crate::room::Room;
 use serde::{Deserialize, Serialize};
 
-pub const ADAPTER_WIRE_VERSION: u32 = 7;
+pub const ADAPTER_WIRE_VERSION: u32 = 8;
 
 /// 适配器替某个房间声明的 MCP 工具调用身份；宿主要求工具调用与之一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

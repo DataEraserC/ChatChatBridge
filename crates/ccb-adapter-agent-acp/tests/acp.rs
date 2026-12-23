@@ -160,6 +160,7 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("hello agent"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -170,7 +171,7 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["m1".into()]
+            parts: ccb_proto::message::whole_parts(vec!["m1".into()])
         }
     );
 
@@ -223,6 +224,7 @@ fn wake_condition_skips_without_creating_session() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("普通消息"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -248,6 +250,7 @@ fn wake_condition_skips_without_creating_session() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("@豆包 你好"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -258,7 +261,7 @@ fn wake_condition_skips_without_creating_session() {
     assert_eq!(
         sent,
         DeliverOutcome::Sent {
-            native_ids: vec!["m-wake".into()]
+            parts: ccb_proto::message::whole_parts(vec!["m-wake".into()])
         }
     );
     let params = endpoint
@@ -274,6 +277,7 @@ fn wake_condition_skips_without_creating_session() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("这条只是普通回复"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -289,7 +293,7 @@ fn wake_condition_skips_without_creating_session() {
     assert_eq!(
         reply_sent,
         DeliverOutcome::Sent {
-            native_ids: vec!["m-reply".into()]
+            parts: ccb_proto::message::whole_parts(vec!["m-reply".into()])
         }
     );
     let params = endpoint
@@ -334,6 +338,7 @@ fn wake_on_reply_false_skips_reply_without_keywords() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("这条只是普通回复"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -550,6 +555,7 @@ fn collect_adapter_logs(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content(prompt),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -615,6 +621,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("CONFIG:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -715,6 +722,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -737,6 +745,7 @@ fn agent_adapter_online_control_sets_mode_and_config_without_restart() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("CONFIG:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -789,6 +798,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -840,6 +850,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -862,6 +873,7 @@ fn agent_adapter_online_control_handles_mode_config_option_and_rejects_conflict(
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("CONFIG:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -914,6 +926,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("AUTO_MODE:default"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -951,6 +964,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("AUTO_CONFIG:model:fast"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -993,6 +1007,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -1015,6 +1030,7 @@ fn agent_adapter_tracks_agent_updates_and_reapplies_desired_config() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("CONFIG:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -1187,6 +1203,7 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -1230,6 +1247,7 @@ fn agent_adapter_applies_configured_session_mode_and_rejects_unadvertised_mode()
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("MODE:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -1379,6 +1397,7 @@ fn background_session_load_failure_reports_delivery_update() {
         origin_room_id: RoomId::new("qq:group/1"),
         speaker: "u1".into(),
         content: ccb_proto::content::text_content("SESSION:"),
+        content_sources: Vec::new(),
         origin_room_name: None,
         origin_room_avatar: None,
         sender_name: None,
@@ -1389,7 +1408,7 @@ fn background_session_load_failure_reports_delivery_update() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_ids: vec!["m-update".into()]
+            parts: ccb_proto::message::whole_parts(vec!["m-update".into()])
         }
     );
     let (message_id, target_room_id, update) = rx

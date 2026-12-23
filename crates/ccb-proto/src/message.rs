@@ -1,3 +1,4 @@
+use crate::content::MessagePartRef;
 use crate::ids::{MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderSnapshotId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,15 +87,45 @@ pub struct DeliveryKey {
     pub target_room_id: RoomId,
 }
 
+/// 目标房间中的一条平台原生消息（或文件上传）及其语义归属。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryPart {
+    pub native_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<MessagePartRef>,
+}
+
+impl DeliveryPart {
+    pub fn whole(native_id: impl Into<String>) -> Self {
+        Self {
+            native_id: native_id.into().trim().to_string(),
+            part: None,
+        }
+    }
+
+    pub fn new(native_id: impl Into<String>, part: MessagePartRef) -> Self {
+        Self {
+            native_id: native_id.into().trim().to_string(),
+            part: Some(part),
+        }
+    }
+}
+
+/// 用平台原生消息 ID 列表构造 `Delivery.parts`（每项视为整条 canonical 消息）。
+pub fn whole_parts(ids: Vec<String>) -> Vec<DeliveryPart> {
+    ids.into_iter().map(DeliveryPart::whole).collect()
+}
+
 /// 按目标房间的投递记录；不含平台呈现快照，也不影响去重键。
-/// `native_ids` 是该次投递在目标房间产生的全部平台原生消息 ID，按主消息在前排序。
+/// `parts` 按主消息在前排序，记录每个平台原生消息承载 canonical 消息的哪个语义部分。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
     pub message_id: MessageId,
     pub target_room_id: RoomId,
     pub status: DeliveryStatus,
-    pub native_ids: Vec<String>,
+    pub parts: Vec<DeliveryPart>,
     pub error: Option<String>,
     #[serde(default)]
     pub skip_reason: Option<String>,
@@ -108,7 +139,26 @@ impl Delivery {
         }
     }
 
-    pub fn clear_native_ids(&mut self) {
-        self.native_ids.clear();
+    pub fn native_ids(&self) -> Vec<String> {
+        self.parts
+            .iter()
+            .map(|part| part.native_id.clone())
+            .collect()
+    }
+
+    pub fn has_native_id(&self, native_id: &str) -> bool {
+        self.parts.iter().any(|part| part.native_id == native_id)
+    }
+
+    pub fn part_for_native_id(&self, native_id: &str) -> Option<&DeliveryPart> {
+        self.parts.iter().find(|part| part.native_id == native_id)
+    }
+
+    pub fn primary_native_id(&self) -> Option<&str> {
+        self.parts.first().map(|part| part.native_id.as_str())
+    }
+
+    pub fn clear_parts(&mut self) {
+        self.parts.clear();
     }
 }

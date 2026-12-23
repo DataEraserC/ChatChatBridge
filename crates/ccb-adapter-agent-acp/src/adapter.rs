@@ -1306,7 +1306,7 @@ impl AcpAgentAdapter {
         };
         match tx.send(WorkerCommand::Deliver(request)) {
             Ok(()) => DeliverOutcome::Sent {
-                native_ids: vec![native_id],
+                parts: vec![ccb_proto::message::DeliveryPart::whole(native_id)],
             },
             Err(_) => DeliverOutcome::Failed {
                 error: "agent adapter worker stopped".into(),
@@ -1480,6 +1480,7 @@ mod tests {
             origin_room_id: RoomId::new("qq:group/200000000003"),
             speaker: "100000000001".into(),
             content: ccb_proto::content::text_content(text),
+            content_sources: Vec::new(),
             origin_room_name: Some("测试群".into()),
             origin_room_avatar: None,
             sender_name: Some("用户".into()),
@@ -1505,12 +1506,14 @@ mod tests {
                     {"type": "image", "url": "https://cdn.example/cat.png"},
                     {"type": "opaque", "platform": "qq", "payload": {"type": "face", "data": {}}}
                 ]}),
+                content_sources: Vec::new(),
                 ..request("")
             },
             "doubao"
         ));
         let reply_to_me = DeliverRequest {
             content: ccb_proto::content::text_content("普通回复"),
+            content_sources: Vec::new(),
             reply_targets: vec![ReplyTarget {
                 message_id: MessageId::new("m0"),
                 speaker: "doubao".into(),
@@ -1634,6 +1637,7 @@ mod tests {
                 DeliverRequest {
                     message_id: MessageId::new("m2"),
                     content: ccb_proto::content::text_content("@doubao 第二条"),
+                    content_sources: Vec::new(),
                     speaker: "100000000002".into(),
                     sender_name: Some("另一个用户".into()),
                     ..request("")
@@ -1655,6 +1659,7 @@ mod tests {
         let reply_prompt = render_agent_prompt(
             &DeliverRequest {
                 content: ccb_proto::content::text_content("这条是回复"),
+                content_sources: Vec::new(),
                 reply_targets: vec![ReplyTarget {
                     message_id: MessageId::new("m0"),
                     speaker: "doubao".into(),

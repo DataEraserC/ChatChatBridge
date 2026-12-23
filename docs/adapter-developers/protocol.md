@@ -2,7 +2,7 @@
 
 本文档面向实现或维护 CCB 适配器的开发者。官方适配器（OneBot/Discord/ACP）也作为独立子进程运行该协议，不链接进 `ccb-gateway`。类型定义见 `crates/ccb-proto/src/adapter_wire.rs`、`port.rs`、`room.rs`、`profile.rs`、`content.rs`。
 
-- 协议版本：`ADAPTER_WIRE_VERSION = 7`
+- 协议版本：`ADAPTER_WIRE_VERSION = 8`
 - 传输：stdio 行分隔 JSON（每行一个完整 JSON 对象），stdout 仅用于协议消息；调试日志写 stderr
 - 启动后**第一条有效消息必须是 `register`**，之后双向收发
 
@@ -104,7 +104,7 @@ sequenceDiagram
 - `Duplicate { message_id }`
 - `IgnoredEcho`（适配器回显桥自己的投递时必须得到该结果，不产生新消息）
 
-`reply_to_native_ids` 是本房间内的平台原生消息 ID 数组，按引用顺序填写（例如 QQ 的多个 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。网关入站时 trim 并按顺序去重，在当前房间入站消息和目标房间历史投递里逐个解析为 canonical `MessageId`，再把这些 canonical `quote` 段写入 `Message.content.segments`；来源 `content` 中残留的平台 quote 占位会被剥离。生成投递时再按目标房间逐个解析成目标平台原生 ID。`content` 唯一合法形态是 `{"text": "...", "segments": [...]}`，纯文本也必须带 `text` 段。
+`reply_to_native_ids` 是本房间内的平台原生消息 ID 数组，按引用顺序填写（例如 QQ 的多个 `reply` 段 id、Discord 的 `message_reference.message_id`），适配器无需判断它来自本平台用户消息还是桥接投递。网关入站时 trim 并按 `(canonical MessageId, 语义 part)` 去重，在当前房间入站消息（整条 `part=null`）和目标房间历史投递的 `Delivery.parts`（解析出该原生消息承载的 `part`）里逐个解析，再把这些 canonical `quote` 段写入 `Message.content.segments`；例如 `{"type":"quote","message_id":"M","part":{"kind":"body","segments":[3,4]}}`。来源 `content` 中残留的平台 quote 占位会被剥离。生成投递时再按目标房间逐个解析：优先目标房间语义完全相同的 `DeliveryPart`，其次覆盖该语义的最小分块（例如整条单消息平台），找不到则回退主分块；平台原生 ID 不写进 canonical quote，始终可由 `quote.part` 在目标房间投递记录中反查。`content` 唯一合法形态是 `{"text": "...", "segments": [...]}`，纯文本也必须带 `text` 段。
 
 `origin_bridge_id` 用于标识消息/投递是否由本桥自身产生，避免回环；`sender_profile` 用于展示发送者名称和头像，缺失时网关回退到 `sender_id`。
 
@@ -119,6 +119,7 @@ sequenceDiagram
   "origin_room_id": "agent:demo/room-1",
   "speaker": "demo",
   "content": {"text": "...", "segments": [{"type": "text", "text": "..."}]},
+  "content_sources": [0],
   "origin_room_name": "示例房间",
   "origin_room_avatar": null,
   "sender_name": "Demo Agent",
@@ -138,14 +139,15 @@ sequenceDiagram
 适配器需要遵守的契约：
 
 - 来源归属与消息本体分离，统一使用 `ccb_proto::port::attribution_text(&request)` 生成归属文本；适配器先发送独立归属消息，再发送正文/附件，归属发送失败时不要再发送正文/附件。具体展示差异见 [规范内容与平台渲染](rendering.md)。
-- `content` 的 `quote` 段已经由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender`/`text` 是平台无关摘要。支持原生引用的适配器只使用 `message_id`；不支持原生引用的适配器用 `sender`/`text` 渲染为引用块。一个 `content` 可以按顺序包含多个 `quote` 段，适配器必须按顺序处理全部引用目标，禁止自行猜测其他平台 ID。
+- `content` 的 `quote` 段已经由 core 按 `target_room_id` 解析：`message_id` 是本目标房间可直接引用的原生消息 ID；可选 `sender`/`text` 是按源语义 part 生成的平台无关摘要。支持原生引用的适配器只使用 `message_id`；不支持原生引用的适配器用 `sender`/`text` 渲染为引用块。一个 `content` 可以按顺序包含多个 `quote` 段，适配器必须按顺序处理全部引用目标，禁止自行猜测其他平台 ID。
+- `content_sources` 与 `content.segments` 等长平行：每项是该目标段对应的原 canonical `content.segments` 下标，`null` 表示 core 合成的回落段。适配器拆条、分组或单独上传文件时必须携带这层映射，并在 `Sent.parts` 中上报每个原生消息的语义归属：`{"kind":"attribution"}`、`{"kind":"body","segments":[原下标...]}` 或 `{"kind":"file","segment":原下标}`；单条平台消息承载整条 canonical 消息时省略 `part`（或为 `null`）。
 - `reply_targets` 独立于 `content` 中的 `quote` 段，列出本条消息回复的 canonical 目标（按引用顺序去重）：`message_id` 是 canonical `MessageId`，`speaker` 是被回复消息的原发送者 canonical ID（与 `Message.speaker` 一致），可选 `sender_name`/`text` 是展示名与纯文本摘要。平台适配器渲染引用继续只使用 `quote` 段，不得把 canonical ID 透传到平台；需要识别“回复了原发送者”的消费者（如 ACP 适配器唤醒）读取 `speaker`。当目标房间无法解析原生引用（例如 ACP Agent 自己发出的生成消息在源房间没有平台原生消息 ID）时，`quote` 段可能缺席，但 `reply_targets` 仍会携带完整关系；字段为空时省略。
 - 所有 `image`/`file` 媒体必须由适配器自己下载/读取后上传，不能假设目标平台能直接抓取来源 URL；具体规则见 [规范内容与平台渲染](rendering.md)。
 - `origin_room_avatar` / `sender_avatar` 是已展开的 `AvatarSet<AvatarRepresentation>`：`blob { hash, media_type }` 或 `public_url { url }`（URL 已由核心从 `avatar_urls` 查表填充）。
 
 投递结果 `DeliverOutcome`：
 
-- `{"status":"sent","native_ids":["主体 ID","归属 ID","附件 ID"]}`：一次投递产生的全部平台原生消息 ID，第一项为主消息 ID；单条消息时数组也只有一项；所有 ID 必须在目标房间内非空且不重复。网关写入 `Delivery.native_ids` 数组，支持平台删除任一部分时反查 canonical 消息，并在撤回时逐个尝试撤回；
+- `{"status":"sent","parts":[{"native_id":"主体 ID","part":{"kind":"body","segments":[0]}},{"native_id":"归属 ID","part":{"kind":"attribution"}},{"native_id":"附件 ID","part":{"kind":"file","segment":1}}]}`：一次投递产生的全部平台原生消息及其语义归属，第一项为主消息；整条消息承载者 `part` 可省略或为 `null`；所有 `native_id` 必须在目标房间内非空且不重复。网关写入 `Delivery.parts`，支持任一原生消息被引用时保留语义部分，并在撤回时逐个尝试撤回；
 - `{"status":"failed","error":"...","retryable":true|false}`：发送失败，是否可重试由适配器判断；
 - `{"status":"unknown","error":null}`：发送结果不确定（例如丢确认、超时），不自动重试，避免重复发送；
 - `{"status":"skipped","reason":"..."}`：按策略跳过，必须带原因，是终态。
@@ -194,6 +196,6 @@ stateDiagram-v2
 
 ## 7. 版本与兼容性
 
-- 当前版本号是 `ADAPTER_WIRE_VERSION = 7`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。版本 7 统一 canonical content（唯一 `{text, segments}` 形态）、引用关系改为 `content.segments` 中多个 canonical `quote` 段、入站引用改名为 `reply_to_native_ids` 数组，并删除头像旧格式兼容（`AvatarSet` 只接受数组、`AvatarRef` 必须带 `kind`）。
+- 当前版本号是 `ADAPTER_WIRE_VERSION = 8`。总线上的 `version` 不匹配时网关拒绝注册并关闭进程。版本 8 将投递结果 `Sent.native_ids` 替换为带语义归属的 `Sent.parts`，`Delivery.native_ids` 替换为 `Delivery.parts`，`DeliverRequest` 新增与 segments 平行的 `content_sources`；canonical `quote` 段新增可选 `part` 用于保留跨房间拆分投递的引用语义。版本 7 已统一 canonical content、引用关系改为 `content.segments` 中多个 canonical `quote` 段、入站引用改名为 `reply_to_native_ids` 数组，并删除头像旧格式兼容。
 - 协议新增可选字段时旧适配器/旧网关仍按缺省值工作；适配器应忽略未知的非关键展示字段，但不要依赖未文档化的内部字段。
 - 修改 `ccb-proto` 的适配器契约时必须同步更新本页、[规范内容与平台渲染](rendering.md)、[示例与测试](testing.md)，并更新受影响的网关与适配器测试。

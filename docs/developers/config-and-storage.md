@@ -12,7 +12,7 @@
 ### 核心库中的消息、回复关系与 MergedRoom 逻辑房间
 
 - `messages(id, origin_room_id, native_message_id, data)`：每条 canonical 消息只存一份完整 JSON。`data` 包含 `speaker`、`content`。引用关系不设消息顶层字段，而是作为 `content.segments` 中有序的 `quote` 段保存（可多个，`message_id` 为 canonical `MessageId`）：
-  - 入站平台回复在 `ingest` 时按 `reply_to_native_ids` 在当前房间入站消息/历史投递中解析为 canonical ID，再重建为 canonical `quote` 段；来源内容里的平台原生 quote 占位会被剥离，无法解析的引用不伪造 canonical 关系；
+  - 入站平台回复在 `ingest` 时按 `reply_to_native_ids` 在当前房间入站消息/历史投递（`Delivery.parts`）中解析为 canonical ID 与可选语义 `part`，再重建为 canonical `quote` 段；来源内容里的平台原生 quote 占位会被剥离，无法解析的引用不伪造 canonical 关系；投递记录 `Delivery.parts` 保存每个平台原生消息及其语义归属，供跨房间引用匹配与逐条撤回；
   - `ccb:send` 生成消息中的 canonical `quote` 段在创建时校验并按顺序去重；`publish_reply` 的显式回复目标会写入内容开头的 canonical `quote` 段。
 - `message_projections(merged_room_id, message_id, seq)`：MergedRoom 逻辑房间时间线索引，不存渲染内容。包含源房间的每个 MergedRoom 都会得到一条投影，`seq` 在每个 MergedRoom 内单调递增；`query_messages` 通过 `JOIN messages` 返回完整 canonical 消息（含回复关系）。
 - 写入原子性：`ingest`、`send_from_room`、`publish_reply` 走 `Repository::commit_new_message`，SQLite 在单个事务中写入 `messages` + 全部 `message_projections` + 初始 `deliveries`；冲突/错误整体回滚。投递成功、失败或跳过只改变 `deliveries`，不影响逻辑房间历史。

@@ -58,7 +58,7 @@ fn commit_new_message_persists_reply_relation_projection_and_deliveries_atomical
             message_id: message_id.clone(),
             target_room_id: target_room_id.clone(),
             status: DeliveryStatus::Pending,
-            native_ids: Vec::new(),
+            parts: Vec::new(),
             error: None,
             skip_reason: None,
         };
@@ -84,7 +84,7 @@ fn commit_new_message_persists_reply_relation_projection_and_deliveries_atomical
             message_id: message_id.clone(),
             target_room_id: RoomId::new("discord:channel/1"),
             status: DeliveryStatus::Pending,
-            native_ids: Vec::new(),
+            parts: Vec::new(),
             error: None,
             skip_reason: None,
         };
@@ -151,14 +151,14 @@ fn repository_roundtrip_survives_reopen() {
             message_id: message_id.clone(),
             target_room_id: RoomId::new("agent:doubao/room-1"),
             status: DeliveryStatus::Pending,
-            native_ids: Vec::new(),
+            parts: Vec::new(),
             error: None,
             skip_reason: None,
         };
         assert!(store.insert_delivery(delivery.clone()));
         let mut sent = delivery;
         sent.status = DeliveryStatus::Sent;
-        sent.native_ids = vec!["out-1".into()];
+        sent.parts = ccb_proto::message::whole_parts(vec!["out-1".into()]);
         store.put_delivery(sent);
     }
 
@@ -191,12 +191,15 @@ fn repository_roundtrip_survives_reopen() {
     let deliveries = store.all_deliveries();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
-    assert_eq!(deliveries[0].native_ids, vec!["out-1"]);
+    assert_eq!(deliveries[0].native_ids(), vec!["out-1"]);
     let key = store
         .delivery_by_native_id(&RoomId::new("agent:doubao/room-1"), "out-1")
         .expect("native delivery lookup");
     assert_eq!(key.message_id, message_id);
-    assert_eq!(store.get_delivery(&key).unwrap().native_ids, vec!["out-1"]);
+    assert_eq!(
+        store.get_delivery(&key).unwrap().native_ids(),
+        vec!["out-1"]
+    );
 
     let _ = std::fs::remove_file(&path);
 }
@@ -249,7 +252,7 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:group/1"),
         status: DeliveryStatus::Pending,
-        native_ids: Vec::new(),
+        parts: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -273,7 +276,7 @@ fn delivery_indexes_every_native_message_id() {
         message_id: message_id.clone(),
         target_room_id: room_id.clone(),
         status: DeliveryStatus::Sent,
-        native_ids: vec!["part-text".into(), "part-file".into()],
+        parts: ccb_proto::message::whole_parts(vec!["part-text".into(), "part-file".into()]),
         error: None,
         skip_reason: None,
     };
@@ -291,7 +294,7 @@ fn delivery_indexes_every_native_message_id() {
         message_id: message_id.clone(),
         target_room_id: room_id.clone(),
         status: DeliveryStatus::Sent,
-        native_ids: vec!["part-file".into(), "part-file-2".into()],
+        parts: ccb_proto::message::whole_parts(vec!["part-file".into(), "part-file-2".into()]),
         error: None,
         skip_reason: None,
     };
@@ -304,7 +307,7 @@ fn delivery_indexes_every_native_message_id() {
             .is_some()
     );
     assert_eq!(
-        store.get_delivery(&key).unwrap().native_ids,
+        store.get_delivery(&key).unwrap().native_ids(),
         vec!["part-file", "part-file-2"]
     );
 }
@@ -360,7 +363,7 @@ fn skipped_delivery_status_and_reason_survive_reopen() {
             message_id: MessageId::new("m1"),
             target_room_id: RoomId::new("qq:group/2"),
             status: DeliveryStatus::Skipped,
-            native_ids: Vec::new(),
+            parts: Vec::new(),
             error: None,
             skip_reason: Some("room policy mention_all_only".into()),
         };
@@ -374,7 +377,7 @@ fn skipped_delivery_status_and_reason_survive_reopen() {
         deliveries[0].skip_reason.as_deref(),
         Some("room policy mention_all_only")
     );
-    assert!(deliveries[0].native_ids.is_empty());
+    assert!(deliveries[0].native_ids().is_empty());
     assert_eq!(deliveries[0].error, None);
     let _ = std::fs::remove_file(&path);
 }
