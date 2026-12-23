@@ -508,6 +508,15 @@ fn adapter_env(
     let mut env = vec![
         ("CCB_GATEWAY_MCP_ENDPOINT".into(), mcp_endpoint.to_string()),
         ("CCB_GATEWAY_MCP_TOKEN".into(), mcp_token.to_string()),
+        (
+            "CCB_ATTACHMENT_STAGING_DIR".into(),
+            std::path::Path::new(database_path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("attachments")
+                .to_string_lossy()
+                .into_owned(),
+        ),
     ];
     if uses_db_config {
         env.push(("CCB_ADAPTER_CONFIG_DB".into(), database_path.to_string()));
