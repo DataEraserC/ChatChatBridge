@@ -886,6 +886,10 @@ impl Gateway {
         &self.mcp_endpoint
     }
 
+    pub fn mcp_token(&self) -> &str {
+        &self.mcp_token
+    }
+
     pub fn runtime(&self) -> &Runtime<SqliteStore> {
         &self.runtime
     }

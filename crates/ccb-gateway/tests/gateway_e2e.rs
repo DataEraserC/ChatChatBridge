@@ -7,6 +7,7 @@ use ccb_store::SqliteStore;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1757,4 +1758,331 @@ mode = "wide"
     gateway.shutdown();
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&capture_path);
+}
+
+struct InteractiveOneBot {
+    url: String,
+    actions: mpsc::Receiver<Value>,
+    events: mpsc::Sender<Value>,
+    join: JoinHandle<()>,
+}
+
+fn fake_onebot_interactive() -> InteractiveOneBot {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (action_tx, action_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::channel::<Value>();
+    let join = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        let key = request
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap();
+        let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        loop {
+            while let Ok(event) = event_rx.try_recv() {
+                server_send_text(&mut stream, &event.to_string());
+            }
+            match stream.peek(&mut [0u8; 1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let Some(text) = try_server_read_text(&mut stream) else {
+                        continue;
+                    };
+                    let action: Value = serde_json::from_str(&text).unwrap();
+                    let data = match action["action"].as_str() {
+                        Some("get_group_info") => {
+                            let group_id = action["params"]["group_id"]
+                                .as_str()
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    action["params"]["group_id"]
+                                        .as_u64()
+                                        .map(|id| id.to_string())
+                                })
+                                .unwrap_or_default();
+                            json!({"group_name": format!("Group {group_id}")})
+                        }
+                        Some("get_group_member_info") => {
+                            json!({"nickname": "Alice", "card": "Alice Card"})
+                        }
+                        Some("get_stranger_info") => json!({"nickname": "Alice"}),
+                        _ => json!({"message_id": "outbound-1"}),
+                    };
+                    let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
+                    if let Some(echo) = action.get("echo") {
+                        reply["echo"] = echo.clone();
+                    }
+                    server_send_text(&mut stream, &reply.to_string());
+                    if action["action"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("send_"))
+                    {
+                        let _ = action_tx.send(action);
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    InteractiveOneBot {
+        url: format!("ws://127.0.0.1:{port}/"),
+        actions: action_rx,
+        events: event_tx,
+        join,
+    }
+}
+
+fn onebot_group_message(user_id: u64, message_id: u64, text: &str) -> Value {
+    json!({
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 9001,
+        "user_id": user_id,
+        "self_id": 999,
+        "message_id": message_id,
+        "message": [{"type": "text", "data": {"text": text}}]
+    })
+}
+
+fn mcp_call(endpoint: &str, token: &str, room_id: &str, sender_id: &str, name: &str, args: Value) -> Value {
+    let mut stream = TcpStream::connect(endpoint).unwrap();
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "token": token,
+        "method": "tools/call",
+        "params": {
+            "room_id": room_id,
+            "sender_id": sender_id,
+            "name": name,
+            "args": args,
+        }
+    });
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    use std::io::BufRead;
+    std::io::BufReader::new(&mut stream)
+        .read_line(&mut line)
+        .unwrap();
+    serde_json::from_str::<Value>(line.trim()).unwrap()
+}
+
+#[test]
+fn official_permission_chat_and_su_approval_real_process_e2e() {
+    let onebot_bin = debug_binary("ccb-adapter-onebot");
+    let acp_adapter_bin = debug_binary("ccb-adapter-agent-acp");
+    let fake_acp = debug_binary("ccb-fake-acp");
+    let mcp_binary = debug_binary("ccb-mcp-stdio");
+    let plugin_bin = debug_binary("ccb-plugin-official-permission");
+    let server = fake_onebot_interactive();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!("ccb-official-gw-{}-{nonce}.sqlite3", std::process::id()));
+    let perm_state = dir.join(format!("ccb-official-perm-{}-{nonce}.sqlite3", std::process::id()));
+    let agent_sessions_path = dir.join(format!("ccb-official-acp-{}-{nonce}.sqlite3", std::process::id()));
+    let agent_config_path = dir.join(format!("ccb-official-acp-{}-{nonce}.toml", std::process::id()));
+
+    for args in [
+        vec!["--state", perm_state.to_str().unwrap(), "member", "set", "M", "agent:doubao/room-1", "doubao", "s,u"],
+        vec!["--state", perm_state.to_str().unwrap(), "member", "set", "M", "qq:group/9001", "222", "s"],
+    ] {
+        let output = Command::new(&plugin_bin).args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "seed permission failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let agent_config = format!(
+        r#"
+adapter_id = "doubao"
+room_id = "agent:doubao/room-1"
+sender_id = "doubao"
+room_name = "Agent Room"
+sender_name = "Doubao"
+argv = ["{fake_acp}"]
+permission = "allow"
+mcp_command = "{mcp_binary}"
+session_db_path = "{agent_sessions_path}"
+initialize_timeout_secs = 10
+session_timeout_secs = 10
+prompt_timeout_secs = 20
+"#,
+        agent_sessions_path = agent_sessions_path.display()
+    );
+    std::fs::write(&agent_config_path, agent_config).unwrap();
+    let config_text = format!(
+        r#"
+bridge_id = "bridge-official-e2e"
+poll_interval_ms = 10
+flush_interval_ms = 20
+database_path = "{db_path}"
+
+[[rooms]]
+id = "qq:group/9001"
+adapter_id = "qq"
+
+[[rooms]]
+id = "agent:doubao/room-1"
+adapter_id = "doubao"
+
+[[merged_rooms]]
+id = "M"
+rooms = ["qq:group/9001", "agent:doubao/room-1"]
+
+[[adapters]]
+adapter_id = "qq"
+command = "{onebot_bin}"
+args = ["--adapter-id", "qq", "--account", "qq", "--url", "{url}", "--rooms", "qq:group/9001", "--no-avatars"]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[adapters]]
+adapter_id = "doubao"
+command = "{acp_adapter_bin}"
+args = ["--config", "{agent_config_path}"]
+startup_timeout_secs = 5
+deliver_timeout_secs = 5
+
+[[plugins]]
+plugin_id = "official.permission"
+command = "{plugin_bin}"
+args = ["--state", "{perm_state}"]
+startup_timeout_secs = 5
+request_timeout_secs = 5
+"#,
+        db_path = db_path.display(),
+        onebot_bin = onebot_bin,
+        url = server.url,
+        acp_adapter_bin = acp_adapter_bin,
+        agent_config_path = agent_config_path.display(),
+        plugin_bin = plugin_bin,
+        perm_state = perm_state.display(),
+    );
+    let config = GatewayConfig::from_toml_str(&config_text).unwrap();
+    let bootstrap = BootstrapConfig::from_toml_str(
+        r#"
+[permission]
+mode = "plugin"
+authority = "official.permission"
+"#,
+    )
+    .unwrap();
+    let mut gateway = Gateway::new(config, &bootstrap).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    server
+        .events
+        .send(onebot_group_message(111, 7001, "/perm help"))
+        .unwrap();
+    let help_action = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        match server.actions.try_recv() {
+            Ok(action) => {
+                if action.to_string().contains("用法") {
+                    break action;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("onebot closed"),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for /perm help reply");
+    };
+    assert_eq!(help_action["action"], "send_group_msg");
+    assert!(help_action.to_string().contains("/perm member set"));
+
+    let endpoint = gateway.mcp_endpoint().to_string();
+    let token = gateway.mcp_token().to_string();
+    let (mcp_tx, mcp_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let response = mcp_call(
+            &endpoint,
+            &token,
+            "agent:doubao/room-1",
+            "doubao",
+            "ccb:su",
+            json!({
+                "target": {"room_id": "qq:group/9001", "sender_id": "222"},
+                "action": {
+                    "action_type": "ccb:send",
+                    "target_kind": "room",
+                    "target_id": "qq:group/9001",
+                    "args": {"content": {"text": "su-approved-e2e"}}
+                }
+            }),
+        );
+        let _ = mcp_tx.send(response);
+    });
+    let pending = loop {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        match mcp_rx.try_recv() {
+            Ok(response) => break response,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("mcp caller exited"),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for ccb:su response");
+    };
+    assert_eq!(pending["result"]["ok"], true, "{pending}");
+    assert_eq!(pending["result"]["value"]["status"], "pending", "{pending}");
+    let ticket = pending["result"]["value"]["ticket_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    server
+        .events
+        .send(onebot_group_message(222, 7002, &format!("/approve {ticket}")))
+        .unwrap();
+    let mut delivered = false;
+    while Instant::now() < deadline && !delivered {
+        gateway.tick(Duration::from_millis(10)).unwrap();
+        while let Ok(action) = server.actions.try_recv() {
+            if action.to_string().contains("su-approved-e2e") {
+                delivered = true;
+            }
+        }
+    }
+    assert!(delivered, "approved inner ccb:send was not delivered");
+
+    let journal = gateway.runtime().bus().permissions().journal();
+    assert!(journal.records().iter().any(|record| {
+        record.request.tool == "ccb:send"
+            && record.request.effective_sender.room_id.as_str() == "qq:group/9001"
+            && record.request.effective_sender.sender_id.as_str() == "222"
+            && record.audit.verdict == ccb_proto::permission::Verdict::Allow
+    }), "{:?}", journal.records());
+    drop(journal);
+
+    gateway.shutdown();
+    server.join.join().unwrap();
+    for path in [db_path, perm_state, agent_sessions_path, agent_config_path] {
+        let _ = std::fs::remove_file(path);
+    }
 }
