@@ -31,7 +31,7 @@ request_timeout_secs = 360
 
 `content:extract` 强制显式 `extractor`；未给 `url`/`id`、传 `out_dir` 或非 http/https URL 都会返回错误。默认硬超时 300 秒，可通过 `timeout_ms` 覆盖。
 
-`ccb_send_content` 是一份可直接传给 `ccb:send` 的规范 content：`text` 是面向人类的可读摘要（标题、类型、提取器、文件名与可读大小，不显示本地绝对路径），`segments` 按顺序包含该文本段和 `file` 段（`path` 指向受管目录内的文件，`name`/`size` 已填充）。工具调用本身不直接发布消息，Agent 下一步用 `ccb:send` 发送这份 content 即可由适配器渲染文本并上传附件。
+`ccb_send_content` 是一份可直接传给 `ccb:send` 的规范 content：`text` 是面向人类的可读摘要（标题、类型、提取器、文件名与可读大小，不显示本地绝对路径），`segments` 以结构化 `card` 摘要段开头，后面是 `file` 段（`path` 指向受管目录内的文件，`name`/`size` 已填充）；当文件数超过 9 个时回退为文本摘要段，避免 Discord 的 10 个附件上限因 card 图片挤掉文件。适配器按目标房间 `settings.card.render` 将 card 渲染为图片或文本，`file` 段始终作为附件上传。工具调用本身不直接发布消息，Agent 下一步用 `ccb:send` 发送这份 content 即可。
 
 ### 人类指令
 
@@ -42,7 +42,7 @@ request_timeout_secs = 360
 - `/content candidates <url>`
 - `/content extract <extractor> <url-or-id>`
 
-指令结果是面向人类的可读内容，不返回 JSON：`extractors`/`candidates` 输出中文说明；`extract` 成功后直接返回规范回复内容（摘要文本段 + `file` 段），OneBot/Discord 等适配器按现有规范内容渲染直接发送文字与附件；不会接受额外输出路径。指令调用与工具调用共用同一 Service，但当前宿主对插件请求是同步等待：视频下载等长操作完成前会占用该次插件调用；必要时在 `gateway.toml` 调大 `request_timeout_secs`。
+指令结果面向人类可读、不返回 JSON：`help`、`extractors`、`candidates` 和成功 `extract` 都返回结构化 `card` 段；成功提取的 content 还附带规范 `file` 段。OneBot/Discord 按目标房间 `settings.card.render`（`image` / `text`，缺省文本）渲染 card，并直接上传文件附件；渲染失败自动回退文本；ACP 强制文本。错误与用法提示保持纯文本。指令不接受额外输出路径。指令调用与工具调用共用同一 Service，但当前宿主对插件请求是同步等待：视频下载等长操作完成前会占用该次插件调用；必要时在 `gateway.toml` 调大 `request_timeout_secs`。
 
 ## 2. cua-sandbox（仅 Agent 工具面）
 
