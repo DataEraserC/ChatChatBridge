@@ -4,7 +4,7 @@
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{MergedRoomId, PluginId, RoomId, SenderId};
 use ccb_proto::permission::{
-    Approval, PermissionChars, PermissionRequest, TargetRef, TargetRefKind, Verdict,
+    Approval, PermissionChars, PermissionRequest, TargetRef, TargetRefKind, ToolClass, Verdict,
 };
 use ccb_proto::plugin::{
     ApprovalPolicy, CommandDescriptor, PluginCapability, PluginManifest, PluginTransport,
@@ -14,8 +14,9 @@ use ccb_proto::plugin_wire::{
     PluginResult, PluginToHost,
 };
 use ccb_proto::room::SenderRef;
+use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -25,6 +26,79 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SYSTEM_ADMIN_ROLE: &str = "system_admin";
 const WILDCARD: &str = "*";
+const MANAGE_TOOL: &str = "permission:manage";
+fn default_role_target_kind() -> TargetRefKind {
+    TargetRefKind::MergedRoom
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum ManageOp {
+    MemberList { merged_room_id: String },
+    MemberGet { merged_room_id: String, room_id: String, sender_id: String },
+    MemberSet { merged_room_id: String, room_id: String, sender_id: String, permission_chars: Vec<String> },
+    MemberRemove { merged_room_id: String, room_id: String, sender_id: String },
+    RoleList { merged_room_id: String },
+    RoleSet {
+        merged_room_id: String,
+        role: String,
+        permission_chars: Vec<String>,
+        #[serde(default = "default_role_target_kind")]
+        target_kind: TargetRefKind,
+        #[serde(default)]
+        delegable: bool,
+    },
+    RoleRemove { merged_room_id: String, role: String },
+    Assign {
+        merged_room_id: String,
+        room_id: String,
+        sender_id: String,
+        role: String,
+        target_kind: TargetRefKind,
+        target_id: String,
+    },
+    Revoke {
+        merged_room_id: String,
+        room_id: String,
+        sender_id: String,
+        role: String,
+        target_kind: TargetRefKind,
+        target_id: String,
+    },
+    Bindings { merged_room_id: String, room_id: String, sender_id: String },
+}
+
+impl ManageOp {
+    fn merged_room_id(&self) -> &str {
+        match self {
+            Self::MemberList { merged_room_id }
+            | Self::MemberGet { merged_room_id, .. }
+            | Self::MemberSet { merged_room_id, .. }
+            | Self::MemberRemove { merged_room_id, .. }
+            | Self::RoleList { merged_room_id }
+            | Self::RoleSet { merged_room_id, .. }
+            | Self::RoleRemove { merged_room_id, .. }
+            | Self::Assign { merged_room_id, .. }
+            | Self::Revoke { merged_room_id, .. }
+            | Self::Bindings { merged_room_id, .. } => merged_room_id,
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::MemberList { .. } => "member_list",
+            Self::MemberGet { .. } => "member_get",
+            Self::MemberSet { .. } => "member_set",
+            Self::MemberRemove { .. } => "member_remove",
+            Self::RoleList { .. } => "role_list",
+            Self::RoleSet { .. } => "role_set",
+            Self::RoleRemove { .. } => "role_remove",
+            Self::Assign { .. } => "assign",
+            Self::Revoke { .. } => "revoke",
+            Self::Bindings { .. } => "bindings",
+        }
+    }
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS members (
@@ -469,6 +543,613 @@ fn validate_approver(
     )
 }
 
+fn parse_chars_vec(values: &[String]) -> Result<PermissionChars, String> {
+    let mut chars = PermissionChars::default();
+    if values.is_empty() {
+        return Ok(chars);
+    }
+    if values.len() == 1 && values[0].trim() == "-" {
+        return Ok(chars);
+    }
+    for value in values {
+        for part in value.split(',') {
+            let part = part.trim();
+            if part.is_empty() || part == "-" {
+                return Err(format!("invalid permission_chars {values:?}"));
+            }
+            chars.insert(part.to_string());
+        }
+    }
+    Ok(chars)
+}
+
+fn effective_capabilities(
+    connection: &Connection,
+    member: i64,
+    target: &TargetRef,
+) -> Result<BTreeSet<String>, String> {
+    let mut capabilities = member_permissions(connection, member)?.0;
+    let mut statement = connection
+        .prepare(
+            "SELECT rp.capability FROM member_roles mr \
+             JOIN role_permissions rp ON rp.role_id = mr.role_id \
+             WHERE mr.member_id = ?1 \
+               AND ((mr.target_kind = ?2 AND mr.target_id = ?3) \
+                    OR (mr.target_kind = 'global' AND mr.target_id = 'global'))",
+        )
+        .map_err(|error| format!("prepare effective capabilities: {error}"))?;
+    let rows = statement
+        .query_map(
+            params![member, target_kind_str(target.kind), target.id],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| format!("query effective capabilities: {error}"))?;
+    for row in rows {
+        capabilities.insert(row.map_err(|error| format!("read effective capability: {error}"))?);
+    }
+    Ok(capabilities)
+}
+
+fn subset_of(actor: &BTreeSet<String>, required: &BTreeSet<String>) -> bool {
+    actor.contains(WILDCARD) || required.is_subset(actor)
+}
+
+struct RoleInfo {
+    delegable: bool,
+    target_kind: String,
+    permissions: BTreeSet<String>,
+}
+
+fn role_info(connection: &Connection, name: &str) -> Result<Option<RoleInfo>, String> {
+    let row: Option<(i64, bool, String)> = connection
+        .query_row(
+            "SELECT id, delegable, target_kind FROM roles WHERE name = ?1",
+            params![name],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| format!("query role {name}: {error}"))?;
+    let Some((role_id, delegable, target_kind)) = row else {
+        return Ok(None);
+    };
+    let mut statement = connection
+        .prepare("SELECT capability FROM role_permissions WHERE role_id = ?1")
+        .map_err(|error| format!("prepare role permissions: {error}"))?;
+    let rows = statement
+        .query_map(params![role_id], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("query role permissions: {error}"))?;
+    let mut permissions = BTreeSet::new();
+    for row in rows {
+        permissions.insert(row.map_err(|error| format!("read role permission: {error}"))?);
+    }
+    Ok(Some(RoleInfo {
+        delegable,
+        target_kind,
+        permissions,
+    }))
+}
+
+fn authorize_manage(
+    connection: &Connection,
+    actor: &SenderRef,
+    op: &ManageOp,
+) -> Result<(), String> {
+    let merged = op.merged_room_id();
+    if merged.trim().is_empty() {
+        return Err("merged_room_id must not be empty".into());
+    }
+    let Some(member) = member_id(
+        connection,
+        merged,
+        actor.room_id.as_str(),
+        actor.sender_id.as_str(),
+    )?
+    else {
+        return Err(format!(
+            "permission denied: {} is not a member of mergedroom {merged}",
+            actor.sender_id.as_str()
+        ));
+    };
+    let admin = is_system_admin(connection, Some(merged), actor)?;
+    let capabilities = effective_capabilities(connection, member, &TargetRef::merged_room(merged))?;
+    let elevated = admin || capabilities.contains(WILDCARD);
+    if !elevated && !capabilities.contains("m") {
+        return Err("permission denied: requires permission char m or system_admin".into());
+    }
+    match op {
+        ManageOp::RoleSet { .. } | ManageOp::RoleRemove { .. } => {
+            if !elevated {
+                return Err("permission denied: role management requires system_admin".into());
+            }
+        }
+        ManageOp::MemberSet {
+            merged_room_id,
+            room_id,
+            sender_id,
+            permission_chars,
+        } => {
+            let new_permissions = parse_chars_vec(permission_chars)?;
+            if !elevated {
+                let target = parse_sender(room_id, sender_id)?;
+                if let Some(target_id) =
+                    member_id(connection, merged_room_id, room_id, sender_id)?
+                {
+                    if is_system_admin(connection, Some(merged_room_id), &target)? {
+                        return Err("permission denied: cannot modify system_admin".into());
+                    }
+                    let existing = member_permissions(connection, target_id)?.0;
+                    if !subset_of(&capabilities, &existing) {
+                        return Err(
+                            "permission denied: target has capabilities you do not hold".into(),
+                        );
+                    }
+                }
+                if !subset_of(&capabilities, &new_permissions.0) {
+                    return Err(
+                        "permission denied: cannot grant capabilities you do not hold".into(),
+                    );
+                }
+            }
+        }
+        ManageOp::MemberRemove {
+            merged_room_id,
+            room_id,
+            sender_id,
+        } => {
+            if !elevated {
+                let target = parse_sender(room_id, sender_id)?;
+                if let Some(target_id) =
+                    member_id(connection, merged_room_id, room_id, sender_id)?
+                {
+                    if is_system_admin(connection, Some(merged_room_id), &target)? {
+                        return Err("permission denied: cannot remove system_admin".into());
+                    }
+                    let existing = member_permissions(connection, target_id)?.0;
+                    if !subset_of(&capabilities, &existing) {
+                        return Err(
+                            "permission denied: target has capabilities you do not hold".into(),
+                        );
+                    }
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT r.name, mr.target_kind, mr.target_id FROM member_roles mr \
+                             JOIN roles r ON r.id = mr.role_id WHERE mr.member_id = ?1",
+                        )
+                        .map_err(|error| format!("prepare member roles: {error}"))?;
+                    let rows = statement
+                        .query_map(params![target_id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })
+                        .map_err(|error| format!("query member roles: {error}"))?;
+                    for row in rows {
+                        let (role, binding_kind, binding_id) =
+                            row.map_err(|error| format!("read member role: {error}"))?;
+                        let Some(info) = role_info(connection, &role)? else {
+                            continue;
+                        };
+                        if role == SYSTEM_ADMIN_ROLE
+                            || !info.delegable
+                            || binding_kind != "merged_room"
+                            || binding_id != *merged_room_id
+                            || !subset_of(&capabilities, &info.permissions)
+                        {
+                            return Err(
+                                "permission denied: target has role bindings you cannot manage"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ManageOp::Assign {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        }
+        | ManageOp::Revoke {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        } => {
+            if !elevated {
+                let Some(info) = role_info(connection, role)? else {
+                    return Err(format!("role {role} not found"));
+                };
+                if role == SYSTEM_ADMIN_ROLE
+                    || !info.delegable
+                    || info.target_kind != "merged_room"
+                {
+                    return Err(
+                        "permission denied: role is not delegable by this manager".into(),
+                    );
+                }
+                if *target_kind != TargetRefKind::MergedRoom || target_id != merged_room_id {
+                    return Err(
+                        "permission denied: managers may only bind roles to their own mergedroom"
+                            .into(),
+                    );
+                }
+                if !subset_of(&capabilities, &info.permissions) {
+                    return Err(
+                        "permission denied: cannot assign capabilities you do not hold".into(),
+                    );
+                }
+                let target = parse_sender(room_id, sender_id)?;
+                if is_system_admin(connection, Some(merged), &target)? {
+                    return Err("permission denied: cannot modify system_admin".into());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn execute_op(
+    connection: &mut Connection,
+    op: &ManageOp,
+    granted_by: Option<String>,
+) -> Result<Value, String> {
+    match op {
+        ManageOp::MemberList { merged_room_id } => {
+            list_members(connection, Some(merged_room_id))
+        }
+        ManageOp::MemberGet {
+            merged_room_id,
+            room_id,
+            sender_id,
+        } => {
+            let view = member_view(connection, merged_room_id, room_id, sender_id)?
+                .ok_or_else(|| "member not found".to_string())?;
+            serde_json::to_value(view).map_err(|error| format!("encode member: {error}"))
+        }
+        ManageOp::MemberSet {
+            merged_room_id,
+            room_id,
+            sender_id,
+            permission_chars,
+        } => {
+            let chars = parse_chars_vec(permission_chars)?;
+            let view = set_member(connection, merged_room_id, room_id, sender_id, &chars)?;
+            serde_json::to_value(view).map_err(|error| format!("encode member: {error}"))
+        }
+        ManageOp::MemberRemove {
+            merged_room_id,
+            room_id,
+            sender_id,
+        } => {
+            let view = remove_member(connection, merged_room_id, room_id, sender_id)?;
+            serde_json::to_value(view).map_err(|error| format!("encode member: {error}"))
+        }
+        ManageOp::RoleList { .. } => role_list(connection),
+        ManageOp::RoleSet {
+            role,
+            permission_chars,
+            target_kind,
+            delegable,
+            ..
+        } => {
+            let chars = parse_chars_vec(permission_chars)?;
+            set_role(connection, role, &chars, *target_kind, *delegable)
+        }
+        ManageOp::RoleRemove { role, .. } => {
+            let builtin: bool = connection
+                .query_row(
+                    "SELECT builtin FROM roles WHERE name = ?1",
+                    params![role],
+                    |row| Ok(row.get::<_, i64>(0)? != 0),
+                )
+                .optional()
+                .map_err(|error| format!("query role: {error}"))?
+                .ok_or_else(|| format!("role {role} not found"))?;
+            if builtin {
+                return Err(format!("builtin role {role} cannot be removed"));
+            }
+            let bound: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM member_roles mr JOIN roles r ON r.id = mr.role_id WHERE r.name = ?1",
+                    params![role],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("count role bindings: {error}"))?;
+            if bound > 0 {
+                return Err(format!("role {role} is still assigned to {bound} binding(s)"));
+            }
+            connection
+                .execute("DELETE FROM roles WHERE name = ?1", params![role])
+                .map_err(|error| format!("delete role: {error}"))?;
+            Ok(json!({"removed": role}))
+        }
+        ManageOp::Assign {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        } => assign_role(
+            connection,
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            *target_kind,
+            target_id,
+            granted_by,
+        ),
+        ManageOp::Revoke {
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            target_kind,
+            target_id,
+        } => revoke_role(
+            connection,
+            merged_room_id,
+            room_id,
+            sender_id,
+            role,
+            *target_kind,
+            target_id,
+        ),
+        ManageOp::Bindings {
+            merged_room_id,
+            room_id,
+            sender_id,
+            ..
+        } => {
+            let id = member_id(connection, merged_room_id, room_id, sender_id)?
+                .ok_or_else(|| "member not found".to_string())?;
+            serde_json::to_value(member_bindings(connection, id)?)
+                .map_err(|error| format!("encode bindings: {error}"))
+        }
+    }
+}
+
+fn parse_manage_tokens(tokens: &[String]) -> Result<ManageOp, String> {
+    let require = |condition: bool, usage: &str| {
+        if condition {
+            Ok(())
+        } else {
+            Err(format!("usage: {usage}"))
+        }
+    };
+    let first = tokens.first().map(String::as_str);
+    let second = tokens.get(1).map(String::as_str);
+    match (first, second) {
+        (Some("member"), Some("list")) => {
+            require(tokens.len() == 3, "/perm member list <merged_room_id>")?;
+            Ok(ManageOp::MemberList {
+                merged_room_id: tokens[2].clone(),
+            })
+        }
+        (Some("member"), Some("get")) => {
+            require(tokens.len() == 5, "/perm member get <merged_room_id> <room_id> <sender_id>")?;
+            Ok(ManageOp::MemberGet {
+                merged_room_id: tokens[2].clone(),
+                room_id: tokens[3].clone(),
+                sender_id: tokens[4].clone(),
+            })
+        }
+        (Some("member"), Some("set")) => {
+            require(tokens.len() == 6, "/perm member set <merged_room_id> <room_id> <sender_id> <chars|->")?;
+            Ok(ManageOp::MemberSet {
+                merged_room_id: tokens[2].clone(),
+                room_id: tokens[3].clone(),
+                sender_id: tokens[4].clone(),
+                permission_chars: vec![tokens[5].clone()],
+            })
+        }
+        (Some("member"), Some("remove")) => {
+            require(tokens.len() == 5, "/perm member remove <merged_room_id> <room_id> <sender_id>")?;
+            Ok(ManageOp::MemberRemove {
+                merged_room_id: tokens[2].clone(),
+                room_id: tokens[3].clone(),
+                sender_id: tokens[4].clone(),
+            })
+        }
+        (Some("role"), Some("list")) => {
+            require(tokens.len() == 3, "/perm role list <merged_room_id>")?;
+            Ok(ManageOp::RoleList {
+                merged_room_id: tokens[2].clone(),
+            })
+        }
+        (Some("role"), Some("set")) => {
+            require(tokens.len() >= 5, "/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]")?;
+            let mut target_kind = TargetRefKind::MergedRoom;
+            let mut delegable = false;
+            let mut index = 5;
+            while index < tokens.len() {
+                match tokens[index].as_str() {
+                    "--target-kind" => {
+                        let value = tokens
+                            .get(index + 1)
+                            .ok_or_else(|| "--target-kind requires a value".to_string())?;
+                        target_kind = parse_target_kind(value)?;
+                        index += 2;
+                    }
+                    "--delegable" => {
+                        delegable = true;
+                        index += 1;
+                    }
+                    "--no-delegable" => {
+                        delegable = false;
+                        index += 1;
+                    }
+                    other => return Err(format!("unknown role set option {other}")),
+                }
+            }
+            Ok(ManageOp::RoleSet {
+                merged_room_id: tokens[2].clone(),
+                role: tokens[3].clone(),
+                permission_chars: vec![tokens[4].clone()],
+                target_kind,
+                delegable,
+            })
+        }
+        (Some("role"), Some("remove")) => {
+            require(tokens.len() == 4, "/perm role remove <merged_room_id> <role>")?;
+            Ok(ManageOp::RoleRemove {
+                merged_room_id: tokens[2].clone(),
+                role: tokens[3].clone(),
+            })
+        }
+        (Some("assign"), _) => {
+            require(tokens.len() == 7, "/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            Ok(ManageOp::Assign {
+                merged_room_id: tokens[1].clone(),
+                room_id: tokens[2].clone(),
+                sender_id: tokens[3].clone(),
+                role: tokens[4].clone(),
+                target_kind: parse_target_kind(&tokens[5])?,
+                target_id: tokens[6].clone(),
+            })
+        }
+        (Some("revoke"), _) => {
+            require(tokens.len() == 7, "/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            Ok(ManageOp::Revoke {
+                merged_room_id: tokens[1].clone(),
+                room_id: tokens[2].clone(),
+                sender_id: tokens[3].clone(),
+                role: tokens[4].clone(),
+                target_kind: parse_target_kind(&tokens[5])?,
+                target_id: tokens[6].clone(),
+            })
+        }
+        (Some("bindings"), _) => {
+            require(tokens.len() == 4, "/perm bindings <merged_room_id> <room_id> <sender_id>")?;
+            Ok(ManageOp::Bindings {
+                merged_room_id: tokens[1].clone(),
+                room_id: tokens[2].clone(),
+                sender_id: tokens[3].clone(),
+            })
+        }
+        _ => Err("usage: /perm member|role|assign|revoke|bindings ...".into()),
+    }
+}
+
+fn handle_manage_command(
+    state_path: &Path,
+    invocation: &CommandInvocation,
+) -> Result<PluginCommandResult, String> {
+    let tokens: Vec<String> = invocation
+        .raw_args
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let op = match parse_manage_tokens(&tokens) {
+        Ok(op) => op,
+        Err(message) => {
+            return Ok(PluginCommandResult::Error {
+                code: ErrorCode::InvalidArgument,
+                message,
+            });
+        }
+    };
+    let mut connection = match open_db(state_path) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return Ok(PluginCommandResult::Error {
+                code: ErrorCode::Internal,
+                message: format!("permission database unavailable: {error}"),
+            });
+        }
+    };
+    let granted_by = format!(
+        "{}/{}",
+        invocation.sender.room_id.as_str(),
+        invocation.sender.sender_id.as_str()
+    );
+    let result = authorize_manage(&connection, &invocation.sender, &op)
+        .and_then(|()| execute_op(&mut connection, &op, Some(granted_by)));
+    match result {
+        Ok(value) => {
+            let text = format!(
+                "permission {}: {}",
+                op.name(),
+                serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
+            );
+            Ok(PluginCommandResult::Handled {
+                action: CommandAction::Reply {
+                    speaker: "tool:permission".into(),
+                    content: json!({"text": text, "result": value}),
+                },
+            })
+        }
+        Err(message) => Ok(PluginCommandResult::Error {
+            code: if message.starts_with("permission denied") {
+                ErrorCode::PermissionDenied
+            } else {
+                ErrorCode::InvalidArgument
+            },
+            message,
+        }),
+    }
+}
+
+fn handle_manage_tool(
+    state_path: &Path,
+    action: &ccb_proto::action::Action,
+) -> Result<Value, String> {
+    let op: ManageOp = serde_json::from_value(action.args.clone())
+        .map_err(|error| format!("invalid permission management args: {error}"))?;
+    let mut connection = open_db(state_path)?;
+    authorize_manage(&connection, &action.effective_sender, &op)?;
+    let granted_by = format!(
+        "{}/{}",
+        action.effective_sender.room_id.as_str(),
+        action.effective_sender.sender_id.as_str()
+    );
+    execute_op(&mut connection, &op, Some(granted_by))
+}
+
+fn manage_tool_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: MANAGE_TOOL.into(),
+        plugin_id: PluginId::new("official.permission"),
+        layer: ToolLayer::Curated,
+        class_a_f: ToolClass::C,
+        permission_chars: PermissionChars::from_iter(["m".to_string()]),
+        input_schema: json!({
+            "type": "object",
+            "required": ["op", "merged_room_id"],
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "member_list", "member_get", "member_set", "member_remove",
+                        "role_list", "role_set", "role_remove",
+                        "assign", "revoke", "bindings"
+                    ]
+                },
+                "merged_room_id": {"type": "string"},
+                "room_id": {"type": "string"},
+                "sender_id": {"type": "string"},
+                "permission_chars": {"type": "array", "items": {"type": "string"}},
+                "role": {"type": "string"},
+                "target_kind": {"type": "string", "enum": ["global", "merged_room", "account"]},
+                "target_id": {"type": "string"},
+                "delegable": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }),
+        execution: json!({"kind": "plugin"}),
+    }
+}
+
+
 fn find_approval<'a>(invocation: &'a CommandInvocation, handle: &str) -> Option<&'a Approval> {
     invocation.approvals.iter().find(|approval| {
         approval.ticket_id.as_str() == handle
@@ -481,6 +1162,9 @@ fn handle_command(
     state_path: &Path,
     invocation: &CommandInvocation,
 ) -> Result<PluginCommandResult, String> {
+    if invocation.handler == "manage" {
+        return handle_manage_command(state_path, invocation);
+    }
     let handle = invocation.raw_args.trim();
     if handle.is_empty() {
         return Ok(PluginCommandResult::Error {
@@ -549,11 +1233,15 @@ fn manifest() -> PluginManifest {
         id: PluginId::new("official.permission"),
         name: "CCB official permission plugin".into(),
         version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: [PluginCapability::Permission, PluginCapability::Command]
-            .into_iter()
-            .collect(),
+        capabilities: [
+            PluginCapability::Permission,
+            PluginCapability::Command,
+            PluginCapability::Tool,
+        ]
+        .into_iter()
+        .collect(),
         transport: PluginTransport::StdioJson,
-        tools: Vec::new(),
+        tools: vec![manage_tool_descriptor()],
         commands: vec![
             CommandDescriptor {
                 pattern: "approve".into(),
@@ -564,6 +1252,16 @@ fn manifest() -> PluginManifest {
                 pattern: "reject".into(),
                 handler: "reject".into(),
                 description: Some("reject a pending approval ticket".into()),
+            },
+            CommandDescriptor {
+                pattern: "perm".into(),
+                handler: "manage".into(),
+                description: Some("manage members, roles and role bindings".into()),
+            },
+            CommandDescriptor {
+                pattern: "permission".into(),
+                handler: "manage".into(),
+                description: Some("alias of /perm".into()),
             },
         ],
         config_schema: None,
@@ -656,15 +1354,20 @@ fn run_protocol(settings: &Settings) -> Result<(), String> {
                 )
                 .map_err(|error| format!("send validate result: {error}"))?;
             }
-            HostToPlugin::CallTool { request_id, .. } => {
+            HostToPlugin::CallTool { request_id, action } => {
+                let result = if action.action_type == MANAGE_TOOL {
+                    match handle_manage_tool(&settings.state_path, &action) {
+                        Ok(value) => PluginResult::Ok { value },
+                        Err(error) => PluginResult::Err { error },
+                    }
+                } else {
+                    PluginResult::Err {
+                        error: format!("official permission plugin has no tool {}", action.action_type),
+                    }
+                };
                 send(
                     &mut writer,
-                    &PluginToHost::CallToolResult {
-                        request_id,
-                        result: PluginResult::Err {
-                            error: "official permission plugin declares no tools".into(),
-                        },
-                    },
+                    &PluginToHost::CallToolResult { request_id, result },
                 )
                 .map_err(|error| format!("send call_tool result: {error}"))?;
             }

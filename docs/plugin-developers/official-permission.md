@@ -1,6 +1,6 @@
 # 官方权限插件：`ccb-plugin-official-permission`
 
-仓库内置的官方权限插件二进制为 `ccb-plugin-official-permission`，manifest `id = "official.permission"`，声明 `permission` 与 `command` 能力（实现 `/approve`、`/reject`）。v2 使用独立的 SQLite 数据库保存 RBAC 数据：成员按逻辑房间（mergedroom）划分，角色绑定到结构化 target。
+仓库内置的官方权限插件二进制为 `ccb-plugin-official-permission`，manifest `id = "official.permission"`，声明 `permission`、`command` 与 `tool` 能力（实现 `/approve`、`/reject`、管理指令，以及 `permission:manage` 工具）。v2 使用独立的 SQLite 数据库保存 RBAC 数据：成员按逻辑房间（mergedroom）划分，角色绑定到结构化 target。
 
 ## 1. 启动配置
 
@@ -58,7 +58,35 @@ member_roles(id, member_id, role_id, target_kind, target_id, granted_by, created
 - 其他被拒请求：使用 `--approver` 指定且为 system_admin 的成员；未指定时选择请求逻辑房间内按 `(room_id, sender_id)` 排序的第一个 system_admin；没有 system_admin 则 `Reject`。
 - `validate_approver` 与 `/approve`、`/reject` 实时校验：批准人必须等于票据 `approver`；`ccb:su` 票据要求该 target 是登记成员，其他票据要求其是 system_admin。
 
-## 4. 控制面 CLI
+## 4. 聊天内管理指令与 Agent 工具
+
+除本地 CLI 外，权限管理也可通过聊天指令和 Agent 工具完成，二者复用同一套数据库操作与授权规则。
+
+聊天指令（单条消息以 `/perm` 或 `/permission` 开头，支持人类或 Agent 通过 `ccb:send` 发出）：
+
+```text
+/perm member list <merged_room_id>
+/perm member get <merged_room_id> <room_id> <sender_id>
+/perm member set <merged_room_id> <room_id> <sender_id> <chars|->
+/perm member remove <merged_room_id> <room_id> <sender_id>
+/perm role list <merged_room_id>
+/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]
+/perm role remove <merged_room_id> <role>
+/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>
+/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>
+/perm bindings <merged_room_id> <room_id> <sender_id>
+```
+
+Agent 工具：`permission:manage`（Curated 层、Class C、权限字符 `m`），参数 `{ "op": "...", "merged_room_id": "...", ... }`，`op` 取值与上面的子命令对应：`member_list`、`member_get`、`member_set`、`member_remove`、`role_list`、`role_set`、`role_remove`、`assign`、`revoke`、`bindings`。多字符权限用 `permission_chars` 数组传递。
+
+授权规则：
+
+- 调用者必须是目标 `merged_room_id` 的登记成员，并且在该逻辑房间拥有 `system_admin`（或通配 `*`）或权限字符 `m`；聊天指令由插件在命令处理时校验，工具调用先经过宿主 `PermissionRequest` 判定再由插件二次校验。
+- `role set` / `role remove` 是全局角色定义管理，只允许 `system_admin`（或通配 `*`）。
+- 普通 `m` 管理者只能在目标 mergedroom 内管理：不能修改或移除 `system_admin`；不能授予或改动调用者自己不具备的权限字符/角色权限；只能分配 `delegable = true`、`target_kind = merged_room` 且 target 等于当前 mergedroom 的角色，不能分配或撤销 `system_admin`；不能移除带有超出自身管理范围的角色绑定的成员。
+- CLI 仍作为本地引导入口，不经过聊天指令/工具授权。
+
+## 5. 控制面 CLI
 
 CLI 只操作本地 SQLite，不暴露成员隐私到聊天平台：
 
@@ -87,7 +115,7 @@ ccb-plugin-official-permission --state "$DB" assign prod-verify qq:group/123 adm
 
 `member set` 整条替换成员直授字符；角色通过 `assign`/`revoke` 单独管理。角色绑定的 target kind 必须与角色的 `target_kind` 一致；`system_admin` 只能绑定 `global/global`。为避免锁死，任何会移除最后一个 system_admin 的 CLI 操作都会失败。
 
-## 5. 失败与安全语义
+## 6. 失败与安全语义
 
 - SQLite 文件不存在时会初始化空库和内置 `system_admin` 角色：所有成员判定 `deny`；需用 CLI 初始化成员。
 - 数据库损坏/不可读时，`evaluate_permission` 直接返回 `Deny`（不会返回错误触发宿主 strict fallback 放宽权限）；审批策略和批准人校验返回错误，`/approve`、`/reject` 返回显式错误。

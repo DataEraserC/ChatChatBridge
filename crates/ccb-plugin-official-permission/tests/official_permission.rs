@@ -1,4 +1,5 @@
 use ccb_extension::plugin_host::{PluginCommandError, PluginProcessConfig, start_plugin};
+use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::ids::{
     ActionId, ApprovalId, MergedRoomId, PluginId, RequestId, RoomId, SenderId, TicketId,
 };
@@ -586,5 +587,165 @@ fn cli_prevents_last_admin_lockout_and_manages_roles() {
         &["revoke", "M1", "P1", "admin", "ops", "merged_room", "M1"],
     );
     cli_ok(&state, &["role", "remove", "ops"]);
+    let _ = fs::remove_file(&state);
+}
+
+#[test]
+fn management_command_and_tool_paths_authorize_and_mutate() {
+    let state = temp_state("manage");
+    cli_ok(&state, &["member", "set", "M1", "P1", "admin", "s"]);
+    cli_ok(
+        &state,
+        &[
+            "assign",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
+    );
+    cli_ok(&state, &["member", "set", "M1", "P1", "bob", "s"]);
+    cli_ok(&state, &["member", "set", "M1", "P1", "manager", "s,m,d"]);
+    let plugin = start(&state, &[]);
+    let handle = plugin.handle.clone();
+    assert!(
+        handle
+            .manifest()
+            .tools
+            .iter()
+            .any(|tool| tool.name == "permission:manage")
+    );
+    assert!(
+        handle
+            .manifest()
+            .commands
+            .iter()
+            .any(|command| command.pattern == "perm")
+    );
+    let admin = sender("P1", "admin");
+    let manager = sender("P1", "manager");
+    let bob = sender("P1", "bob");
+
+    let replied = handle
+        .invoke_command(&invocation(
+            "manage",
+            "member set M1 P1 alice s,r",
+            admin.clone(),
+            vec![],
+        ))
+        .unwrap();
+    assert!(matches!(
+        replied,
+        PluginCommandResult::Handled {
+            action: CommandAction::Reply { .. }
+        }
+    ));
+    assert!(cli_ok(&state, &["member", "get", "M1", "P1", "alice"]).contains("\"r\""));
+
+    let denied = handle
+        .invoke_command(&invocation("manage", "member list M1", bob.clone(), vec![]))
+        .unwrap_err();
+    assert!(
+        matches!(
+            denied,
+            PluginCommandError::Plugin {
+                code: ccb_proto::error::ErrorCode::PermissionDenied,
+                ..
+            }
+        ),
+        "unexpected error: {denied:?}"
+    );
+
+    let denied_grant = handle
+        .invoke_command(&invocation(
+            "manage",
+            "member set M1 P1 bob s,u",
+            manager.clone(),
+            vec![],
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            denied_grant,
+            PluginCommandError::Plugin {
+                code: ccb_proto::error::ErrorCode::PermissionDenied,
+                ..
+            }
+        ),
+        "unexpected error: {denied_grant:?}"
+    );
+    let denied_role = handle
+        .invoke_command(&invocation(
+            "manage",
+            "role set M1 ops d --target-kind merged_room",
+            manager.clone(),
+            vec![],
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            denied_role,
+            PluginCommandError::Plugin {
+                code: ccb_proto::error::ErrorCode::PermissionDenied,
+                ..
+            }
+        ),
+        "unexpected error: {denied_role:?}"
+    );
+    handle
+        .invoke_command(&invocation(
+            "manage",
+            "assign M1 P1 bob ops merged_room M1",
+            admin.clone(),
+            vec![],
+        ))
+        .unwrap_err();
+    handle
+        .invoke_command(&invocation(
+            "manage",
+            "role set M1 ops d --target-kind merged_room --delegable",
+            admin.clone(),
+            vec![],
+        ))
+        .unwrap();
+    handle
+        .invoke_command(&invocation(
+            "manage",
+            "assign M1 P1 bob ops merged_room M1",
+            manager.clone(),
+            vec![],
+        ))
+        .unwrap();
+
+    let action = |who: SenderRef, args: serde_json::Value| Action {
+        id: ActionId::new("act-manage"),
+        action_type: "permission:manage".into(),
+        source_room_id: RoomId::new("P1"),
+        sender: who.clone(),
+        effective_sender: who,
+        target_kind: TargetKind::MergedRoom,
+        target_id: "M1".into(),
+        args,
+        permission_chars: PermissionChars::from_iter(["m".to_string()]),
+        status: ActionStatus::Pending,
+    };
+    let listed = handle
+        .call_tool(&action(
+            admin.clone(),
+            json!({"op": "member_list", "merged_room_id": "M1"}),
+        ))
+        .unwrap();
+    assert!(listed.to_string().contains("alice"));
+    let denied_tool = handle
+        .call_tool(&action(
+            bob.clone(),
+            json!({"op": "member_list", "merged_room_id": "M1"}),
+        ))
+        .unwrap_err();
+    assert!(denied_tool.contains("permission denied"), "{denied_tool}");
+
+    handle.shutdown();
     let _ = fs::remove_file(&state);
 }

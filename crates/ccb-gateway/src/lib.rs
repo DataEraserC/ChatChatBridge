@@ -2028,7 +2028,7 @@ fn build_action_target(
     source_room_id: &str,
     args: Value,
 ) -> Result<(TargetKind, String, Value), String> {
-    if name == CCB_DISPATCH
+    if (name == CCB_DISPATCH || name == "permission:manage")
         && let Some(merged) = args
             .get("merged_room_id")
             .and_then(Value::as_str)
@@ -2272,6 +2272,19 @@ request_timeout_secs = 2
         assert_eq!(kind, TargetKind::Room);
         assert_eq!(id, "agent:r");
         assert_eq!(args, json!({"content": {"text": "hi"}}));
+    }
+
+    #[test]
+    fn permission_manage_mcp_args_target_merged_room() {
+        let (kind, id, args) = build_action_target(
+            "permission:manage",
+            "agent:r",
+            json!({"op": "member_list", "merged_room_id": "M1"}),
+        )
+        .unwrap();
+        assert_eq!(kind, TargetKind::MergedRoom);
+        assert_eq!(id, "M1");
+        assert_eq!(args["op"], "member_list");
     }
 
     #[test]

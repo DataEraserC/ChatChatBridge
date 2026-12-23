@@ -491,6 +491,12 @@ fn explicit_merged_room_for_action(action: &Action) -> Option<MergedRoomId> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(MergedRoomId::new),
+        "permission:manage" => action
+            .args
+            .get("merged_room_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(MergedRoomId::new),
         CCB_SU => {
             let inner = action.args.get("action")?;
             if let Some(id) = inner
