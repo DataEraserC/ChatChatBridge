@@ -1635,3 +1635,47 @@ fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
         assert_eq!(request.content["text"], "reply without known target");
     }
 }
+
+#[test]
+fn truncated_reply_context_includes_original_message_id_hint() {
+    let mut bridge = merged_three_rooms();
+    let long_text = "长".repeat(ccb_proto::content::QUOTE_PREVIEW_LIMIT + 20);
+    let original = accepted_id(bridge.ingest(envelope("P1", "long-1", &long_text)).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P2" => "discord-long-1",
+                "P3" => "agent-long-1",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let mut reply = envelope("P2", "discord-reply-long", "简短回复");
+    reply.reply_to_native_id = Some("discord-long-1".into());
+    accepted_id(bridge.ingest(reply).unwrap());
+    let seen: RefCell<Vec<DeliverRequest>> = RefCell::new(Vec::new());
+    bridge
+        .flush_outbox(|_, request| {
+            seen.borrow_mut().push(request);
+            Ok(DeliverOutcome::Sent {
+                native_id: format!("sent-{}", seen.borrow().len()),
+            })
+        })
+        .unwrap();
+    let seen = seen.borrow();
+    let to_agent = seen
+        .iter()
+        .find(|request| request.target_room_id == RoomId::new("P3"))
+        .unwrap();
+    assert_eq!(to_agent.reply_targets.len(), 1);
+    assert_eq!(to_agent.reply_targets[0].message_id, original);
+    let text = to_agent.reply_targets[0].text.as_deref().unwrap();
+    assert!(text.contains("内容过长已截断"), "{text}");
+    assert!(text.contains(original.as_str()), "{text}");
+    assert!(text.contains("ccb:query_messages"), "{text}");
+    assert!(text.ends_with("查询完整原文）"), "{text}");
+}

@@ -204,8 +204,7 @@ impl<R: Repository> Bridge<R> {
     fn allocate_room_snapshot_id(&mut self) -> RoomSnapshotId {
         loop {
             let seq = self.next_snapshot_id.fetch_add(1, Ordering::SeqCst) + 1;
-            let candidate =
-                RoomSnapshotId::new(format!("{}-rs-{}", self.bridge_id, seq));
+            let candidate = RoomSnapshotId::new(format!("{}-rs-{}", self.bridge_id, seq));
             if self.repo.get_room_snapshot(&candidate).is_none() {
                 return candidate;
             }
@@ -215,8 +214,7 @@ impl<R: Repository> Bridge<R> {
     fn allocate_sender_snapshot_id(&mut self) -> SenderSnapshotId {
         loop {
             let seq = self.next_snapshot_id.fetch_add(1, Ordering::SeqCst) + 1;
-            let candidate =
-                SenderSnapshotId::new(format!("{}-ss-{}", self.bridge_id, seq));
+            let candidate = SenderSnapshotId::new(format!("{}-ss-{}", self.bridge_id, seq));
             if self.repo.get_sender_snapshot(&candidate).is_none() {
                 return candidate;
             }
@@ -509,12 +507,23 @@ impl<R: Repository> Bridge<R> {
                 .as_ref()
                 .and_then(|snapshot_id| self.repo.get_sender_snapshot(snapshot_id))
                 .and_then(|snapshot| snapshot.display_name().map(str::to_string));
-            let preview = ccb_proto::content::quote_preview(&referenced.content);
+            let (preview, truncated) =
+                ccb_proto::content::quote_preview_with_truncated(&referenced.content);
+            let text = if preview.is_empty() {
+                None
+            } else if truncated {
+                Some(format!(
+                    "{preview}（内容过长已截断；原始消息 ID：{}，可用 ccb:query_messages 查询完整原文）",
+                    referenced.id.as_str()
+                ))
+            } else {
+                Some(preview)
+            };
             targets.push(ReplyTarget {
                 message_id: referenced.id,
                 speaker: referenced.speaker,
                 sender_name,
-                text: (!preview.is_empty()).then_some(preview),
+                text,
             });
         }
         targets
@@ -556,7 +565,6 @@ impl<R: Repository> Bridge<R> {
         replace_quote_segments(&message.content, quotes)
     }
 
-
     /// 目标房间显式声明不支持 `card` 时（`capabilities.card = false` 或
     /// `capabilities.card.supported = false`），在投递前把卡片段降级为文本段。
     fn downgrade_unsupported_cards(&self, content: Value, target_room_id: &RoomId) -> Value {
@@ -578,7 +586,10 @@ impl<R: Repository> Bridge<R> {
         let Some(segments) = content.get("segments").and_then(Value::as_array) else {
             return content;
         };
-        if !segments.iter().any(|segment| segment.get("type").and_then(Value::as_str) == Some("card")) {
+        if !segments
+            .iter()
+            .any(|segment| segment.get("type").and_then(Value::as_str) == Some("card"))
+        {
             return content;
         }
         let rendered_text = ccb_proto::content::render_text(&content);

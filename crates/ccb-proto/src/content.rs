@@ -233,8 +233,16 @@ impl ParsedContent {
     }
 }
 
+/// 被引用消息展示摘要的最大字符数。
+pub const QUOTE_PREVIEW_LIMIT: usize = 160;
+
 /// 被引用消息的展示摘要：过滤 `quote` 自身后渲染，并截断到适合引用块的短文本。
 pub fn quote_preview(content: &Value) -> String {
+    quote_preview_with_truncated(content).0
+}
+
+/// 与 [`quote_preview`] 相同，同时报告摘要是否因过长被截断。
+pub fn quote_preview_with_truncated(content: &Value) -> (String, bool) {
     let text = match parse_content(content) {
         Ok(parsed) => parsed
             .segments
@@ -245,11 +253,12 @@ pub fn quote_preview(content: &Value) -> String {
         Err(_) => render_text(content),
     };
     let trimmed = text.trim();
-    let mut out: String = trimmed.chars().take(160).collect();
-    if trimmed.chars().count() > 160 {
+    let truncated = trimmed.chars().count() > QUOTE_PREVIEW_LIMIT;
+    let mut out: String = trimmed.chars().take(QUOTE_PREVIEW_LIMIT).collect();
+    if truncated {
         out.push('…');
     }
-    out
+    (out, truncated)
 }
 
 /// 校验媒体取回地址：必须是 http(s) URL。
@@ -359,8 +368,13 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
     })
 }
 
-fn parse_card_segment(object: &serde_json::Map<String, Value>) -> Result<crate::card::Card, String> {
-    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "type" | "card")) {
+fn parse_card_segment(
+    object: &serde_json::Map<String, Value>,
+) -> Result<crate::card::Card, String> {
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "type" | "card"))
+    {
         return Err(format!("unknown card segment field: {key}"));
     }
     let value = object
@@ -547,6 +561,21 @@ mod tests {
     }
 
     #[test]
+    fn quote_preview_reports_truncation() {
+        let short = json!({"text": "短消息"});
+        let (preview, truncated) = quote_preview_with_truncated(&short);
+        assert_eq!(preview, "短消息");
+        assert!(!truncated);
+
+        let long_text = "长".repeat(QUOTE_PREVIEW_LIMIT + 5);
+        let long = json!({"text": long_text});
+        let (preview, truncated) = quote_preview_with_truncated(&long);
+        assert!(truncated);
+        assert_eq!(preview.chars().count(), QUOTE_PREVIEW_LIMIT + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
     fn rejects_malformed_content_and_image_urls() {
         assert!(parse_content(&json!({})).is_err());
         assert!(parse_content(&json!({"segments": []})).is_err());
@@ -626,8 +655,10 @@ mod tests {
         assert!(render_text(&content).contains("当前房间：qq:group/1"));
         assert!(parse_content(&json!({"segments": [{"type": "card"}]})).is_err());
         assert!(
-            parse_content(&json!({"segments": [{"type": "card", "card": {"title": "x", "sections": []}}]}))
-                .is_err()
+            parse_content(
+                &json!({"segments": [{"type": "card", "card": {"title": "x", "sections": []}}]})
+            )
+            .is_err()
         );
     }
 

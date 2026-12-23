@@ -72,7 +72,7 @@ pub struct ReplyTarget {
     pub speaker: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
-    /// 被回复消息的纯文本摘要。
+    /// 被回复消息的纯文本摘要；因过长截断时附带原始 canonical MessageId 与查询提示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
