@@ -260,7 +260,8 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
         setup
             .runtime
             .approvals()
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -297,7 +298,12 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
     ));
     assert_eq!(setup.calls.get(), 0);
     assert_eq!(
-        approvals.lock().unwrap().approval(&approval_id).unwrap().status,
+        approvals
+            .lock()
+            .unwrap()
+            .approval(&approval_id)
+            .unwrap()
+            .status,
         ApprovalStatus::Pending
     );
 
@@ -449,17 +455,23 @@ fn approval_expires_and_cannot_be_approved_after_ttl() {
     let ticket_id = TicketId::new(value["ticket_id"].as_str().unwrap());
     let approval_id = ApprovalId::new(value["approval_id"].as_str().unwrap());
 
-    let expired = setup.runtime.approvals().lock().unwrap().approve_at_by_handle(
-        ticket_id.as_str(),
-        &approver,
-        t0 + Duration::from_secs(DEFAULT_APPROVAL_TTL_SECS + 1),
-    );
+    let expired = setup
+        .runtime
+        .approvals()
+        .lock()
+        .unwrap()
+        .approve_at_by_handle(
+            ticket_id.as_str(),
+            &approver,
+            t0 + Duration::from_secs(DEFAULT_APPROVAL_TTL_SECS + 1),
+        );
     assert_eq!(expired, Err(ApprovalError::Expired));
     assert_eq!(
         setup
             .runtime
             .approvals()
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -542,17 +554,19 @@ fn plugin_crash_invalidates_pending_approval() {
         setup
             .runtime
             .approvals()
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
         ApprovalStatus::Invalidated
     );
-    let approve_result = setup.runtime.approvals().lock().unwrap().approve_at_by_handle(
-        ticket_id.as_str(),
-        &approver,
-        Instant::now(),
-    );
+    let approve_result = setup
+        .runtime
+        .approvals()
+        .lock()
+        .unwrap()
+        .approve_at_by_handle(ticket_id.as_str(), &approver, Instant::now());
     assert_eq!(approve_result, Err(ApprovalError::Invalidated));
     assert_eq!(setup.calls.get(), 0);
 }
@@ -615,7 +629,8 @@ fn approver_validation_crash_invalidates_pending_approval() {
         setup
             .runtime
             .approvals()
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -1053,7 +1068,12 @@ fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
     let outcome = runtime
         .ingest_with_commands(
             &engine,
-            envelope("P2", "UserA", "n1", &format!("/approve {}", ticket.as_str())),
+            envelope(
+                "P2",
+                "UserA",
+                "n1",
+                &format!("/approve {}", ticket.as_str()),
+            ),
         )
         .unwrap();
     assert_eq!(outcome.approved.len(), 1);
@@ -1140,11 +1160,19 @@ fn approved_execution_is_queued_and_does_not_block_gateway() {
     let outcome = runtime
         .ingest_with_commands(
             &engine,
-            envelope("P2", "UserA", "n1", &format!("/approve {}", ticket.as_str())),
+            envelope(
+                "P2",
+                "UserA",
+                "n1",
+                &format!("/approve {}", ticket.as_str()),
+            ),
         )
         .unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(500), "approve took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "approve took {elapsed:?}"
+    );
     assert_eq!(outcome.approved.len(), 1);
     let queued = succeeded_value_value(&outcome.approved[0].result);
     assert_eq!(queued["status"], "queued");

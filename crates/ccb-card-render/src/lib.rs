@@ -222,7 +222,12 @@ fn render_svg(card: &Card, options: &CardRenderOptions) -> String {
         content_width,
         0,
     );
-    if let Some(subtitle) = card.subtitle.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(subtitle) = card
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         push_wrapped(
             &mut lines,
             &mut gap_before,
@@ -357,7 +362,12 @@ fn render_svg(card: &Card, options: &CardRenderOptions) -> String {
             }
         }
     }
-    if let Some(footer) = card.footer.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(footer) = card
+        .footer
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         push_wrapped(
             &mut lines,
             &mut gap_before,

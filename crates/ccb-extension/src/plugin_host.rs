@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -348,7 +348,8 @@ impl PluginHandle {
         invocation: &CommandInvocation,
     ) -> Result<PluginCommandResult, PluginCommandError> {
         self.inner
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .rpc_raw(
                 "invoke_command",
                 |request_id| HostToPlugin::InvokeCommand {
@@ -624,6 +625,7 @@ pub struct RemoteCommandHandler {
     handle: PluginHandle,
     handler: String,
     approvals: ApprovalHandle,
+    deferred: bool,
 }
 
 impl RemoteCommandHandler {
@@ -636,11 +638,22 @@ impl RemoteCommandHandler {
             handle,
             handler: handler.into(),
             approvals,
+            deferred: false,
         }
+    }
+
+    /// Let the gateway execute plugin commands on a background thread.
+    pub fn deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
     }
 }
 
 impl CommandHandler for RemoteCommandHandler {
+    fn deferred(&self) -> bool {
+        self.deferred
+    }
+
     fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError> {
         let sender = SenderRef::new(
             ctx.message.origin_room_id.clone(),
@@ -680,7 +693,8 @@ impl CommandHandler for RemoteCommandHandler {
                 CommandAction::Approve { handle } => {
                     let approved = self
                         .approvals
-                        .lock().unwrap()
+                        .lock()
+                        .unwrap()
                         .approve_at_by_handle(&handle, &sender, Instant::now())
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {
@@ -696,7 +710,8 @@ impl CommandHandler for RemoteCommandHandler {
                 CommandAction::Reject { handle, reason } => {
                     let rejected = self
                         .approvals
-                        .lock().unwrap()
+                        .lock()
+                        .unwrap()
                         .reject_at_by_handle(&handle, Instant::now())
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {

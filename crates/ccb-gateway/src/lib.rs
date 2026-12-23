@@ -29,10 +29,10 @@ use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, SenderBinding, WireResult};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
-use ccb_proto::message::DeliveryKey;
+use ccb_proto::message::{DeliveryKey, DeliveryStatus};
 use ccb_proto::permission::Approval;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
-use ccb_proto::port::PortError;
+use ccb_proto::port::{DeliverOutcome, PortError};
 use ccb_proto::profile::{AvatarData, RoomProfile};
 use ccb_proto::room::{AdapterConnectionConfig, AdapterRoomConfig, MergedRoom, Room, SenderRef};
 use ccb_proto::tool::ToolDescriptor;
@@ -216,11 +216,19 @@ impl PluginSlot {
     }
 }
 
+struct InflightDelivery {
+    adapter_id: String,
+    request_id: u64,
+    key: DeliveryKey,
+    started_at: Instant,
+}
+
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     external_adapters: BTreeMap<String, AdapterSlot>,
     plugins: BTreeMap<String, PluginSlot>,
     mcp_senders: HashMap<String, String>,
+    plugin_tools: BTreeSet<String>,
     mcp_listener: TcpListener,
     mcp_endpoint: String,
     mcp_token: String,
@@ -232,6 +240,7 @@ pub struct Gateway {
     database_path: String,
     last_config_fingerprint: String,
     last_reload_error: Option<String>,
+    inflight_deliveries: Vec<InflightDelivery>,
 }
 
 fn resolve_config_text(input: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
@@ -642,7 +651,7 @@ impl Gateway {
             let startup_timeout =
                 Duration::from_secs(adapter_config.startup_timeout_secs.unwrap_or(5));
             let deliver_timeout =
-                Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(10));
+                Duration::from_secs(adapter_config.deliver_timeout_secs.unwrap_or(300));
             let uses_db_config = config
                 .adapter_connections
                 .iter()
@@ -863,11 +872,21 @@ impl Gateway {
             runtime_config_fingerprint(&config, &bootstrap.permission, &vars_digest);
         let database_path = config.database_path.clone();
 
+        let plugin_tools: BTreeSet<String> = plugins
+            .values()
+            .flat_map(|slot| {
+                slot.expected_manifest
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.clone())
+            })
+            .collect();
         Ok(Self {
             runtime,
             external_adapters,
             plugins,
             mcp_senders,
+            plugin_tools,
             mcp_listener,
             mcp_endpoint,
             mcp_token,
@@ -879,6 +898,7 @@ impl Gateway {
             database_path,
             last_config_fingerprint,
             last_reload_error: None,
+            inflight_deliveries: Vec::new(),
         })
     }
 
@@ -921,9 +941,16 @@ impl Gateway {
         }
 
         if dirty || self.last_flush.elapsed() >= self.flush_interval {
-            self.flush_outbox();
+            let started = self.dispatch_outbox();
             self.last_flush = Instant::now();
+            if started > 0 {
+                // Give adapters that answer immediately a moment to post their
+                // DeliverResult; slow deliveries continue asynchronously.
+                std::thread::sleep(Duration::from_millis(3));
+                self.poll_external_adapters();
+            }
         }
+        self.expire_inflight_deliveries();
         Ok(())
     }
 
@@ -1032,6 +1059,33 @@ impl Gateway {
                                         error.code, error.message
                                     );
                                 }
+                                if let Some(CommandOutcome::Deferred {
+                                    command,
+                                    message_id,
+                                }) = &outcome.command.command
+                                {
+                                    let command = command.clone();
+                                    let worker_command = command.clone();
+                                    let message_id = message_id.clone();
+                                    let mut worker = self.runtime.fork_worker();
+                                    let spawned = std::thread::Builder::new()
+                                        .name(format!("ccb-command-{command}"))
+                                        .spawn(move || {
+                                            if let Err(error) =
+                                                worker.execute_deferred_command(&message_id)
+                                            {
+                                                eprintln!(
+                                                    "ccb-gateway: command /{worker_command} failed: {:?} {}",
+                                                    error.code, error.message
+                                                );
+                                            }
+                                        });
+                                    if let Err(error) = spawned {
+                                        eprintln!(
+                                            "ccb-gateway: cannot spawn command worker for /{command}: {error}"
+                                        );
+                                    }
+                                }
                                 WireResult::Ok {
                                     value: outcome.command.ingest,
                                 }
@@ -1116,10 +1170,30 @@ impl Gateway {
                             );
                         }
                     }
-                    AdapterEvent::Message(AdapterToHost::DeliverResult { .. }) => {
-                        eprintln!(
-                            "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
-                        );
+                    AdapterEvent::Message(AdapterToHost::DeliverResult { request_id, result }) => {
+                        let matched = self
+                            .inflight_deliveries
+                            .iter()
+                            .position(|inflight| {
+                                inflight.adapter_id == adapter_id
+                                    && inflight.request_id == request_id
+                            })
+                            .map(|index| self.inflight_deliveries.remove(index).key);
+                        if let Some(key) = matched {
+                            let outcome = match result {
+                                WireResult::Ok { value } => value,
+                                WireResult::Err { error } => DeliverOutcome::Failed {
+                                    error: error.message,
+                                    retryable: error.retryable,
+                                },
+                            };
+                            self.complete_delivery(key, outcome);
+                            dirty = true;
+                        } else {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
+                            );
+                        }
                     }
                     AdapterEvent::Message(AdapterToHost::DeliveryUpdate {
                         message_id,
@@ -1145,9 +1219,11 @@ impl Gateway {
                         match self
                             .runtime
                             .bridge_mut()
-                            .apply_delivery_update(key, outcome)
+                            .apply_delivery_update(key.clone(), outcome)
                         {
                             Ok(delivery) => {
+                                self.inflight_deliveries
+                                    .retain(|inflight| inflight.key != key);
                                 let detail = delivery
                                     .error
                                     .as_deref()
@@ -1181,12 +1257,17 @@ impl Gateway {
                 .get(&adapter_id)
                 .and_then(|slot| slot.adapter.as_ref())
                 .is_some_and(ExternalAdapter::is_running);
-            if !running
-                && let Some(slot) = self.external_adapters.get_mut(&adapter_id)
-                && slot.adapter.take().is_some()
-            {
-                let delay = slot.schedule_restart(Instant::now());
-                eprintln!("ccb-gateway: adapter {adapter_id} exited; restarting in {delay:?}");
+            if !running {
+                self.fail_inflight_for_adapter(
+                    &adapter_id,
+                    &format!("adapter {adapter_id} exited before delivery result"),
+                );
+                if let Some(slot) = self.external_adapters.get_mut(&adapter_id)
+                    && slot.adapter.take().is_some()
+                {
+                    let delay = slot.schedule_restart(Instant::now());
+                    eprintln!("ccb-gateway: adapter {adapter_id} exited; restarting in {delay:?}");
+                }
             }
         }
 
@@ -1405,7 +1486,7 @@ impl Gateway {
                 .get(&adapter_id)
                 .expect("adapter id collected from keys");
             let desired_startup = Duration::from_secs(desired.startup_timeout_secs.unwrap_or(5));
-            let desired_deliver = Duration::from_secs(desired.deliver_timeout_secs.unwrap_or(10));
+            let desired_deliver = Duration::from_secs(desired.deliver_timeout_secs.unwrap_or(300));
             let desired_uses_db = config
                 .adapter_connections
                 .iter()
@@ -1838,11 +1919,59 @@ impl Gateway {
                 }),
                 "tools/call" => {
                     called = true;
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": self.call_mcp_tool(&params)
-                    })
+                    let plugin_tool = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| self.plugin_tools.contains(name));
+                    if plugin_tool {
+                        match self.prepare_mcp_action(&params) {
+                            Ok(action) => {
+                                let name = action.action_type.clone();
+                                let worker_name = name.clone();
+                                let room = action.source_room_id.as_str().to_string();
+                                let sender = action.sender.sender_id.as_str().to_string();
+                                let response_id = id.clone();
+                                let mut worker = self.runtime.fork_worker();
+                                let write_result = std::thread::Builder::new()
+                                    .name(format!("ccb-plugin-{name}"))
+                                    .spawn(move || {
+                                        let outcome = worker.call_tool(action);
+                                        let result = action_result_to_mcp(outcome);
+                                        let ok = result
+                                            .get("ok")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        eprintln!(
+                                            "ccb-gateway: mcp call {worker_name} from {room}/{sender} ok={ok}"
+                                        );
+                                        let response = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": response_id,
+                                            "result": result
+                                        });
+                                        let _ = stream.write_all(format!("{response}\n").as_bytes());
+                                        let _ = stream.flush();
+                                    });
+                                if let Err(error) = write_result {
+                                    eprintln!(
+                                        "ccb-gateway: cannot spawn plugin tool worker for {name}: {error}"
+                                    );
+                                }
+                                return true;
+                            }
+                            Err(error_value) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": error_value
+                            }),
+                        }
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": self.call_mcp_tool(&params)
+                        })
+                    }
                 }
                 other => json!({
                     "jsonrpc": "2.0",
@@ -1872,40 +2001,44 @@ impl Gateway {
         tools
     }
 
-    fn call_mcp_tool(&mut self, params: &Value) -> Value {
+    fn prepare_mcp_action(&mut self, params: &Value) -> Result<Action, Value> {
         let Some(room_id) = params.get("room_id").and_then(Value::as_str) else {
-            return tool_error("invalid_argument", "tools/call requires room_id");
+            return Err(tool_error(
+                "invalid_argument",
+                "tools/call requires room_id",
+            ));
         };
         let Some(sender_id) = params.get("sender_id").and_then(Value::as_str) else {
-            return tool_error("invalid_argument", "tools/call requires sender_id");
+            return Err(tool_error(
+                "invalid_argument",
+                "tools/call requires sender_id",
+            ));
         };
         let Some(name) = params
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
         else {
-            return tool_error("invalid_argument", "tools/call requires name");
+            return Err(tool_error("invalid_argument", "tools/call requires name"));
         };
         let Some(expected_sender) = self.mcp_senders.get(room_id) else {
-            return tool_error(
+            return Err(tool_error(
                 "invalid_argument",
                 format!("room {room_id} has no registered adapter sender"),
-            );
+            ));
         };
         if expected_sender != sender_id {
-            return tool_error(
+            return Err(tool_error(
                 "forbidden",
                 format!("room {room_id} is not bound to sender {sender_id}"),
-            );
+            ));
         }
         let raw_args = params.get("args").cloned().unwrap_or_else(|| json!({}));
-        let (target_kind, target_id, args) = match build_action_target(name, room_id, raw_args) {
-            Ok(parts) => parts,
-            Err(message) => return tool_error("invalid_argument", message),
-        };
+        let (target_kind, target_id, args) = build_action_target(name, room_id, raw_args)
+            .map_err(|message| tool_error("invalid_argument", message))?;
         self.action_seq += 1;
         let sender = SenderRef::new(RoomId::new(room_id), SenderId::new(sender_id.to_string()));
-        let action = Action {
+        Ok(Action {
             id: ActionId::new(format!("mcp-action-{}", self.action_seq)),
             action_type: name.to_string(),
             source_room_id: RoomId::new(room_id),
@@ -1919,72 +2052,177 @@ impl Gateway {
             args,
             permission_chars: Default::default(),
             status: ActionStatus::Pending,
-        };
-        let outcome = match self.runtime.call_tool(action) {
-            ActionResult::Succeeded { value } => json!({"ok": true, "value": value}),
-            ActionResult::Denied { request_id } => json!({
-                "ok": false,
-                "code": "permission_denied",
-                "message": format!("permission denied: {}", request_id.as_str())
-            }),
-            ActionResult::Failed { code, message } => json!({
-                "ok": false,
-                "code": serde_json::to_value(code).unwrap_or(Value::Null),
-                "message": message
-            }),
-        };
-        let ok = outcome.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        eprintln!("ccb-gateway: mcp call {name} from {room_id}/{sender_id} ok={ok}");
-        outcome
+        })
     }
 
-    fn flush_outbox(&mut self) {
-        let Self {
-            runtime,
-            external_adapters,
-            ..
-        } = self;
-        let avatar_store = runtime.bridge().repository().clone();
-        let result = runtime.bridge_mut().flush_outbox(|adapter_id, request| {
-            let key = adapter_id.as_str();
-            if let Some(slot) = external_adapters.get_mut(key) {
-                if let Some(adapter) = slot.adapter.as_mut() {
-                    let mut fetch_avatar = |hash: &str| avatar_data_result(&avatar_store, hash);
-                    return adapter.deliver(request, &mut fetch_avatar);
-                }
-                return Err(PortError {
-                    code: ErrorCode::Internal,
-                    message: format!("adapter {key} is restarting"),
-                    retryable: true,
-                });
+    fn call_mcp_tool(&mut self, params: &Value) -> Value {
+        let action = match self.prepare_mcp_action(params) {
+            Ok(action) => action,
+            Err(error) => return error,
+        };
+        let name = action.action_type.clone();
+        let room_id = action.source_room_id.as_str().to_string();
+        let sender_id = action.sender.sender_id.as_str().to_string();
+        let outcome = self.runtime.call_tool(action);
+        let result = action_result_to_mcp(outcome);
+        let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        eprintln!("ccb-gateway: mcp call {name} from {room_id}/{sender_id} ok={ok}");
+        result
+    }
+
+    fn dispatch_outbox(&mut self) -> usize {
+        let pending: Vec<DeliveryKey> = self
+            .runtime
+            .bridge()
+            .repository()
+            .all_deliveries()
+            .into_iter()
+            .filter(|delivery| delivery.status == DeliveryStatus::Pending)
+            .map(|delivery| delivery.key())
+            .collect();
+        let mut started = 0;
+        for key in pending {
+            if self.inflight_deliveries.iter().any(|inflight| {
+                inflight.key == key || inflight.key.target_room_id == key.target_room_id
+            }) {
+                continue;
             }
-            Err(PortError {
-                code: ErrorCode::TargetNotFound,
-                message: format!("no adapter registered for {key}"),
-                retryable: false,
-            })
-        });
-        match result {
-            Ok(report) => {
-                if report.attempted > 0
-                    && (report.failed > 0 || report.unknown > 0 || report.skipped > 0)
-                {
+            let (adapter_id, request) = match self.runtime.bridge().prepare_delivery_request(&key) {
+                Ok(prepared) => prepared,
+                Err(error) => {
                     eprintln!(
-                        "ccb-gateway: flush sent={} failed={} unknown={} skipped={} pending_retry={}",
-                        report.sent,
-                        report.failed,
-                        report.unknown,
-                        report.skipped,
-                        report.pending_retry
+                        "ccb-gateway: prepare delivery {} -> {} failed: {:?} {}",
+                        key.message_id, key.target_room_id, error.code, error.message
+                    );
+                    self.complete_delivery(
+                        key,
+                        DeliverOutcome::Failed {
+                            error: error.message,
+                            retryable: false,
+                        },
+                    );
+                    continue;
+                }
+            };
+            let adapter_key = adapter_id.as_str();
+            let Some(slot) = self.external_adapters.get_mut(adapter_key) else {
+                self.complete_delivery(
+                    key,
+                    DeliverOutcome::Failed {
+                        error: format!("no adapter registered for {adapter_key}"),
+                        retryable: false,
+                    },
+                );
+                continue;
+            };
+            let Some(adapter) = slot.adapter.as_mut() else {
+                // Adapter is restarting; leave the delivery pending and retry later.
+                continue;
+            };
+            match adapter.start_deliver(request) {
+                Ok(request_id) => {
+                    self.inflight_deliveries.push(InflightDelivery {
+                        adapter_id: adapter_key.to_string(),
+                        request_id,
+                        key,
+                        started_at: Instant::now(),
+                    });
+                    started += 1;
+                }
+                Err(error) => {
+                    self.complete_delivery(
+                        key,
+                        DeliverOutcome::Failed {
+                            error: error.message,
+                            retryable: error.retryable,
+                        },
                     );
                 }
             }
-            Err(error) => {
-                eprintln!(
-                    "ccb-gateway: flush failed: {:?} {}",
-                    error.code, error.message
-                );
+        }
+        started
+    }
+
+    fn complete_delivery(&mut self, key: DeliveryKey, outcome: DeliverOutcome) {
+        match self
+            .runtime
+            .bridge_mut()
+            .apply_delivery_update(key.clone(), outcome)
+        {
+            Ok(delivery) => {
+                let detail = delivery
+                    .error
+                    .as_deref()
+                    .map(|error| format!(": {error}"))
+                    .or_else(|| {
+                        delivery
+                            .skip_reason
+                            .as_deref()
+                            .map(|reason| format!(" (skipped: {reason})"))
+                    })
+                    .unwrap_or_default();
+                if delivery.status != DeliveryStatus::Pending {
+                    eprintln!(
+                        "ccb-gateway: delivery {} -> {} status {:?}{detail}",
+                        delivery.message_id, delivery.target_room_id, delivery.status
+                    );
+                }
             }
+            Err(error) => eprintln!(
+                "ccb-gateway: delivery result for {} -> {} failed: {:?} {}",
+                key.message_id, key.target_room_id, error.code, error.message
+            ),
+        }
+    }
+
+    fn expire_inflight_deliveries(&mut self) {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut index = 0;
+        while index < self.inflight_deliveries.len() {
+            let inflight = &self.inflight_deliveries[index];
+            let timeout = self
+                .external_adapters
+                .get(&inflight.adapter_id)
+                .map(|slot| slot.deliver_timeout)
+                .unwrap_or_else(|| Duration::from_secs(10));
+            if now.duration_since(inflight.started_at) >= timeout {
+                expired.push(self.inflight_deliveries.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for inflight in expired {
+            eprintln!(
+                "ccb-gateway: adapter {} deliver timed out",
+                inflight.adapter_id
+            );
+            self.complete_delivery(
+                inflight.key,
+                DeliverOutcome::Unknown {
+                    error: Some(format!("adapter {} deliver timed out", inflight.adapter_id)),
+                },
+            );
+        }
+    }
+
+    fn fail_inflight_for_adapter(&mut self, adapter_id: &str, reason: &str) {
+        let mut failed = Vec::new();
+        let mut index = 0;
+        while index < self.inflight_deliveries.len() {
+            if self.inflight_deliveries[index].adapter_id == adapter_id {
+                failed.push(self.inflight_deliveries.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        for inflight in failed {
+            self.complete_delivery(
+                inflight.key,
+                DeliverOutcome::Unknown {
+                    error: Some(reason.to_string()),
+                },
+            );
         }
     }
 }
@@ -2051,11 +2289,14 @@ fn build_command_engine(
             engine
                 .register(
                     command.pattern.clone(),
-                    Box::new(RemoteCommandHandler::new(
-                        handle.clone(),
-                        command.handler.clone(),
-                        approvals.clone(),
-                    )),
+                    Box::new(
+                        RemoteCommandHandler::new(
+                            handle.clone(),
+                            command.handler.clone(),
+                            approvals.clone(),
+                        )
+                        .deferred(true),
+                    ),
                 )
                 .map_err(|e| {
                     format!(
@@ -2090,6 +2331,22 @@ fn build_action_target(
         return Ok((TargetKind::MergedRoom, merged.to_string(), args));
     }
     Ok((TargetKind::Room, source_room_id.to_string(), args))
+}
+
+fn action_result_to_mcp(outcome: ActionResult) -> Value {
+    match outcome {
+        ActionResult::Succeeded { value } => json!({"ok": true, "value": value}),
+        ActionResult::Denied { request_id } => json!({
+            "ok": false,
+            "code": "permission_denied",
+            "message": format!("permission denied: {}", request_id.as_str())
+        }),
+        ActionResult::Failed { code, message } => json!({
+            "ok": false,
+            "code": serde_json::to_value(code).unwrap_or(Value::Null),
+            "message": message
+        }),
+    }
 }
 
 fn tool_error(code: &str, message: impl Into<String>) -> Value {

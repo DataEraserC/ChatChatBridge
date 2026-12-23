@@ -905,7 +905,7 @@ impl Repository for SqliteStore {
     fn all_deliveries(&self) -> Vec<Delivery> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT data FROM deliveries ORDER BY message_id, target_room_id")
+            .prepare("SELECT data FROM deliveries ORDER BY rowid")
             .expect("prepare all_deliveries");
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))

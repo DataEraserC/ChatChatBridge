@@ -687,7 +687,8 @@ where
             }
         }
         let approved = approvals
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .approve_at_by_handle(handle, &approver, Instant::now())
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {
@@ -746,7 +747,8 @@ where
             }
         }
         let rejected = approvals
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .reject_at_by_handle(handle, Instant::now())
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {

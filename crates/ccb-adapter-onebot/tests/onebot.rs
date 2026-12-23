@@ -1,7 +1,7 @@
 use ccb_adapter_onebot::client::{OneBotClient, parse_deliver_response};
 use ccb_adapter_onebot::event::{
-    attribution_text, content_from_onebot, content_to_onebot, content_to_onebot_with_card_mode, parse_event, send_action_for_room,
-    upload_action_for_room,
+    attribution_text, content_from_onebot, content_to_onebot, content_to_onebot_with_card_mode,
+    parse_event, send_action_for_room, upload_action_for_room,
 };
 use ccb_adapter_onebot::relay::{FileRelay, spawn_server};
 use ccb_adapter_onebot::ws::{base64_encode, sha1};
@@ -933,12 +933,9 @@ fn card_segment_renders_text_or_image_and_falls_back_to_text() {
 
     let mut broken = ccb_card_render::CardRenderOptions::default();
     broken.magick_bin = Some("/definitely/missing/magick".into());
-    let fallback = content_to_onebot_with_card_mode(
-        &content,
-        ccb_card_render::CardRenderMode::Image,
-        &broken,
-    )
-    .unwrap();
+    let fallback =
+        content_to_onebot_with_card_mode(&content, ccb_card_render::CardRenderMode::Image, &broken)
+            .unwrap();
     assert_eq!(fallback.segments.len(), 1);
     assert_eq!(fallback.segments[0]["type"], "text");
     assert!(

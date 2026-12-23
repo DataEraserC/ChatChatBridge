@@ -229,6 +229,32 @@ impl ExternalAdapter {
         self.alive
     }
 
+    /// Start a delivery without waiting for its result. The response arrives as
+    /// `AdapterToHost::DeliverResult` during a later `poll()`.
+    pub fn start_deliver(&mut self, request: DeliverRequest) -> Result<u64, PortError> {
+        if !self.alive {
+            return Err(self.not_running_error());
+        }
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        let message = HostToAdapter::Deliver {
+            request_id,
+            request,
+        };
+        if let Err(error) = self.write_message(&message) {
+            self.alive = false;
+            return Err(PortError {
+                code: ErrorCode::Internal,
+                message: format!(
+                    "adapter {} deliver write failed: {}",
+                    self.adapter_id, error.message
+                ),
+                retryable: true,
+            });
+        }
+        Ok(request_id)
+    }
+
     pub fn deliver(
         &mut self,
         request: DeliverRequest,

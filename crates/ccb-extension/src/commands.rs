@@ -45,6 +45,12 @@ pub struct CommandContext<'a> {
 
 pub trait CommandHandler: Send + Sync {
     fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError>;
+
+    /// Remote plugin commands may block on subprocess I/O. The gateway runs
+    /// them asynchronously when this returns true.
+    fn deferred(&self) -> bool {
+        false
+    }
 }
 
 pub struct CommandFn<F>(pub F);
@@ -68,6 +74,9 @@ pub enum CommandExecution {
         command: String,
         error: CoreError,
     },
+    Deferred {
+        command: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -79,6 +88,10 @@ pub enum CommandOutcome {
     Failed {
         command: String,
         error: CoreError,
+    },
+    Deferred {
+        command: String,
+        message_id: MessageId,
     },
 }
 
@@ -136,18 +149,44 @@ impl CommandEngine {
     ) -> Option<CommandExecution> {
         let command = parse_command(&message.content)?;
         let handler = self.handlers.get(&command.name)?;
+        if handler.deferred() {
+            return Some(CommandExecution::Deferred {
+                command: command.name,
+            });
+        }
+        self.run_handler(handler.as_ref(), message, &command, source_merged_room_ids)
+    }
+
+    /// Execute a previously deferred command, bypassing the deferred gate.
+    pub fn execute_deferred_with_merged(
+        &self,
+        message: &Message,
+        source_merged_room_ids: &[MergedRoomId],
+    ) -> Option<CommandExecution> {
+        let command = parse_command(&message.content)?;
+        let handler = self.handlers.get(&command.name)?;
+        self.run_handler(handler.as_ref(), message, &command, source_merged_room_ids)
+    }
+
+    fn run_handler(
+        &self,
+        handler: &dyn CommandHandler,
+        message: &Message,
+        command: &ParsedCommand,
+        source_merged_room_ids: &[MergedRoomId],
+    ) -> Option<CommandExecution> {
         let ctx = CommandContext {
             message,
-            command: &command,
+            command,
             source_merged_room_ids,
         };
         Some(match handler.handle(&ctx) {
             Ok(reply) => CommandExecution::Replied {
-                command: command.name,
+                command: command.name.clone(),
                 reply,
             },
             Err(error) => CommandExecution::Failed {
-                command: command.name,
+                command: command.name.clone(),
                 error,
             },
         })
@@ -189,6 +228,10 @@ pub fn execute_command_for_message<R: Repository>(
             }
         }
         CommandExecution::Failed { command, error } => CommandOutcome::Failed { command, error },
+        CommandExecution::Deferred { command } => CommandOutcome::Deferred {
+            command,
+            message_id: message.id.clone(),
+        },
     };
     Ok(Some(command))
 }

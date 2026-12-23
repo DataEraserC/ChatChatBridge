@@ -68,7 +68,8 @@ impl PermissionService {
     fn invalidate_pending_approvals(&self) -> Result<(), String> {
         if let Some(handle) = &self.approvals {
             handle
-                .lock().unwrap()
+                .lock()
+                .unwrap()
                 .invalidate_all_pending()
                 .map_err(|error| error.message())?;
         }
@@ -106,7 +107,9 @@ impl PermissionService {
 
     pub fn evaluate(&mut self, request: PermissionRequest) -> Result<PermissionDecision, String> {
         let (verdict, reason) = self.decide(&request)?;
-        self.journal.lock().unwrap()
+        self.journal
+            .lock()
+            .unwrap()
             .record(request, verdict, reason.clone())
             .map_err(|error| format!("persist audit journal: {error}"))?;
         Ok(PermissionDecision { verdict, reason })

@@ -44,7 +44,8 @@ impl ActionBus {
     ) -> Self {
         permissions.set_approval_handle(approvals.clone());
         let next_seq = approvals
-            .lock().unwrap()
+            .lock()
+            .unwrap()
             .max_request_seq()
             .max(permissions.journal().max_request_seq());
         Self {
@@ -136,7 +137,12 @@ impl ActionBus {
         match decision.verdict {
             Verdict::Deny => {
                 let request_id = request.id.clone();
-                if let Err(error) = self.approvals.lock().unwrap().record_denied(&request, action) {
+                if let Err(error) = self
+                    .approvals
+                    .lock()
+                    .unwrap()
+                    .record_denied(&request, action)
+                {
                     return Err(ActionResult::Failed {
                         code: ErrorCode::Internal,
                         message: error.message(),

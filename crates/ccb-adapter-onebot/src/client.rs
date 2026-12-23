@@ -1,5 +1,6 @@
 use crate::event::{
-    attribution_text, content_to_onebot_with_card_mode, send_action_for_room, upload_action_for_room,
+    attribution_text, content_to_onebot_with_card_mode, forward_action_for_room,
+    send_action_for_room, upload_action_for_room,
 };
 use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
@@ -11,7 +12,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -138,12 +139,8 @@ impl OneBotClient {
                 retryable: false,
             })?;
         let card_options = ccb_card_render::CardRenderOptions::from_env();
-        let parsed = content_to_onebot_with_card_mode(
-            &request.content,
-            card_mode,
-            &card_options,
-        )
-        .map_err(|message| PortError {
+        let parsed = content_to_onebot_with_card_mode(&request.content, card_mode, &card_options)
+            .map_err(|message| PortError {
             code: ErrorCode::InvalidArgument,
             message,
             retryable: false,
@@ -163,6 +160,74 @@ impl OneBotClient {
         }
 
         let attribution = attribution_text(&request);
+
+        // Content extractor style cards with attachments would otherwise become
+        // attribution + image + one upload per file. On QQ, aggregate them into
+        // one merged-forward chat record instead; other adapters are unaffected.
+        if parsed.has_card && !prepared.is_empty() {
+            let (forward_action, forward_base) = forward_action_for_room(&request.target_room_id)
+                .map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
+            let node_name = request
+                .sender_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("CCB");
+            let node_uin = if !request.speaker.trim().is_empty()
+                && request.speaker.chars().all(|ch| ch.is_ascii_digit())
+            {
+                request.speaker.as_str()
+            } else {
+                "10000"
+            };
+            let mut nodes = vec![
+                json!({
+                    "type": "node",
+                    "data": {
+                        "name": node_name,
+                        "uin": node_uin,
+                        "content": [{"type": "text", "data": {"text": attribution}}]
+                    }
+                }),
+                json!({
+                    "type": "node",
+                    "data": {
+                        "name": node_name,
+                        "uin": node_uin,
+                        "content": parsed.segments
+                    }
+                }),
+            ];
+            for file in &prepared {
+                nodes.push(json!({
+                    "type": "node",
+                    "data": {
+                        "name": node_name,
+                        "uin": node_uin,
+                        "content": [{
+                            "type": "file",
+                            "data": {"file": file.source, "name": file.name}
+                        }]
+                    }
+                }));
+            }
+            let params = with_messages(&forward_base, nodes);
+            match self.call_outcome(forward_action, &params, timeout)? {
+                DeliverOutcome::Sent { native_id } => {
+                    return Ok(DeliverOutcome::Sent { native_id });
+                }
+                DeliverOutcome::Failed { error, .. } => {
+                    eprintln!(
+                        "ccb-adapter-onebot: merged forward failed, falling back to separate messages: {error}"
+                    );
+                }
+                other => return Ok(other),
+            }
+        }
+
         let attribution_outcome = self.call_outcome(
             send_action,
             &with_message(
@@ -222,6 +287,14 @@ impl OneBotClient {
             }),
         }
     }
+}
+
+fn with_messages(base: &Value, messages: Vec<Value>) -> Value {
+    let mut params = base.clone();
+    if let Some(object) = params.as_object_mut() {
+        object.insert("messages".into(), Value::Array(messages));
+    }
+    params
 }
 
 fn with_message(base: &Value, message: Vec<Value>) -> Value {

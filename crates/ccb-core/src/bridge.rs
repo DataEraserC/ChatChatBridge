@@ -897,6 +897,77 @@ impl<R: Repository> Bridge<R> {
 
     /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
     /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
+    pub fn prepare_delivery_request(
+        &self,
+        key: &DeliveryKey,
+    ) -> Result<(AdapterId, DeliverRequest), CoreError> {
+        let delivery = self.repo.get_delivery(key).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!(
+                    "unknown delivery {} -> {}",
+                    key.message_id, key.target_room_id
+                ),
+            )
+        })?;
+        let room = self
+            .repo
+            .get_room(&delivery.target_room_id)
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::TargetNotFound,
+                    format!("delivery target room {} missing", delivery.target_room_id),
+                )
+            })?;
+        let message = self.repo.get_message(&delivery.message_id).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::Internal,
+                format!("delivery message {} missing", delivery.message_id),
+            )
+        })?;
+        let room_snapshot = message
+            .origin_room_snapshot_id
+            .as_ref()
+            .and_then(|id| self.repo.get_room_snapshot(id));
+        let sender_snapshot = message
+            .sender_snapshot_id
+            .as_ref()
+            .and_then(|id| self.repo.get_sender_snapshot(id));
+        let origin_memberships = self.repo.memberships_for_room(&message.origin_room_id);
+        let target_memberships = self.repo.memberships_for_room(&delivery.target_room_id);
+        let merged_room_ids: Vec<MergedRoomId> = origin_memberships
+            .intersection(&target_memberships)
+            .cloned()
+            .collect();
+        let mut content = self.content_for_target(&message, &delivery.target_room_id);
+        content = self.downgrade_unsupported_cards(content, &delivery.target_room_id);
+        let reply_targets = self.reply_targets_for(&message);
+        let request = DeliverRequest {
+            message_id: delivery.message_id.clone(),
+            target_room_id: delivery.target_room_id.clone(),
+            origin_room_id: message.origin_room_id,
+            speaker: message.speaker,
+            content,
+            origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
+            origin_room_avatar: self.resolve_avatar(
+                room_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.avatar.as_ref()),
+            ),
+            sender_name: sender_snapshot
+                .as_ref()
+                .and_then(|s| s.display_name().map(str::to_string)),
+            sender_avatar: self.resolve_avatar(
+                sender_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.avatar.as_ref()),
+            ),
+            merged_room_ids,
+            reply_targets,
+        };
+        Ok((room.adapter_id, request))
+    }
+
     pub fn flush_outbox<F>(&mut self, mut deliver: F) -> Result<FlushReport, CoreError>
     where
         F: FnMut(&AdapterId, DeliverRequest) -> Result<DeliverOutcome, PortError>,

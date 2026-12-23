@@ -169,6 +169,24 @@ fn reply_action(action: &Value, message_id: &str) -> Value {
     reply
 }
 
+fn accept_ws_connection(stream: &mut TcpStream) {
+    let request = read_http_request(stream);
+    let key = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap();
+    let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
 struct ChildIo {
     child: Child,
     stdin: ChildStdin,
@@ -301,6 +319,26 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
         stream.write_all(response.as_bytes()).unwrap();
+        let extra_tx = server_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut extra, _)) = listener.accept() {
+                let tx = extra_tx.clone();
+                std::thread::spawn(move || {
+                    accept_ws_connection(&mut extra);
+                    while let Some(text) = try_server_read_text(&mut extra) {
+                        let action: Value = serde_json::from_str(&text).unwrap();
+                        let reply = reply_action(&action, "9001");
+                        server_send_text(&mut extra, &reply.to_string());
+                        if action["action"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("send_"))
+                        {
+                            let _ = tx.send(action);
+                        }
+                    }
+                });
+            }
+        });
         server_send_text(
             &mut stream,
             &json!({
@@ -535,6 +573,26 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
         stream.write_all(response.as_bytes()).unwrap();
+        let extra_tx = action_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut extra, _)) = listener.accept() {
+                let tx = extra_tx.clone();
+                std::thread::spawn(move || {
+                    accept_ws_connection(&mut extra);
+                    while let Some(text) = try_server_read_text(&mut extra) {
+                        let action: Value = serde_json::from_str(&text).unwrap();
+                        let reply = reply_action(&action, "9002");
+                        server_send_text(&mut extra, &reply.to_string());
+                        if action["action"]
+                            .as_str()
+                            .is_some_and(|name| name.starts_with("send_"))
+                        {
+                            let _ = tx.send(action);
+                        }
+                    }
+                });
+            }
+        });
         server_send_text(
             &mut stream,
             &json!({
@@ -725,6 +783,26 @@ fn database_config_runs_multiple_connections_and_routes_deliveries() {
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             stream.write_all(response.as_bytes()).unwrap();
+            let extra_tx = action_tx.clone();
+            std::thread::spawn(move || {
+                while let Ok((mut extra, _)) = listener.accept() {
+                    let tx = extra_tx.clone();
+                    std::thread::spawn(move || {
+                        accept_ws_connection(&mut extra);
+                        while let Some(text) = try_server_read_text(&mut extra) {
+                            let action: Value = serde_json::from_str(&text).unwrap();
+                            let reply = reply_action(&action, &format!("{group_id}001"));
+                            server_send_text(&mut extra, &reply.to_string());
+                            if action["action"]
+                                .as_str()
+                                .is_some_and(|name| name.starts_with("send_"))
+                            {
+                                let _ = tx.send(action);
+                            }
+                        }
+                    });
+                }
+            });
             server_send_text(
                 &mut stream,
                 &json!({

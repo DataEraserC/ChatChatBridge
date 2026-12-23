@@ -249,6 +249,7 @@ fn unescape_cq(text: &str) -> String {
 pub struct ParsedOneBotContent {
     pub segments: Vec<Value>,
     pub files: Vec<ccb_proto::content::FileSegment>,
+    pub has_card: bool,
 }
 
 /// CCB 规范内容 → OneBot 非文件消息段 + 文件段。
@@ -273,10 +274,12 @@ pub fn content_to_onebot_with_card_mode(
     let parsed = ccb_proto::content::parse_content(content)?;
     let mut segments = Vec::new();
     let mut files = Vec::new();
+    let mut has_card = false;
     for segment in &parsed.segments {
         match segment {
             ContentSegment::File(file) => files.push(file.clone()),
             ContentSegment::Card(card) => {
+                has_card = true;
                 let mut rendered = false;
                 if card_mode == ccb_card_render::CardRenderMode::Image {
                     match ccb_card_render::render_png(card, card_options) {
@@ -305,7 +308,11 @@ pub fn content_to_onebot_with_card_mode(
             other => segments.push(segment_to_onebot(other)),
         }
     }
-    Ok(ParsedOneBotContent { segments, files })
+    Ok(ParsedOneBotContent {
+        segments,
+        files,
+        has_card,
+    })
 }
 
 fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
@@ -359,6 +366,22 @@ pub fn send_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), S
     match kind {
         "group" => Ok(("send_group_msg", json!({"group_id": id}))),
         "private" => Ok(("send_private_msg", json!({"user_id": id}))),
+        other => Err(format!("unsupported room kind {other}")),
+    }
+}
+
+/// 房间编号 → OneBot 合并转发动作与目标参数。
+pub fn forward_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value), String> {
+    let (kind, id) = split_room(room_id)?;
+    match kind {
+        "group" => Ok((
+            "send_group_forward_msg",
+            json!({"group_id": id, "messages": []}),
+        )),
+        "private" => Ok((
+            "send_private_forward_msg",
+            json!({"user_id": id, "messages": []}),
+        )),
         other => Err(format!("unsupported room kind {other}")),
     }
 }

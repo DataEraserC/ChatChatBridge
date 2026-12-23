@@ -172,6 +172,60 @@ fn try_server_read_text(stream: &mut TcpStream) -> Option<String> {
     String::from_utf8(payload).ok()
 }
 
+fn accept_ws_connection(stream: &mut TcpStream) {
+    let request = read_http_request(stream);
+    let key = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap();
+    let accept = base64_encode(&sha1(format!("{key}{GUID}").as_bytes()));
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+fn serve_extra_onebot_connection(mut stream: TcpStream, tx: mpsc::Sender<Value>) {
+    accept_ws_connection(&mut stream);
+    while let Some(text) = try_server_read_text(&mut stream) {
+        let action: Value = serde_json::from_str(&text).unwrap();
+        let data = match action["action"].as_str() {
+            Some("get_group_info") => {
+                let group_id = action["params"]["group_id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        action["params"]["group_id"]
+                            .as_u64()
+                            .map(|id| id.to_string())
+                    })
+                    .unwrap_or_default();
+                json!({"group_name": format!("Group {group_id}")})
+            }
+            Some("get_group_member_info") => json!({"nickname": "Alice", "card": "Alice Card"}),
+            Some("get_stranger_info") => json!({"nickname": "Alice"}),
+            _ => json!({"message_id": "outbound-1"}),
+        };
+        let mut reply = json!({"status": "ok", "retcode": 0, "data": data});
+        if let Some(echo) = action.get("echo") {
+            reply["echo"] = echo.clone();
+        }
+        server_send_text(&mut stream, &reply.to_string());
+        if action["action"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("send_"))
+        {
+            let _ = tx.send(action);
+        }
+    }
+}
+
 struct FakeOneBot {
     url: String,
     actions: mpsc::Receiver<Value>,
@@ -204,6 +258,13 @@ fn fake_onebot_events(events: Vec<Value>) -> FakeOneBot {
         );
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
+        let extra_tx = tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((extra, _)) = listener.accept() {
+                let tx = extra_tx.clone();
+                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx));
+            }
+        });
         for event in &events {
             server_send_text(&mut stream, &event.to_string());
         }
@@ -1790,6 +1851,13 @@ fn fake_onebot_interactive() -> InteractiveOneBot {
         );
         stream.write_all(response.as_bytes()).unwrap();
         stream.flush().unwrap();
+        let extra_tx = action_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((extra, _)) = listener.accept() {
+                let tx = extra_tx.clone();
+                std::thread::spawn(move || serve_extra_onebot_connection(extra, tx));
+            }
+        });
         stream
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
@@ -1863,7 +1931,14 @@ fn onebot_group_message(user_id: u64, message_id: u64, text: &str) -> Value {
     })
 }
 
-fn mcp_call(endpoint: &str, token: &str, room_id: &str, sender_id: &str, name: &str, args: Value) -> Value {
+fn mcp_call(
+    endpoint: &str,
+    token: &str,
+    room_id: &str,
+    sender_id: &str,
+    name: &str,
+    args: Value,
+) -> Value {
     let mut stream = TcpStream::connect(endpoint).unwrap();
     let request = json!({
         "jsonrpc": "2.0",
@@ -1877,9 +1952,7 @@ fn mcp_call(endpoint: &str, token: &str, room_id: &str, sender_id: &str, name: &
             "args": args,
         }
     });
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .unwrap();
+    stream.write_all(format!("{request}\n").as_bytes()).unwrap();
     stream.flush().unwrap();
     let mut line = String::new();
     use std::io::BufRead;
@@ -1902,14 +1975,44 @@ fn official_permission_chat_and_su_approval_real_process_e2e() {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir();
-    let db_path = dir.join(format!("ccb-official-gw-{}-{nonce}.sqlite3", std::process::id()));
-    let perm_state = dir.join(format!("ccb-official-perm-{}-{nonce}.sqlite3", std::process::id()));
-    let agent_sessions_path = dir.join(format!("ccb-official-acp-{}-{nonce}.sqlite3", std::process::id()));
-    let agent_config_path = dir.join(format!("ccb-official-acp-{}-{nonce}.toml", std::process::id()));
+    let db_path = dir.join(format!(
+        "ccb-official-gw-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let perm_state = dir.join(format!(
+        "ccb-official-perm-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let agent_sessions_path = dir.join(format!(
+        "ccb-official-acp-{}-{nonce}.sqlite3",
+        std::process::id()
+    ));
+    let agent_config_path = dir.join(format!(
+        "ccb-official-acp-{}-{nonce}.toml",
+        std::process::id()
+    ));
 
     for args in [
-        vec!["--state", perm_state.to_str().unwrap(), "member", "set", "M", "agent:doubao/room-1", "doubao", "s,u"],
-        vec!["--state", perm_state.to_str().unwrap(), "member", "set", "M", "qq:group/9001", "222", "s"],
+        vec![
+            "--state",
+            perm_state.to_str().unwrap(),
+            "member",
+            "set",
+            "M",
+            "agent:doubao/room-1",
+            "doubao",
+            "s,u",
+        ],
+        vec![
+            "--state",
+            perm_state.to_str().unwrap(),
+            "member",
+            "set",
+            "M",
+            "qq:group/9001",
+            "222",
+            "s",
+        ],
     ] {
         let output = Command::new(&plugin_bin).args(&args).output().unwrap();
         assert!(
@@ -2013,7 +2116,10 @@ authority = "official.permission"
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => panic!("onebot closed"),
         }
-        assert!(Instant::now() < deadline, "timed out waiting for /perm help reply");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for /perm help reply"
+        );
     };
     assert_eq!(help_action["action"], "send_group_msg");
     assert!(help_action.to_string().contains("/perm member set"));
@@ -2047,7 +2153,10 @@ authority = "official.permission"
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => panic!("mcp caller exited"),
         }
-        assert!(Instant::now() < deadline, "timed out waiting for ccb:su response");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ccb:su response"
+        );
     };
     assert_eq!(pending["result"]["ok"], true, "{pending}");
     assert_eq!(pending["result"]["value"]["status"], "pending", "{pending}");
@@ -2058,7 +2167,11 @@ authority = "official.permission"
 
     server
         .events
-        .send(onebot_group_message(222, 7002, &format!("/approve {ticket}")))
+        .send(onebot_group_message(
+            222,
+            7002,
+            &format!("/approve {ticket}"),
+        ))
         .unwrap();
     let mut delivered = false;
     while Instant::now() < deadline && !delivered {
@@ -2072,12 +2185,16 @@ authority = "official.permission"
     assert!(delivered, "approved inner ccb:send was not delivered");
 
     let journal = gateway.runtime().bus().permissions().journal();
-    assert!(journal.records().iter().any(|record| {
-        record.request.tool == "ccb:send"
-            && record.request.effective_sender.room_id.as_str() == "qq:group/9001"
-            && record.request.effective_sender.sender_id.as_str() == "222"
-            && record.audit.verdict == ccb_proto::permission::Verdict::Allow
-    }), "{:?}", journal.records());
+    assert!(
+        journal.records().iter().any(|record| {
+            record.request.tool == "ccb:send"
+                && record.request.effective_sender.room_id.as_str() == "qq:group/9001"
+                && record.request.effective_sender.sender_id.as_str() == "222"
+                && record.audit.verdict == ccb_proto::permission::Verdict::Allow
+        }),
+        "{:?}",
+        journal.records()
+    );
     drop(journal);
 
     gateway.shutdown();

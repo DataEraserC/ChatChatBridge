@@ -650,7 +650,10 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             .invoke_command(&invocation("manage", "", admin.clone(), vec![]))
             .unwrap(),
     );
-    assert!(help.contains("用法") && help.contains("/perm help"), "{help}");
+    assert!(
+        help.contains("用法") && help.contains("/perm help"),
+        "{help}"
+    );
     assert!(help.contains("当前 merged room：M1"), "{help}");
     assert!(help.contains("省略时使用当前 merged room"), "{help}");
     assert!(help.contains("显示本帮助"), "{help}");

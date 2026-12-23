@@ -244,13 +244,10 @@ impl ProcessConfig {
             })?;
         let room_settings: AcpRoomSettings = serde_json::from_value(room.settings.clone())
             .map_err(|error| format!("room {} invalid settings: {error}", room.room_id))?;
-        let wants_card_image = room_settings
-            .card
-            .as_ref()
-            .is_some_and(|card| {
-                card.as_str() == Some("image")
-                    || card.get("render").and_then(serde_json::Value::as_str) == Some("image")
-            });
+        let wants_card_image = room_settings.card.as_ref().is_some_and(|card| {
+            card.as_str() == Some("image")
+                || card.get("render").and_then(serde_json::Value::as_str) == Some("image")
+        });
         if wants_card_image {
             eprintln!(
                 "ccb-adapter-agent-acp: room {} configures card.render=image, but ACP only renders cards as text; using text",

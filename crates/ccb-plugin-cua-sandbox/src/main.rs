@@ -13,9 +13,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use ccb_proto::ids::PluginId;
 use ccb_proto::permission::{PermissionChars, ToolClass};
 use ccb_proto::plugin::{PluginCapability, PluginManifest, PluginTransport};
-use ccb_proto::plugin_wire::{
-    HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost,
-};
+use ccb_proto::plugin_wire::{HostToPlugin, PLUGIN_WIRE_VERSION, PluginResult, PluginToHost};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
 
@@ -157,10 +155,12 @@ impl McpClient {
     }
 
     fn write_message(&mut self, message: &Value) -> Result<(), String> {
-        let line =
-            serde_json::to_string(message).map_err(|error| format!("encode mcp message: {error}"))?;
+        let line = serde_json::to_string(message)
+            .map_err(|error| format!("encode mcp message: {error}"))?;
         writeln!(self.stdin, "{line}").map_err(|error| format!("write mcp message: {error}"))?;
-        self.stdin.flush().map_err(|error| format!("flush mcp message: {error}"))
+        self.stdin
+            .flush()
+            .map_err(|error| format!("flush mcp message: {error}"))
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
@@ -188,7 +188,9 @@ impl McpClient {
                 .read_line(&mut line)
                 .map_err(|error| format!("read cua mcp response: {error}"))?;
             if read == 0 {
-                return Err(format!("cua mcp exited while waiting for {method} response"));
+                return Err(format!(
+                    "cua mcp exited while waiting for {method} response"
+                ));
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -224,7 +226,11 @@ impl McpClient {
                 "clientInfo": {"name": "ccb-cua-sandbox", "version": env!("CARGO_PKG_VERSION")},
             }),
         )?;
-        if result.get("protocolVersion").and_then(Value::as_str).is_none() {
+        if result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .is_none()
+        {
             return Err("cua mcp initialize response has no protocolVersion".into());
         }
         self.notify("notifications/initialized", json!({}))
@@ -368,8 +374,18 @@ fn tool_policy(mcp_name: &str) -> (ToolClass, &'static str) {
         return (ToolClass::A, "r");
     }
     let high_risk = [
-        "bash", "shell", "delete", "create", "start", "stop", "restart", "suspend", "upload",
-        "download", "write", "call_tool",
+        "bash",
+        "shell",
+        "delete",
+        "create",
+        "start",
+        "stop",
+        "restart",
+        "suspend",
+        "upload",
+        "download",
+        "write",
+        "call_tool",
     ];
     if high_risk.iter().any(|needle| mcp_name.contains(needle)) {
         return (ToolClass::C, "s");
@@ -422,9 +438,11 @@ fn build_descriptors(
 }
 
 fn send(out: &mut impl Write, message: &PluginToHost) -> Result<(), String> {
-    let line = serde_json::to_string(message).map_err(|error| format!("encode message: {error}"))?;
+    let line =
+        serde_json::to_string(message).map_err(|error| format!("encode message: {error}"))?;
     writeln!(out, "{line}").map_err(|error| format!("write message: {error}"))?;
-    out.flush().map_err(|error| format!("flush message: {error}"))
+    out.flush()
+        .map_err(|error| format!("flush message: {error}"))
 }
 
 fn main() {
@@ -535,7 +553,10 @@ mod tests {
 
     #[test]
     fn tools_selection_parses_default_all_and_list() {
-        assert!(matches!(parse_tools_selection("default"), ToolsSelection::Default));
+        assert!(matches!(
+            parse_tools_selection("default"),
+            ToolsSelection::Default
+        ));
         assert!(matches!(parse_tools_selection(""), ToolsSelection::Default));
         assert!(matches!(parse_tools_selection("all"), ToolsSelection::All));
         assert!(matches!(
@@ -591,7 +612,10 @@ mod tests {
         let descriptors = build_descriptors(&plugin_id, &selected).unwrap();
         assert_eq!(descriptors.len(), 1);
         assert_eq!(descriptors[0].name, "cua:sandbox_list");
-        assert_eq!(descriptors[0].permission_chars, PermissionChars::from_iter(["r".to_string()]));
+        assert_eq!(
+            descriptors[0].permission_chars,
+            PermissionChars::from_iter(["r".to_string()])
+        );
         assert_eq!(descriptors[0].input_schema["description"], "List sandboxes");
         assert_eq!(descriptors[0].input_schema["type"], "object");
     }

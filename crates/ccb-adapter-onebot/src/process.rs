@@ -6,11 +6,11 @@ use crate::client::{OneBotClient, SEND_TIMEOUT};
 use crate::event::{ParsedMessage, parse_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
+use ccb_card_render::{CardRenderMode, render_mode_from_settings};
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     WireResult,
 };
-use ccb_card_render::{CardRenderMode, render_mode_from_settings};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
@@ -502,6 +502,82 @@ fn validate_room_id(room_id: &str) -> Result<(), String> {
         .map_err(|error| format!("invalid room_id {room_id:?}: {error}"))
 }
 
+struct DeliveryWorkerJob {
+    host_request_id: u64,
+    request: DeliverRequest,
+    timeout: Duration,
+    relay: Option<Arc<FileRelay>>,
+    card_mode: CardRenderMode,
+}
+
+struct DeliveryWorkerResult {
+    host_request_id: u64,
+    result: WireResult<DeliverOutcome>,
+}
+
+fn spawn_delivery_worker(
+    url: String,
+    token: Option<String>,
+    result_tx: mpsc::Sender<DeliveryWorkerResult>,
+    job_rx: mpsc::Receiver<DeliveryWorkerJob>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("ccb-onebot-delivery".into())
+        .spawn(move || {
+            let mut client: Option<OneBotClient> = None;
+            let mut next_connect = Instant::now();
+            while let Ok(job) = job_rx.recv() {
+                let outcome = (|| -> Result<DeliverOutcome, PortError> {
+                    if client.is_none() {
+                        if Instant::now() < next_connect {
+                            return Err(PortError {
+                                code: ErrorCode::Internal,
+                                message: "onebot is not connected".into(),
+                                retryable: true,
+                            });
+                        }
+                        match OneBotClient::connect(&url, token.as_deref()) {
+                            Ok(connected) => client = Some(connected),
+                            Err(error) => {
+                                next_connect = Instant::now() + Duration::from_millis(500);
+                                return Err(PortError {
+                                    code: ErrorCode::Internal,
+                                    message: format!("onebot connect failed: {error}"),
+                                    retryable: true,
+                                });
+                            }
+                        }
+                    }
+                    let current = client.as_mut().expect("client connected");
+                    let result = current.deliver(
+                        job.request,
+                        job.timeout,
+                        job.relay.as_deref(),
+                        job.card_mode,
+                    );
+                    if current.is_closed() {
+                        client = None;
+                        next_connect = Instant::now() + Duration::from_millis(500);
+                    }
+                    result
+                })();
+                let result = match outcome {
+                    Ok(value) => WireResult::Ok { value },
+                    Err(error) => WireResult::Err { error },
+                };
+                if result_tx
+                    .send(DeliveryWorkerResult {
+                        host_request_id: job.host_request_id,
+                        result,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+}
+
 struct ConnectionRuntime {
     account: String,
     rooms: Vec<Room>,
@@ -576,7 +652,19 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut ingest_seq = 0u64;
     let mut ingest_accounts: BTreeMap<u64, String> = BTreeMap::new();
     let mut avatar_cache = AvatarCache::new(config.avatar.clone());
+    let (delivery_result_tx, delivery_result_rx) = mpsc::channel::<DeliveryWorkerResult>();
+    let mut delivery_workers: BTreeMap<String, mpsc::Sender<DeliveryWorkerJob>> = BTreeMap::new();
     loop {
+        while let Ok(result) = delivery_result_rx.try_recv() {
+            send(
+                &mut writer,
+                &AdapterToHost::DeliverResult {
+                    request_id: result.host_request_id,
+                    result: result.result,
+                },
+            )
+            .map_err(|error| format!("send deliver result: {error}"))?;
+        }
         match host_rx.try_recv() {
             Ok(Ok(message)) => match message {
                 HostToAdapter::ReloadConfig { request_id } => {
@@ -601,6 +689,7 @@ pub fn run(config: Config) -> Result<(), String> {
                                     room_index = next_index;
                                     all_rooms = next_rooms;
                                     config.connections = new_configs;
+                                    delivery_workers.clear();
                                     WireResult::Ok {
                                         value: AdapterReloadOutcome {
                                             registration: AdapterRegistration {
@@ -632,6 +721,113 @@ pub fn run(config: Config) -> Result<(), String> {
                     send(&mut writer, &AdapterToHost::Reloaded { request_id, result })
                         .map_err(|error| format!("send reloaded: {error}"))?;
                 }
+                HostToAdapter::Deliver {
+                    request_id,
+                    request,
+                } => {
+                    let Some(&connection_index) = room_index.get(request.target_room_id.as_str())
+                    else {
+                        let result = WireResult::Err {
+                            error: PortError {
+                                code: ErrorCode::InvalidArgument,
+                                message: format!(
+                                    "room {} is not registered by this onebot adapter",
+                                    request.target_room_id.as_str()
+                                ),
+                                retryable: false,
+                            },
+                        };
+                        send(
+                            &mut writer,
+                            &AdapterToHost::DeliverResult { request_id, result },
+                        )
+                        .map_err(|error| format!("send deliver result: {error}"))?;
+                        continue;
+                    };
+                    let connection = &connections[connection_index];
+                    if let Some(store) = &connection.link.policy {
+                        match store.policy_for(&request.target_room_id) {
+                            Ok(policy) => {
+                                if let Some(reason) = policy.skip_reason(&request.content) {
+                                    send(
+                                        &mut writer,
+                                        &AdapterToHost::DeliverResult {
+                                            request_id,
+                                            result: WireResult::Ok {
+                                                value: DeliverOutcome::Skipped {
+                                                    reason: reason.to_string(),
+                                                },
+                                            },
+                                        },
+                                    )
+                                    .map_err(|error| format!("send deliver result: {error}"))?;
+                                    continue;
+                                }
+                            }
+                            Err(message) => {
+                                send(
+                                    &mut writer,
+                                    &AdapterToHost::DeliverResult {
+                                        request_id,
+                                        result: WireResult::Err {
+                                            error: PortError {
+                                                code: ErrorCode::Internal,
+                                                message: format!("load delivery policy: {message}"),
+                                                retryable: false,
+                                            },
+                                        },
+                                    },
+                                )
+                                .map_err(|error| format!("send deliver result: {error}"))?;
+                                continue;
+                            }
+                        }
+                    }
+                    let room_key = request.target_room_id.as_str().to_string();
+                    if !delivery_workers.contains_key(&room_key) {
+                        let (job_tx, job_rx) = mpsc::channel();
+                        spawn_delivery_worker(
+                            connection.link.url.clone(),
+                            connection.link.token.clone(),
+                            delivery_result_tx.clone(),
+                            job_rx,
+                        );
+                        delivery_workers.insert(room_key.clone(), job_tx);
+                    }
+                    let card_mode = connection
+                        .link
+                        .card_render_modes
+                        .get(room_key.as_str())
+                        .copied()
+                        .unwrap_or(CardRenderMode::Text);
+                    let job = DeliveryWorkerJob {
+                        host_request_id: request_id,
+                        request,
+                        timeout: connection.link.timeout,
+                        relay: connection.link.relay.clone(),
+                        card_mode,
+                    };
+                    if delivery_workers
+                        .get(&room_key)
+                        .is_some_and(|sender| sender.send(job).is_err())
+                    {
+                        delivery_workers.remove(&room_key);
+                        send(
+                            &mut writer,
+                            &AdapterToHost::DeliverResult {
+                                request_id,
+                                result: WireResult::Err {
+                                    error: PortError {
+                                        code: ErrorCode::Internal,
+                                        message: "delivery worker is unavailable".into(),
+                                        retryable: true,
+                                    },
+                                },
+                            },
+                        )
+                        .map_err(|error| format!("send deliver result: {error}"))?;
+                    }
+                }
                 message => {
                     match handle_host_message(
                         message,
@@ -655,6 +851,16 @@ pub fn run(config: Config) -> Result<(), String> {
             Err(TryRecvError::Empty) => {}
         }
 
+        while let Ok(result) = delivery_result_rx.try_recv() {
+            send(
+                &mut writer,
+                &AdapterToHost::DeliverResult {
+                    request_id: result.host_request_id,
+                    result: result.result,
+                },
+            )
+            .map_err(|error| format!("send deliver result: {error}"))?;
+        }
         for connection in &mut connections {
             let events = connection.link.poll(Duration::from_millis(10));
             if connection.link.is_connected() {

@@ -172,10 +172,7 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
     let reply = bridge.repository().get_message(&reply_id).unwrap();
     assert_eq!(reply.reply_to, Some(instruction_id.clone()));
     assert_eq!(reply.speaker, "tool:status");
-    assert_eq!(
-        reply.content,
-        json!({"text": "all good now"})
-    );
+    assert_eq!(reply.content, json!({"text": "all good now"}));
 
     // 回复投递到 BroadCast 域，包含源房间 P1
     let mut reply_targets: Vec<_> = bridge

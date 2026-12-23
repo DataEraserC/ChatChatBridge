@@ -268,9 +268,8 @@ impl Config {
                 .ok_or_else(|| format!("room {} settings.webhook_url is required", room.room_id))?
                 .to_string();
             validate_webhook_url(&webhook_url, "room settings.webhook_url")?;
-            let card_mode = render_mode_from_settings(&room.settings).map_err(|error| {
-                format!("room {} settings.card invalid: {error}", room.room_id)
-            })?;
+            let card_mode = render_mode_from_settings(&room.settings)
+                .map_err(|error| format!("room {} settings.card invalid: {error}", room.room_id))?;
             rooms.push(room.room_id.clone());
             webhooks.insert(room.room_id.clone(), webhook_url);
             card_render_modes.insert(room.room_id.clone(), card_mode);
@@ -914,11 +913,7 @@ struct RenderedContent {
 /// 测试用：默认文本模式渲染。
 #[cfg(test)]
 fn render_content(content: &Value) -> Result<RenderedContent, String> {
-    render_content_with_card_mode(
-        content,
-        CardRenderMode::Text,
-        &CardRenderOptions::default(),
-    )
+    render_content_with_card_mode(content, CardRenderMode::Text, &CardRenderOptions::default())
 }
 
 fn render_content_with_card_mode(
@@ -998,7 +993,6 @@ fn render_content_with_card_mode(
         media,
     })
 }
-
 
 fn append_quote_block(
     text: &mut String,
@@ -1484,11 +1478,12 @@ fn deliver(
         .copied()
         .unwrap_or(CardRenderMode::Text);
     let card_options = CardRenderOptions::from_env();
-    let rendered = render_content_with_card_mode(&request.content, card_mode, &card_options).map_err(|message| PortError {
-        code: ErrorCode::InvalidArgument,
-        message,
-        retryable: false,
-    })?;
+    let rendered = render_content_with_card_mode(&request.content, card_mode, &card_options)
+        .map_err(|message| PortError {
+            code: ErrorCode::InvalidArgument,
+            message,
+            retryable: false,
+        })?;
     let Some(webhook_url) = config.webhooks.get(request.target_room_id.as_str()) else {
         return Ok(DeliverOutcome::Skipped {
             reason: format!(
@@ -2382,9 +2377,9 @@ mod tests {
 
         let mut broken = CardRenderOptions::default();
         broken.magick_bin = Some("/definitely/missing/magick".into());
-        let fallback = render_content_with_card_mode(&content, CardRenderMode::Image, &broken).unwrap();
+        let fallback =
+            render_content_with_card_mode(&content, CardRenderMode::Image, &broken).unwrap();
         assert!(fallback.media.is_empty());
         assert!(fallback.text.contains("权限管理帮助"));
     }
-
 }

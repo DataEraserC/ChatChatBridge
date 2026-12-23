@@ -91,11 +91,7 @@ impl Card {
         self
     }
 
-    pub fn fields(
-        mut self,
-        title: Option<impl Into<String>>,
-        fields: Vec<CardField>,
-    ) -> Self {
+    pub fn fields(mut self, title: Option<impl Into<String>>, fields: Vec<CardField>) -> Self {
         self.sections.push(CardSection::Fields {
             title: title.map(Into::into),
             fields,
@@ -154,7 +150,12 @@ impl Card {
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         out.push_str(self.title.trim());
-        if let Some(subtitle) = self.subtitle.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(subtitle) = self
+            .subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             out.push('\n');
             out.push_str(subtitle);
         }
@@ -209,7 +210,12 @@ impl Card {
                 }
             }
         }
-        if let Some(footer) = self.footer.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if let Some(footer) = self
+            .footer
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
             out.push_str("\n\n");
             out.push_str(footer);
         }

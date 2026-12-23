@@ -522,6 +522,59 @@ impl<R: Repository> Runtime<R> {
         ActionResult::Succeeded { value }
     }
 
+    /// Execute a remote plugin command previously deferred by `ingest_inbound`.
+    /// Publishes the reply into the original broadcast domain on success.
+    pub fn execute_deferred_command(
+        &mut self,
+        message_id: &ccb_proto::ids::MessageId,
+    ) -> Result<Option<CommandOutcome>, CoreError> {
+        let engine = self.command_engine.clone().ok_or_else(|| {
+            CoreError::new(ErrorCode::Internal, "command engine is not configured")
+        })?;
+        let Some(message) = self.bridge.repository().get_message(message_id) else {
+            return Ok(None);
+        };
+        let source_merged_room_ids: Vec<MergedRoomId> = self
+            .bridge
+            .repository()
+            .memberships_for_room(&message.origin_room_id)
+            .into_iter()
+            .collect();
+        let Some(execution) =
+            engine.execute_deferred_with_merged(&message, &source_merged_room_ids)
+        else {
+            return Ok(None);
+        };
+        let outcome = match execution {
+            commands::CommandExecution::Replied { command, reply } => {
+                ccb_proto::content::parse_content(&reply.content).map_err(|message| {
+                    CoreError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("invalid command reply content: {message}"),
+                    )
+                })?;
+                let reply_id = self.bridge.publish_reply(
+                    &message.origin_room_id,
+                    reply.speaker,
+                    reply.content,
+                    Some(message.id.clone()),
+                )?;
+                CommandOutcome::Replied {
+                    command,
+                    message_id: reply_id,
+                }
+            }
+            commands::CommandExecution::Failed { command, error } => {
+                CommandOutcome::Failed { command, error }
+            }
+            commands::CommandExecution::Deferred { command } => CommandOutcome::Deferred {
+                command,
+                message_id: message.id.clone(),
+            },
+        };
+        Ok(Some(outcome))
+    }
+
     /// 入站消息走内部指令引擎；与 `ingest_with_commands` 语义一致，供网关直接调用。
     pub fn ingest_inbound(
         &mut self,
@@ -698,6 +751,14 @@ fn command_outcome_value(outcome: &CommandOutcome) -> Value {
             "status": "failed",
             "command": command,
             "message": error.message
+        }),
+        CommandOutcome::Deferred {
+            command,
+            message_id,
+        } => json!({
+            "status": "deferred",
+            "command": command,
+            "source_message_id": message_id
         }),
     }
 }
