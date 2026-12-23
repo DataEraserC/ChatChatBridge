@@ -8,7 +8,8 @@
 
 1. [插件协议与 manifest](protocol.md)：`PLUGIN_WIRE_VERSION = 1`、手写握手、manifest 校验、请求/响应消息。
 2. [能力与宿主语义](capabilities.md)：权限/审批、工具、指令三类能力，安全边界、错误与重启语义。
-3. [示例与测试](testing.md)：`ccb-plugin-fixture` 示例、最小插件实现步骤、接入配置与常见问题。
+3. [官方权限插件](official-permission.md)：`ccb-plugin-official-permission` 的 `RoomMember` 状态、RBAC 判定、审批策略、CLI 控制面与失败语义。
+4. [示例与测试](testing.md)：`ccb-plugin-fixture` 示例、最小插件实现步骤、接入配置与常见问题。
 
 ## 插件能做什么
 

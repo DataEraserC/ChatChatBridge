@@ -68,7 +68,7 @@ cargo test --offline -p ccb-gateway
 | ACP Agent 不响应 | `wake_condition` 是否匹配；MergedRoom 是否包含 Agent 房间；检查日志 `acp session options` 与超时设置 |
 | ACP 会话 `broken` | `session/load` 不可恢复；备份后删除该房间记录重建会话；不要反复重试同一个失效 `session_id` |
 | 模型未生效 | 检查连接 `argv` 是否含 `--model`，并确认已有会话的 `config_options` 或控制 socket `set_config` 已设置正确模型 ID |
-| 审批/工具调用被拒绝 | 检查 `bootstrap.toml` 的 `permission.mode`、`strict.allowlist` 与 `admins`；`permission.mode = "plugin"` 需要已配置权限插件 |
+| 审批/工具调用被拒绝 | 检查 `bootstrap.toml` 的 `permission.mode`、`strict.allowlist` 与 `admins`；`plugin` 模式检查 `[[plugins]]`、状态文件，以及调用者 `effective_sender` 在官方权限插件中是否有对应权限字符/角色 |
 
 ## 5. 备份、安全与恢复
 
@@ -81,4 +81,4 @@ cargo test --offline -p ccb-gateway
 
 - 审批状态恢复语义：pending 审批票据及请求快照跨重启恢复，TTL 按原签发时间计算，过期直接标为 expired；已批准但尚未执行的待执行队列不持久化，重启后不会自动补执行，票据保持已消费。审计日志只追加，编号跨重启接续；持久化写入失败时审批变更回滚并报错。
 - 不要把真实 token/Webhook 写进命令行参数、仓库、公开日志或 issue；用 600 配置文件或加密的 `config_vars`。加密只保护静态数据库/备份，不能防止进程或 root 读取运行期内存。
-- 生产环境建议 `bootstrap.toml` 使用 `mode = "strict"` 并最小化 `strict.allowlist`，不要依赖尚未随仓库提供的权限插件。
+- 生产环境可使用 `mode = "strict"` 并最小化 `strict.allowlist`，或使用官方权限插件 `mode = "plugin"`（备份其 `permission-members.json` 状态文件并保持 `600`）；`strict` 的 admin rescue 与权限插件一样按 `effective_sender` 判定。

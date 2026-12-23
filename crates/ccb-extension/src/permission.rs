@@ -192,7 +192,7 @@ impl PermissionService {
             .config
             .admins
             .iter()
-            .any(|admin| admin == &request.requester)
+            .any(|admin| admin == &request.effective_sender)
         {
             return (Verdict::Allow, "strict admin rescue".into());
         }

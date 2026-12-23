@@ -282,3 +282,32 @@ fn action_bus_fails_unknown_tool_and_registry_validates_descriptors() {
     assert!(bad_layer.is_err());
     assert_eq!(registry.descriptors().count(), 1);
 }
+
+#[test]
+fn strict_admin_rescue_uses_effective_sender_not_requester() {
+    let cfg = PermissionConfig {
+        authority: Some(PluginId::new("official.permission")),
+        mode: PermissionMode::Strict,
+        fallback: FallbackMode::Strict,
+        strict: StrictConfig::default(),
+        admins: vec![sender("qq:1", "owner")],
+    };
+    let mut bus = ActionBus::new(
+        registry_with(descriptor("ccb:send", ToolLayer::Neutral, &["s"])),
+        PermissionService::new(cfg),
+    );
+    // admin 作为 requester 委托给无权限的 effective_sender 时，不能触发 admin rescue
+    let mut delegated = action("ccb:send", "owner");
+    delegated.effective_sender = sender("qq:1", "u1");
+    assert!(matches!(
+        bus.execute(delegated),
+        ActionResult::Denied { .. }
+    ));
+    // 反过来 effective_sender 才是 admin，才允许救生通道
+    let mut direct = action("ccb:send", "u1");
+    direct.effective_sender = sender("qq:1", "owner");
+    assert!(matches!(
+        bus.execute(direct),
+        ActionResult::Succeeded { .. }
+    ));
+}

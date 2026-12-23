@@ -1,0 +1,17 @@
+[package]
+name = "ccb-plugin-official-permission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ccb-proto = { path = "../ccb-proto" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+ccb-extension = { path = "../ccb-extension" }
+
+[[bin]]
+name = "ccb-plugin-official-permission"
+path = "src/main.rs"

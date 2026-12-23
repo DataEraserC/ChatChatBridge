@@ -114,9 +114,10 @@ settings = { webhook_url = "<channel-webhook-url>" }
 # deliver_timeout_secs = 15
 
 # 外部插件进程（独立分发，不需要重编译 ccb-gateway）。
+# 官方权限插件：状态文件由同一二进制的 member/role 子命令管理。
 # [[plugins]]
 # plugin_id = "official.permission"
-# command = "/opt/ccb/ccb-plugin-permission"
-# args = ["--config", "/opt/ccb/permission.toml"]
+# command = "/opt/ccb/ccb-plugin-official-permission"
+# args = ["--state", "/home/user/.local/state/ccb/permission-members.json"]
 # startup_timeout_secs = 5
 # request_timeout_secs = 5

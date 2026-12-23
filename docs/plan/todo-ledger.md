@@ -1,6 +1,6 @@
 # CCB 待办台账
 
-更新：2026-12-22
+更新：2026-12-23
 
 状态说明：`pending` 可排期 / `hold` 需求或设计未明确，先不做 / `drop` 不再做 / `done` 已完成。
 所有标为 `未实现` 的条目都只是提案或待办，不是当前已有行为。
@@ -12,7 +12,7 @@
 | T1 | done | 插件指令能力与 `/approve` 迁移 | 已实现 manifest `command` 能力与 `commands`（`pattern`/`handler`）、`InvokeCommand` / `InvokeCommandResult` 协议、`RemoteCommandHandler` 与 `Reply`/`Approve`/`Reject` 宿主动作；网关不再硬编码 `/approve`，改由插件 manifest 声明并注册。真实链路 `/approve` 验证归入 T10。 |
 | T2 | hold | **未实现**：插件 `Alert` / `ConfigPage` 能力 | 已在 `PluginCapability` 留枚举值，尚无协议行为、宿主实现与需求细节。 |
 | T3 | done | 插件与外部适配器进程监督 | 外部适配器：检测退出、退避重启（500ms 起翻倍至 10s）、重启注册的房间与 MCP sender 绑定校验、重启窗口内 `pending` 保持；投递写入后退出/断开/超时记为 `unknown` 不自动重试；配置热更新见 T14。插件：检测退出、同策略退避重启，重启后校验 manifest 与首次一致，不一致关闭新进程并保持不可用；不可用时调用显式报错并保持 fail-closed。未实现：健康检查与插件热重启。 |
-| T4 | hold | **未实现**：官方权限插件与 P5 | 当前仓库没有可用的官方权限插件；`permission.mode = "plugin"` 需要外部已配置插件。后续补官方插件、`RoomMember`、控制面、strict allowlist 初始化和安全加固。 |
+| T4 | done | 官方权限插件与 P5 | 新增 `ccb-plugin-official-permission`（manifest `official.permission`，能力 `permission` + `command`）：基于持久化 `RoomMember` 状态文件（原子写入、`0600`、每次判定实时读取）实现 RBAC，成员直授 `permission_chars` ∪ `role_grants[roles]`，`is_system_admin` 救生通道且始终以 `effective_sender` 为判权主体；实现 `request_approval`（`ccb:su` 由 target 本人审批，其他拒绝请求交给 system admin）、`validate_approver`、`/approve` 与 `/reject`；同二进制提供 `member`/`role` CLI 控制面（`list/get/set/remove`），防止移除最后一个 system admin，状态损坏时判定直接 `Deny` 而不触发 strict fallback 放宽；`strict` admin rescue 同步改为检查 `effective_sender`。文档与示例已更新，生产配置已切换为 `mode = "plugin"` 并初始化 5 个豆包房间成员。 |
 | T5 | done | 审批与审计持久化 | 审批状态快照与审计日志已持久化到 core SQLite；重启后恢复 pending 并按原签发时间计算 TTL，已用/已拒/已过期/已失效票据保持终态，待执行队列不复活；`req-N` 与 `audit-N` 编号接续。 |
 | T6 | done | ACP 会话配置在线管理 | 适配器自有 SQLite 保存期望 `session_mode` / `config_options`；配置 `control_socket` 后提供 Unix socket JSON 行控制接口与同二进制 `--control` 客户端，支持 `get` / `set_mode` / `set_config`，在线校验并应用到当前会话，失败显式报错不改持久化期望值。跟踪 `session/update` 的 `current_mode_update` / `config_option_update`，偏离期望时自动重设；重设失败断开连接并在下次投递显式恢复/报错。控制请求与投递共用 worker 串行执行。 |
 | T7 | done | 投递可靠性加固 | 已完成：`Sent` 的 `native_id` 非空且同房间唯一校验；`adapter_wire` 新增 `delivery_update`，ACP 适配器后台失败异步回报并更新 core 投递状态；`Unknown` 迟到确认可纠正（含 `Unknown→Sent` 测试）；内置工具 `ccb:retry_delivery` 仅允许把 `Unknown` 显式重新入队为 `Pending`（走权限判定与审计）；外部适配器崩溃重启后退避重连，重启窗口内 pending 投递在重启后恢复，写入后退出/断开/超时记为 `Unknown` 不自动重试。 |
@@ -26,6 +26,9 @@
 | T15 | done | 配置变量表与可选加密引用 | 新增 `config_vars` 表（`name`/`value`/`encrypted`/`sensitive`/`updated_at`），不被 `managed`/`mutable` 的拓扑与适配器配置同步清空或替换；配置字符串支持 `${var:name}` 插值与 `$${var:name}` 转义，读取边界（网关加载拓扑/适配器/权限配置、适配器 `load_adapter_config`）解析，普通配置表与 `runtime_config` 保持引用原文，未定义变量显式失败，不做递归解析；变量表摘要进入网关热更新指纹并触发适配器重载/拓扑重建。支持 AES-256-GCM 可选加密（密钥来自 `CCB_CONFIG_KEY_FILE`/`CCB_CONFIG_KEY`，AAD 绑定变量名）；新增 `ccb-config` 管理 CLI（`list`/`get`/`set`/`delete`，值从 stdin 读取）。 |
 | T16 | done | 规范消息内容模型与跨平台图片 | 新增 `ccb_proto::content`：平台无关的规范段 `text`/`at`/`quote`/`image`/`opaque` 解析、未知段占位降级、`render_text` 与图片媒体契约（`image.url` 为投递时可 GET 的 http(s) 地址，消费适配器必须自行下载字节上传，不依赖目标平台抓取来源 URL）。OneBot（`base64://` 等非 http 图片回落 `opaque`、未知/跨平台段出站降级文本占位）、ACP（`render_text`：图片 `[图片: url]`、未知段占位）与 Discord 统一接入；Discord 出站将规范 `image` 段逐张下载后以 Webhook multipart `files[n]` 附件上传（≤10 张、单张 ≤8 MiB、合计 ≤24 MiB，失败或超限回落 `embeds[].image.url`），入站把 `attachments` 中的图片映射为 `image` 段（非图片附件忽略）。 |
 | T17 | done | 文件投递、独立来源归属、ACP 断线重连与 OneBot 容器文件中继 | 规范内容模型新增 `file` 段（`url`/`path` 二选一，带 `name`/`mime`/`size`）并拒绝未知顶层字段（旧误用 `files` 在 `ccb:send` 调用时即报错），更新 Agent prompt 说明规范段与文件示例。来源归属由 `ccb_proto::port::attribution_text` 统一生成并作为独立消息先发（不拼正文）：OneBot 先发普通归属消息，再发正文消息，文件逐个以 `upload_group_file`/`upload_private_file` 上传（文件先全部准备，任一失败则整次不可重试失败且不发动作）；Discord 先发 `||...||` spoiler 归属消息，再发合并文字/图片/文件附件的正文 multipart 消息（入站非图片附件映射为 `file` 段）。OneBot 新增只读 HTTP 文件中继，按连接 `adapter_connections.settings.file_relay_base` 启用（未设置该键的连接不中继、本地路径原样透传；进程级仅保留共享 `--file-relay-listen`/`--file-relay-dir`/`--file-relay-max-bytes`，至少一条连接启用时才启动监听，数据库模式拒绝进程级 `--file-relay-base`，独立单连接模式仍可用），容器内 SnowLuma 通过 `host.containers.internal` 取宿主机 `file.path` 文件（随机 token URL、24h 清理、默认 4 GiB），http(s) URL 原样透传。ACP 在 prompt 前检测连接已关闭或 prompt 返回 `connection closed` 时自动丢弃旧连接、`session/load` 续接并重试一次。 |
+| T18 | done | `ccb:query_messages` 的 `reply_to` 多目标过滤一致性 | `messages` 的 canonical 回复关系同时保留 `reply_to` 与完整 `reply_to_message_ids`；查询编译对 `reply_to` 统一匹配全部 canonical 引用目标（`eq`/`in`/`contains` 为存在任一目标匹配，`ne` 为没有任何目标匹配，无引用按空字符串兼容），Memory 与 SQLite 语义一致并补测试。 |
+| T19 | done | 通用 ACP 适配器唤醒与上下文增强 | 新增 `last_wake_message_id`（仅作为可选提示开关 `include_last_wake` 独立控制，无条件投递/合并批次同样按开关行为一致）、待投递队列合并（无条件与有条件唤醒下均减少重复开轮次）、`wake_on_reply` 可配置引用回复唤醒开关、按房间/发送者配置头像 URL、`prompt_blocks` 多文件提示词块、`instructions` 改为文件路径数组（多文件，不接受单字符串）；生产 4 个豆包房间启用 `host_file_policy` 与公共 `agent-instructions.md`（dev 房间除外），所有豆包房间显示名统一为“豆包对话”，测试房间虚拟 ID 改为 `agent:doubao/dev`。 |
+| T20 | done | 生产配置变量与房间命名整理 | 生产 `gateway.toml` 中群号/频道号/私聊号等继续通过 `config_vars` 引用；`qq_prod_group_id`/`discord_prod_channel_id` 改名为 `qq_yswjkt_group_id`/`discord_yswjkt_channel_id`，私聊变量改用房间号前三位（`qq_private_323_id`/`qq_private_177_id`），`qq_group_113_id`/`qq_group_973_id` 改为 `qq_group_ccb_2_id`/`qq_group_ccb_1_id`；豆包官方头像 URL、所有豆包房间显示名“豆包对话”及 ACP 提示词文件配置已同步。 |
 
 ## 最近已验证
 

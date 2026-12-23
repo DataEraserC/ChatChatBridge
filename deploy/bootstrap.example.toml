@@ -4,3 +4,11 @@
 
 [permission]
 mode = "wide"
+
+# 官方权限插件模式（需同时在 gateway.toml 配置 [[plugins]]）：
+# [permission]
+# mode = "plugin"
+# authority = "official.permission"
+# fallback = "strict"
+# strict = { allowlist = ["s", "r"] }
+# admins = [{ room_id = "qq:group/<group-id>", sender_id = "<admin>" }]

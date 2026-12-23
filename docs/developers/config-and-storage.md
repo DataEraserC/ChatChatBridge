@@ -72,7 +72,7 @@ CREATE TABLE config_vars (
 ## 6. 权限与审批持久化
 
 - 信任根仅在 `bootstrap.toml` 的 `[permission]`：`mode`（`wide`/`strict`/`plugin`）、`authority`（插件 ID）、`fallback`（仅 `strict`）、`strict.allowlist`、`admins`（`SenderRef` 列表）。
-- 插件模式不可用时回落 `strict` 并使 pending 审批失效；外部插件崩溃/超时/返回错误时同样 fail-closed。
+- 插件模式不可用时回落 `strict` 并使 pending 审批失效；外部插件崩溃/超时/返回错误时同样 fail-closed。官方权限插件 `ccb-plugin-official-permission` 的状态文件与 CLI 控制面见 [官方权限插件](../plugin-developers/official-permission.md)；`strict` admin rescue 与插件判定均按 `effective_sender`。
 - 审批票据绑定原请求快照、一次性、带 TTL；审批状态全量快照持久化在核心库，任务执行队列不持久化。
 - 恢复规则：pending 票据与请求快照跨重启恢复，TTL 按原签发时间计算，已过期标 expired；已批准/拒绝/过期/失效保持终态；已批准但尚未执行的队列重启后不自动补执行，票据仍保持已消费；审计日志只追加并接续编号；持久化写入失败时审批变更回滚并报错。
 

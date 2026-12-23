@@ -54,6 +54,7 @@ admins = [
 
 ```bash
 cargo test --offline -p ccb-plugin-fixture
+cargo test --offline -p ccb-plugin-official-permission
 cargo test --offline -p ccb-extension
 cargo test --offline -p ccb-proto plugin
 ```

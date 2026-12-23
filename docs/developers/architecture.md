@@ -113,6 +113,6 @@ sequenceDiagram
 ## 7. 权限与工具
 
 - 权限信任根只在 `bootstrap.toml`（`permission.authority/mode/fallback/strict/admins`）；`mode` 支持 `wide` / `strict` / `plugin`。
-- `strict` 要求审批人来自 `admins`，并可用 `strict.allowlist` 限定权限字符子集；`plugin` 模式委托给声明 `permission` 能力的外部插件，不可用时回落 `strict` 并使 pending 审批失效。
+- `strict` 要求审批人来自 `admins`，并可用 `strict.allowlist` 限定权限字符子集；admin rescue 与 `plugin` 插件判定都以 `effective_sender` 为主体。`plugin` 模式委托给声明 `permission` 能力的外部插件（官方实现 `ccb-plugin-official-permission`，基于持久化 `RoomMember`），不可用时回落 `strict` 并使 pending 审批失效。
 - 工具目录统一在 `ccb_extension::registry`；Tool Registry 支持中立 `ccb:*`、中立高危 `ccb:su`、改良 `<adapter>:<verb>`、raw `<adapter>:raw`。内置工具包含 `ccb:send`、`ccb:query_messages`、`ccb:retry_delivery`、审批相关工具等。
 - `ccb:query_messages` 只读查询 MergedRoom 历史，权限字符 `r`；过滤为递归 AST（`and`/`or`/`not`/比较/`in`/`contains`），深度 ≤ 8、节点 ≤ 64、`in` 值 ≤ 32、`contains` 长度 ≤ 256；由核心编译为固定字段参数化 SQLite 查询，不接受原始 SQL/OData。游标 `before_seq`/`after_seq` 为 `seq` 开区间；`deliveries` 仅在 `include_deliveries=true` 时出现。`reply_to` 字段匹配消息的任一 canonical 引用目标（`reply_to` 与 `reply_to_message_ids` 合集，旧数据仅 `reply_to` 时兼容）：`eq`/`in`/`contains` 为存在任一目标匹配，`ne` 为没有任何目标匹配，无引用消息按空字符串兼容；排序比较仅支持 `seq`。

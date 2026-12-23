@@ -102,7 +102,7 @@ settings = { account = "qq", url = "ws://127.0.0.1:${var:onebot_port}/", token =
 
 - `mode = "wide"`：审批人只需与被审批动作来自同一发送者（测试/单用户）。
 - `mode = "strict"`：审批人必须来自 `admins`，可用 `strict.allowlist` 只放行必要权限字符（例如 `["s"]`，需要历史查询时再加 `"r"`）。正式环境推荐。
-- `mode = "plugin"`：需要 `authority` 指向 `[[plugins]]` 中声明了 `permission` 能力的插件；当前用户文档不覆盖插件开发，官方未随仓库分发权限插件前不要依赖。插件不可用时回落到 `strict` 并使 pending 审批失效（fail closed）。
+- `mode = "plugin"`：需要 `authority` 指向 `[[plugins]]` 中声明了 `permission` 能力的插件；官方权限插件为 `ccb-plugin-official-permission`（见 [官方权限插件](../plugin-developers/official-permission.md)）。插件不可用时回落到 `strict` 并使 pending 审批失效（fail closed）。
 
 `admins` 元素为 `{ room_id = "...", sender_id = "..." }`。注意 ACP Agent 的 `permission = "allow"/"reject"` 只控制 Agent 内部工具确认，不改变 CCB 对 `ccb:*` 工具的权限判定。
 
