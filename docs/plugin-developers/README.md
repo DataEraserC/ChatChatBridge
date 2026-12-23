@@ -10,6 +10,7 @@
 2. [能力与宿主语义](capabilities.md)：权限/审批、工具、指令三类能力，安全边界、错误与重启语义。
 3. [官方权限插件](official-permission.md)：`ccb-plugin-official-permission` 的 `RoomMember` 状态、RBAC 判定、审批策略、CLI 控制面与失败语义。
 4. [示例与测试](testing.md)：`ccb-plugin-fixture` 示例、最小插件实现步骤、接入配置与常见问题。
+5. [内置外部系统插件](external-tools.md)：content-extractor（Agent 工具 + `/content` 指令）与 cua-sandbox（仅 Agent 工具面）的配置、工具与权限策略。
 
 ## 插件能做什么
 

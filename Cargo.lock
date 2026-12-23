@@ -146,6 +146,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccb-plugin-cua-sandbox"
+version = "0.1.0"
+dependencies = [
+ "ccb-proto",
+ "serde_json",
+]
+
+[[package]]
 name = "ccb-plugin-fixture"
 version = "0.1.0"
 dependencies = [

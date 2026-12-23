@@ -70,6 +70,7 @@ export default withMermaid(
               { text: '插件协议与 manifest', link: '/plugin-developers/protocol' },
               { text: '能力与宿主语义', link: '/plugin-developers/capabilities' },
               { text: '官方权限插件', link: '/plugin-developers/official-permission' },
+              { text: '外部系统插件', link: '/plugin-developers/external-tools' },
               { text: '示例、测试与接入', link: '/plugin-developers/testing' }
             ]
           }
