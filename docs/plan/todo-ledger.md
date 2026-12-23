@@ -32,6 +32,7 @@
 | T21 | done | 权限 v2：mergedroom 成员 RBAC、target 与 ccb:su 强制异步同意 | `PermissionRequest` / `ApprovalSnapshot` 新增宿主解析的 `actor_merged_room_id`、`targets`、`bootstrap_admin`（宿主事实），插件线协议升级 v2；`ccb:su` 外层允许后也不直接执行内层，而是创建持久化 pending 审批快照并立即返回，target 批准后异步按 `effective_sender = target` 判定并执行一次，拒绝/过期/重启不执行，不阻塞无关调用；官方权限插件改为独立 SQLite（`members`、`member_permissions`、`roles`、`role_permissions`、`member_roles`），成员键 `(merged_room_id, room_id, sender_id)`，内置 `system_admin` 全局角色，移除 `RoomMember.is_system_admin`/`scopes`，支持 `member/role/assign/revoke/bindings` CLI、多 target 全部满足、缺少上下文 fail-closed、禁止移除最后一个管理员；生产已迁移 5 个豆包成员到 `permission.sqlite3` 并切换配置。 |
 | T22 | done | ACP 本地文件发送暂存 | 修复 ACP 沙箱路径与平台适配器宿主机路径不一致导致 `file` 段投递 ENOENT：`ccb-mcp-stdio` 在 `ccb:send` 前把本地文件复制到共享 `attachments` 目录（7 天清理，失败即时报错），网关通过 `CCB_ATTACHMENT_STAGING_DIR` 传入并由 ACP 适配器透传；真实简历文件重发成功后 QQ/Discord 投递均为 `sent`。 |
 | T23 | done | 权限插件聊天管理指令与 Agent 工具 | 官方权限插件新增 `/perm`（别名 `/permission`）聊天指令与 `permission:manage` 工具（Curated/Class C/权限字符 `m`），支持成员、角色、绑定的查询与变更；`system_admin` 或拥有 `m` 的成员可管理所属 mergedroom，普通管理者受权限子集与 delegable 角色约束，角色定义仅 `system_admin` 可变更；宿主将 `permission:manage` 的 `merged_room_id` 解析为权限目标。 |
+| T24 | done | /perm 帮助反馈与非 plugin 模式 ccb:su 审批 | `/perm` 不带参数、`/perm help` 或参数错误会在聊天中返回用法；权限校验/执行失败也以聊天错误文本返回而非只写日志。`wide`/`strict` 模式下 `ccb:su` 改由核心返回 `Pending` 给 target，并注册内置 `/approve`/`/reject`（校验 target 本人），目标同意后执行内层动作。 |
 
 ## 最近已验证
 

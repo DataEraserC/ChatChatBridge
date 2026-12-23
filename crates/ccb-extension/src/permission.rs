@@ -130,6 +130,23 @@ impl PermissionService {
         })
     }
 
+    pub fn mode(&self) -> PermissionMode {
+        self.config.mode
+    }
+
+    pub fn su_approval_policy(
+        &mut self,
+        request: &PermissionRequest,
+        approver: &SenderRef,
+    ) -> Result<ApprovalPolicy, String> {
+        match self.config.mode {
+            PermissionMode::Plugin => self.request_approval_policy(request),
+            _ => Ok(ApprovalPolicy::Pending {
+                approver: approver.clone(),
+            }),
+        }
+    }
+
     pub fn request_approval_policy(
         &mut self,
         request: &PermissionRequest,

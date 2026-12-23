@@ -10,7 +10,9 @@ use adapter_process::{
 };
 use ccb_core::bridge::Bridge;
 use ccb_core::repository::{ApprovalAuditStore, Repository};
-use ccb_extension::approval::new_approval_handle_with_store;
+use ccb_extension::approval::{
+    approval_command_handler, approval_reject_command_handler, new_approval_handle_with_store,
+};
 use ccb_extension::bootstrap::{BootstrapConfig, PermissionConfig, PermissionMode};
 use ccb_extension::bus::{ActionBus, ActionResult};
 use ccb_extension::commands::{CommandEngine, CommandOutcome};
@@ -28,6 +30,7 @@ use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, SenderBinding
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
 use ccb_proto::message::DeliveryKey;
+use ccb_proto::permission::Approval;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::PortError;
 use ccb_proto::profile::{AvatarData, RoomProfile};
@@ -1989,12 +1992,39 @@ fn build_command_engine(
 ) -> Result<CommandEngine, String> {
     let approvals = runtime.approvals();
     let mut engine = CommandEngine::new();
+    let built_in_approval_commands = runtime.bus().permissions().mode() != PermissionMode::Plugin;
+    if built_in_approval_commands {
+        let approve_handle = approvals.clone();
+        engine
+            .register(
+                "approve",
+                approval_command_handler(approve_handle, |approval: &Approval, who| {
+                    Ok(approval.snapshot.tool == "ccb:su" && approval.approver == *who)
+                }),
+            )
+            .map_err(|e| format!("register built-in /approve: {e}"))?;
+        let reject_handle = approvals.clone();
+        engine
+            .register(
+                "reject",
+                approval_reject_command_handler(reject_handle, |approval: &Approval, who| {
+                    Ok(approval.snapshot.tool == "ccb:su" && approval.approver == *who)
+                }),
+            )
+            .map_err(|e| format!("register built-in /reject: {e}"))?;
+    }
     for (plugin_id, manifest) in plugin_manifests {
         let handle = plugins
             .get(plugin_id)
             .map(|slot| slot.handle.clone())
             .expect("plugin manifest registered with handle");
         for command in &manifest.commands {
+            if built_in_approval_commands
+                && matches!(command.pattern.as_str(), "approve" | "reject")
+                && engine.has(&command.pattern)
+            {
+                continue;
+            }
             engine
                 .register(
                     command.pattern.clone(),

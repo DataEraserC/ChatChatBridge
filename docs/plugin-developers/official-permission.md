@@ -62,7 +62,7 @@ member_roles(id, member_id, role_id, target_kind, target_id, granted_by, created
 
 除本地 CLI 外，权限管理也可通过聊天指令和 Agent 工具完成，二者复用同一套数据库操作与授权规则。
 
-聊天指令（单条消息以 `/perm` 或 `/permission` 开头，支持人类或 Agent 通过 `ccb:send` 发出）：
+聊天指令（单条消息以 `/perm` 或 `/permission` 开头，支持人类或 Agent 通过 `ccb:send` 发出；不带参数或 `/perm help` 会返回用法，校验失败也会在聊天中返回错误说明）：
 
 ```text
 /perm member list <merged_room_id>

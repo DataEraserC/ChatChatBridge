@@ -979,3 +979,71 @@ fn strict_fallback_does_not_allow_su_and_member_directory_works() {
     assert_eq!(directory.remove(&human), Some(member));
     assert!(directory.is_empty());
 }
+
+#[test]
+fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
+    let executed = Rc::new(RefCell::new(Vec::new()));
+    let executed_for_tool = executed.clone();
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
+    bridge.register_room(room("P1", "a1"));
+    bridge.register_room(room("P2", "a2"));
+    let mut registry = ToolRegistry::new();
+    register_builtin_descriptors(&mut registry).unwrap();
+    registry
+        .register(
+            descriptor("qq:post", ToolLayer::Curated, &["p"]),
+            Box::new(ToolFn(move |action: &Action| {
+                executed_for_tool.borrow_mut().push(action.clone());
+                Ok(json!({"posted": true}))
+            })),
+        )
+        .unwrap();
+    let config = PermissionConfig {
+        authority: None,
+        mode: PermissionMode::Wide,
+        fallback: FallbackMode::Strict,
+        strict: StrictConfig::default(),
+        admins: vec![],
+    };
+    let mut runtime = Runtime::new(
+        bridge,
+        ActionBus::new(registry, PermissionService::new(config)),
+    );
+    let approvals = runtime.approvals();
+    let mut engine = CommandEngine::new();
+    engine
+        .register(
+            "approve",
+            approval_command_handler(approvals, |approval: &Approval, who| {
+                Ok(approval.snapshot.tool == "ccb:su" && who == &approval.approver)
+            }),
+        )
+        .unwrap();
+    let target = sender("P2", "UserA");
+    let wrapper = su_action(
+        &target,
+        json!({
+            "action_type": "qq:post",
+            "target_kind": "room",
+            "target_id": "P1",
+            "args": {"text": "hello"}
+        }),
+    );
+    let value = succeeded_value(runtime.call_tool(wrapper));
+    assert_eq!(value["status"], "pending");
+    assert_eq!(value["approver"]["sender_id"], "UserA");
+    assert_eq!(executed.borrow().len(), 0);
+    let ticket = TicketId::new(value["ticket_id"].as_str().unwrap());
+    let outcome = runtime
+        .ingest_with_commands(
+            &engine,
+            envelope("P2", "UserA", "n1", &format!("/approve {}", ticket.as_str())),
+        )
+        .unwrap();
+    assert_eq!(outcome.approved.len(), 1);
+    assert!(matches!(
+        outcome.approved[0].result,
+        ActionResult::Succeeded { .. }
+    ));
+    assert_eq!(executed.borrow().len(), 1);
+}

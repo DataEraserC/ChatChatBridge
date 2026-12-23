@@ -1040,6 +1040,21 @@ fn parse_manage_tokens(tokens: &[String]) -> Result<ManageOp, String> {
     }
 }
 
+const PERM_HELP: &str = "用法（别名 /permission）：\n/perm help\n/perm member list <merged_room_id>\n/perm member get <merged_room_id> <room_id> <sender_id>\n/perm member set <merged_room_id> <room_id> <sender_id> <chars|->\n/perm member remove <merged_room_id> <room_id> <sender_id>\n/perm role list <merged_room_id>\n/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]\n/perm role remove <merged_room_id> <role>\n/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>\n/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>\n/perm bindings <merged_room_id> <room_id> <sender_id>";
+
+fn manage_reply(text: String, result: Option<Value>) -> PluginCommandResult {
+    let content = match result {
+        Some(result) => json!({"text": text, "result": result}),
+        None => json!({"text": text}),
+    };
+    PluginCommandResult::Handled {
+        action: CommandAction::Reply {
+            speaker: "tool:permission".into(),
+            content,
+        },
+    }
+}
+
 fn handle_manage_command(
     state_path: &Path,
     invocation: &CommandInvocation,
@@ -1049,22 +1064,22 @@ fn handle_manage_command(
         .split_whitespace()
         .map(str::to_string)
         .collect();
+    if tokens.is_empty() || matches!(tokens[0].as_str(), "help" | "?" | "--help") {
+        return Ok(manage_reply(PERM_HELP.to_string(), None));
+    }
     let op = match parse_manage_tokens(&tokens) {
         Ok(op) => op,
         Err(message) => {
-            return Ok(PluginCommandResult::Error {
-                code: ErrorCode::InvalidArgument,
-                message,
-            });
+            return Ok(manage_reply(format!("{message}\n\n{PERM_HELP}"), None));
         }
     };
     let mut connection = match open_db(state_path) {
         Ok(connection) => connection,
         Err(error) => {
-            return Ok(PluginCommandResult::Error {
-                code: ErrorCode::Internal,
-                message: format!("permission database unavailable: {error}"),
-            });
+            return Ok(manage_reply(
+                format!("permission error: database unavailable: {error}"),
+                None,
+            ));
         }
     };
     let granted_by = format!(
@@ -1081,21 +1096,9 @@ fn handle_manage_command(
                 op.name(),
                 serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
             );
-            Ok(PluginCommandResult::Handled {
-                action: CommandAction::Reply {
-                    speaker: "tool:permission".into(),
-                    content: json!({"text": text, "result": value}),
-                },
-            })
+            Ok(manage_reply(text, Some(value)))
         }
-        Err(message) => Ok(PluginCommandResult::Error {
-            code: if message.starts_with("permission denied") {
-                ErrorCode::PermissionDenied
-            } else {
-                ErrorCode::InvalidArgument
-            },
-            message,
-        }),
+        Err(message) => Ok(manage_reply(format!("permission error: {message}"), None)),
     }
 }
 

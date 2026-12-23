@@ -284,10 +284,27 @@ impl<R: Repository> Runtime<R> {
         request: &PermissionRequest,
         now: Instant,
     ) -> ActionResult {
-        if let Err(result) = Self::parse_su(outer) {
-            return result;
+        let (target, _) = match Self::parse_su(outer) {
+            Ok(parsed) => parsed,
+            Err(result) => return result,
+        };
+        if let Some(merged) = request.actor_merged_room_id.as_ref()
+            && !self
+                .bridge
+                .repository()
+                .memberships_for_room(&target.room_id)
+                .contains(merged)
+        {
+            return approval_failed(
+                ErrorCode::ApprovalRejected,
+                "ccb:su target is not in the same mergedroom",
+            );
         }
-        let policy = match self.bus.permissions_mut().request_approval_policy(request) {
+        let policy = match self
+            .bus
+            .permissions_mut()
+            .su_approval_policy(request, &target)
+        {
             Ok(policy) => policy,
             Err(error) => {
                 return approval_failed(

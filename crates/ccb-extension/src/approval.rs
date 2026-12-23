@@ -703,6 +703,65 @@ where
     }))
 }
 
+/// 内置批准指令拦截器：用于非 plugin 权限模式下的 `ccb:su` target 同意。
+pub fn approval_reject_command_handler<F>(
+    approvals: ApprovalHandle,
+    validate: F,
+) -> Box<dyn CommandHandler>
+where
+    F: Fn(&Approval, &SenderRef) -> Result<bool, String> + 'static,
+{
+    Box::new(CommandFn(move |ctx: &CommandContext<'_>| {
+        let handle = ctx.command.raw_args.trim();
+        if handle.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "approval command requires a ticket id",
+            ));
+        }
+        let approval = {
+            let store = approvals.borrow();
+            store.find_by_handle(handle).cloned()
+        }
+        .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("unknown approval {handle}")))?;
+        let approver = SenderRef::new(
+            ctx.message.origin_room_id.clone(),
+            SenderId::new(ctx.message.speaker.clone()),
+        );
+        match validate(&approval, &approver) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(CoreError::new(
+                    ErrorCode::PermissionDenied,
+                    "sender is not an eligible approver",
+                ));
+            }
+            Err(error) => {
+                if let Err(storage) = approvals.borrow_mut().invalidate_approval(&approval.id) {
+                    return Err(CoreError::new(ErrorCode::Internal, storage.message()));
+                }
+                return Err(CoreError::new(
+                    ErrorCode::ApprovalRejected,
+                    format!("approver validation unavailable: {error}"),
+                ));
+            }
+        }
+        let rejected = approvals
+            .borrow_mut()
+            .reject_at_by_handle(handle, Instant::now())
+            .map_err(|error| CoreError::new(error.code(), error.message()))?;
+        Ok(CommandReply {
+            speaker: "tool:approval".into(),
+            content: json!({
+                "text": format!("rejected {}", rejected.ticket_id),
+                "approval_id": rejected.id.clone(),
+                "ticket_id": rejected.ticket_id.clone(),
+                "reason": format!("rejected by {}", approver.sender_id),
+            }),
+        })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

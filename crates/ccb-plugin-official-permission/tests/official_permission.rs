@@ -644,64 +644,69 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
     ));
     assert!(cli_ok(&state, &["member", "get", "M1", "P1", "alice"]).contains("\"r\""));
 
-    let denied = handle
-        .invoke_command(&invocation("manage", "member list M1", bob.clone(), vec![]))
-        .unwrap_err();
-    assert!(
-        matches!(
-            denied,
-            PluginCommandError::Plugin {
-                code: ccb_proto::error::ErrorCode::PermissionDenied,
-                ..
-            }
-        ),
-        "unexpected error: {denied:?}"
+    let help = reply_text(
+        handle
+            .invoke_command(&invocation("manage", "", admin.clone(), vec![]))
+            .unwrap(),
     );
+    assert!(help.contains("用法") && help.contains("/perm help"), "{help}");
+    let bad = reply_text(
+        handle
+            .invoke_command(&invocation("manage", "bogus", admin.clone(), vec![]))
+            .unwrap(),
+    );
+    assert!(bad.contains("用法"), "{bad}");
+    let denied = reply_text(
+        handle
+            .invoke_command(&invocation("manage", "member list M1", bob.clone(), vec![]))
+            .unwrap(),
+    );
+    assert!(denied.contains("permission denied"), "{denied}");
 
-    let denied_grant = handle
-        .invoke_command(&invocation(
-            "manage",
-            "member set M1 P1 bob s,u",
-            manager.clone(),
-            vec![],
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(
-            denied_grant,
-            PluginCommandError::Plugin {
-                code: ccb_proto::error::ErrorCode::PermissionDenied,
-                ..
-            }
-        ),
-        "unexpected error: {denied_grant:?}"
+    let denied_grant = reply_text(
+        handle
+            .invoke_command(&invocation(
+                "manage",
+                "member set M1 P1 bob s,u",
+                manager.clone(),
+                vec![],
+            ))
+            .unwrap(),
     );
-    let denied_role = handle
-        .invoke_command(&invocation(
-            "manage",
-            "role set M1 ops d --target-kind merged_room",
-            manager.clone(),
-            vec![],
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(
-            denied_role,
-            PluginCommandError::Plugin {
-                code: ccb_proto::error::ErrorCode::PermissionDenied,
-                ..
-            }
-        ),
-        "unexpected error: {denied_role:?}"
+    assert!(denied_grant.contains("permission denied"), "{denied_grant}");
+    let denied_role = reply_text(
+        handle
+            .invoke_command(&invocation(
+                "manage",
+                "role set M1 ops d --target-kind merged_room",
+                manager.clone(),
+                vec![],
+            ))
+            .unwrap(),
     );
-    handle
-        .invoke_command(&invocation(
-            "manage",
-            "assign M1 P1 bob ops merged_room M1",
-            admin.clone(),
-            vec![],
-        ))
-        .unwrap_err();
+    assert!(denied_role.contains("permission denied"), "{denied_role}");
+    let missing_role = reply_text(
+        handle
+            .invoke_command(&invocation(
+                "manage",
+                "assign M1 P1 bob ops merged_room M1",
+                admin.clone(),
+                vec![],
+            ))
+            .unwrap(),
+    );
+    assert!(missing_role.contains("not found"), "{missing_role}");
+    let missing_role = reply_text(
+        handle
+            .invoke_command(&invocation(
+                "manage",
+                "assign M1 P1 bob ops merged_room M1",
+                admin.clone(),
+                vec![],
+            ))
+            .unwrap(),
+    );
+    assert!(missing_role.contains("not found"), "{missing_role}");
     handle
         .invoke_command(&invocation(
             "manage",
@@ -748,4 +753,17 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
 
     handle.shutdown();
     let _ = fs::remove_file(&state);
+}
+
+fn reply_text(result: PluginCommandResult) -> String {
+    match result {
+        PluginCommandResult::Handled {
+            action: CommandAction::Reply { content, .. },
+        } => content
+            .get("text")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .to_string(),
+        other => panic!("expected command reply, got {other:?}"),
+    }
 }
