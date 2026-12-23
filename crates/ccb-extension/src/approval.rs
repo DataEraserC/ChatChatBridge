@@ -10,25 +10,23 @@ use ccb_proto::permission::{
 };
 use ccb_proto::room::SenderRef;
 use serde_json::json;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 审批票据默认 TTL（秒）。4.2 未定项先按此基线。
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 300;
 
-pub type ApprovalHandle = Rc<RefCell<ApprovalStore>>;
+pub type ApprovalHandle = Arc<Mutex<ApprovalStore>>;
 
 pub fn new_approval_handle() -> ApprovalHandle {
-    Rc::new(RefCell::new(ApprovalStore::new()))
+    Arc::new(Mutex::new(ApprovalStore::new()))
 }
 
 pub fn new_approval_handle_with_store(
     store: Arc<dyn ApprovalAuditStore>,
 ) -> Result<ApprovalHandle, StoreError> {
-    Ok(Rc::new(RefCell::new(ApprovalStore::with_store(store)?)))
+    Ok(Arc::new(Mutex::new(ApprovalStore::with_store(store)?)))
 }
 
 pub(crate) fn parse_sequence_suffix(value: &str, prefix: &str) -> Option<u64> {
@@ -651,7 +649,7 @@ pub fn approval_command_handler<F>(
     validate: F,
 ) -> Box<dyn CommandHandler>
 where
-    F: Fn(&Approval, &SenderRef) -> Result<bool, String> + 'static,
+    F: Fn(&Approval, &SenderRef) -> Result<bool, String> + Send + Sync + 'static,
 {
     Box::new(CommandFn(move |ctx: &CommandContext<'_>| {
         let handle = ctx.command.raw_args.trim();
@@ -662,7 +660,7 @@ where
             ));
         }
         let approval = {
-            let store = approvals.borrow();
+            let store = approvals.lock().unwrap();
             store.find_by_handle(handle).cloned()
         }
         .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("unknown approval {handle}")))?;
@@ -679,7 +677,7 @@ where
                 ));
             }
             Err(error) => {
-                if let Err(storage) = approvals.borrow_mut().invalidate_approval(&approval.id) {
+                if let Err(storage) = approvals.lock().unwrap().invalidate_approval(&approval.id) {
                     return Err(CoreError::new(ErrorCode::Internal, storage.message()));
                 }
                 return Err(CoreError::new(
@@ -689,7 +687,7 @@ where
             }
         }
         let approved = approvals
-            .borrow_mut()
+            .lock().unwrap()
             .approve_at_by_handle(handle, &approver, Instant::now())
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {
@@ -709,7 +707,7 @@ pub fn approval_reject_command_handler<F>(
     validate: F,
 ) -> Box<dyn CommandHandler>
 where
-    F: Fn(&Approval, &SenderRef) -> Result<bool, String> + 'static,
+    F: Fn(&Approval, &SenderRef) -> Result<bool, String> + Send + Sync + 'static,
 {
     Box::new(CommandFn(move |ctx: &CommandContext<'_>| {
         let handle = ctx.command.raw_args.trim();
@@ -720,7 +718,7 @@ where
             ));
         }
         let approval = {
-            let store = approvals.borrow();
+            let store = approvals.lock().unwrap();
             store.find_by_handle(handle).cloned()
         }
         .ok_or_else(|| CoreError::new(ErrorCode::NotFound, format!("unknown approval {handle}")))?;
@@ -737,7 +735,7 @@ where
                 ));
             }
             Err(error) => {
-                if let Err(storage) = approvals.borrow_mut().invalidate_approval(&approval.id) {
+                if let Err(storage) = approvals.lock().unwrap().invalidate_approval(&approval.id) {
                     return Err(CoreError::new(ErrorCode::Internal, storage.message()));
                 }
                 return Err(CoreError::new(
@@ -747,7 +745,7 @@ where
             }
         }
         let rejected = approvals
-            .borrow_mut()
+            .lock().unwrap()
             .reject_at_by_handle(handle, Instant::now())
             .map_err(|error| CoreError::new(error.code(), error.message()))?;
         Ok(CommandReply {

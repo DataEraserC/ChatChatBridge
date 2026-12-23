@@ -7,6 +7,7 @@ use ccb_proto::message::Message;
 use ccb_proto::port::{InboundEnvelope, IngestOutcome};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCommand {
@@ -41,7 +42,7 @@ pub struct CommandContext<'a> {
     pub command: &'a ParsedCommand,
 }
 
-pub trait CommandHandler {
+pub trait CommandHandler: Send + Sync {
     fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError>;
 }
 
@@ -49,7 +50,7 @@ pub struct CommandFn<F>(pub F);
 
 impl<F> CommandHandler for CommandFn<F>
 where
-    F: Fn(&CommandContext<'_>) -> Result<CommandReply, CoreError>,
+    F: Fn(&CommandContext<'_>) -> Result<CommandReply, CoreError> + Send + Sync + 'static,
 {
     fn handle(&self, ctx: &CommandContext<'_>) -> Result<CommandReply, CoreError> {
         (self.0)(ctx)
@@ -87,9 +88,9 @@ pub struct CommandIngest {
 }
 
 /// 插件注册的指令拦截器目录。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CommandEngine {
-    handlers: BTreeMap<String, Box<dyn CommandHandler>>,
+    handlers: BTreeMap<String, Arc<dyn CommandHandler>>,
 }
 
 impl CommandEngine {
@@ -113,7 +114,7 @@ impl CommandEngine {
                 "duplicate command interceptor: {name}"
             )));
         }
-        self.handlers.insert(name, handler);
+        self.handlers.insert(name, Arc::from(handler));
         Ok(())
     }
 

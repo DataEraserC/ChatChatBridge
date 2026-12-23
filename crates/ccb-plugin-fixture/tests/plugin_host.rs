@@ -227,7 +227,7 @@ fn pending_store(approver: &SenderRef) -> (ccb_extension::approval::ApprovalHand
             Instant::now(),
         )
         .unwrap();
-    (std::rc::Rc::new(std::cell::RefCell::new(store)), approval)
+    (std::sync::Arc::new(std::sync::Mutex::new(store)), approval)
 }
 
 fn command_engine(
@@ -326,7 +326,7 @@ fn remote_approve_command_validates_approver_and_consumes_ticket_once() {
         other => panic!("expected failed, got {other:?}"),
     }
     assert_eq!(
-        approvals.borrow().approval(&approval.id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval.id).unwrap().status,
         ApprovalStatus::Pending
     );
 
@@ -369,10 +369,10 @@ fn remote_approve_command_validates_approver_and_consumes_ticket_once() {
         other => panic!("expected reply, got {other:?}"),
     }
     assert_eq!(
-        approvals.borrow().approval(&approval.id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval.id).unwrap().status,
         ApprovalStatus::Approved
     );
-    assert_eq!(approvals.borrow_mut().take_ready().len(), 1);
+    assert_eq!(approvals.lock().unwrap().take_ready().len(), 1);
 
     let replay = engine
         .execute(&command_message(
@@ -387,7 +387,7 @@ fn remote_approve_command_validates_approver_and_consumes_ticket_once() {
         }
         other => panic!("expected failed, got {other:?}"),
     }
-    assert!(approvals.borrow_mut().take_ready().is_empty());
+    assert!(approvals.lock().unwrap().take_ready().is_empty());
     started.handle.shutdown();
 }
 
@@ -435,10 +435,10 @@ fn remote_reject_command_marks_ticket_rejected_without_ready_action() {
         other => panic!("expected reply, got {other:?}"),
     }
     assert_eq!(
-        approvals.borrow().approval(&approval.id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval.id).unwrap().status,
         ApprovalStatus::Rejected
     );
-    assert!(approvals.borrow_mut().take_ready().is_empty());
+    assert!(approvals.lock().unwrap().take_ready().is_empty());
 
     started.handle.shutdown();
 }
@@ -468,7 +468,7 @@ fn remote_command_preserves_plugin_error_code_and_invalidates_on_transport_failu
         other => panic!("expected failed, got {other:?}"),
     }
     assert_eq!(
-        approvals.borrow().approval(&approval.id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval.id).unwrap().status,
         ApprovalStatus::Pending
     );
     failing.handle.shutdown();
@@ -495,10 +495,10 @@ fn remote_command_preserves_plugin_error_code_and_invalidates_on_transport_failu
         other => panic!("expected failed, got {other:?}"),
     }
     assert_eq!(
-        approvals.borrow().approval(&approval.id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval.id).unwrap().status,
         ApprovalStatus::Invalidated
     );
-    assert!(approvals.borrow_mut().take_ready().is_empty());
+    assert!(approvals.lock().unwrap().take_ready().is_empty());
 }
 
 #[test]

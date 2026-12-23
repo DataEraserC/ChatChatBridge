@@ -4,8 +4,9 @@ use ccb_proto::error::{ContractViolation, ErrorCode};
 use ccb_proto::tool::ToolDescriptor;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-pub trait ToolExecutor {
+pub trait ToolExecutor: Send + Sync {
     fn execute(&self, action: &Action) -> Result<Value, CoreError>;
 }
 
@@ -13,7 +14,7 @@ pub struct ToolFn<F>(pub F);
 
 impl<F> ToolExecutor for ToolFn<F>
 where
-    F: Fn(&Action) -> Result<Value, CoreError>,
+    F: Fn(&Action) -> Result<Value, CoreError> + Send + Sync + 'static,
 {
     fn execute(&self, action: &Action) -> Result<Value, CoreError> {
         (self.0)(action)
@@ -21,10 +22,10 @@ where
 }
 
 /// 单一 Tool Registry：描述符与执行器同表登记。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct ToolRegistry {
     descriptors: BTreeMap<String, ToolDescriptor>,
-    executors: BTreeMap<String, Box<dyn ToolExecutor>>,
+    executors: BTreeMap<String, Arc<dyn ToolExecutor>>,
 }
 
 impl ToolRegistry {
@@ -39,7 +40,7 @@ impl ToolRegistry {
     ) -> Result<(), ContractViolation> {
         let name = descriptor.name.clone();
         self.register_descriptor(descriptor)?;
-        self.executors.insert(name, executor);
+        self.executors.insert(name, Arc::from(executor));
         Ok(())
     }
 

@@ -3,8 +3,9 @@ use crate::bootstrap::{BootstrapConfig, PermissionConfig, PermissionMode};
 use crate::journal::AuditJournal;
 use ccb_proto::permission::{Approval, PermissionRequest, Verdict};
 use ccb_proto::room::SenderRef;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-pub trait PermissionPlugin {
+pub trait PermissionPlugin: Send + Sync {
     /// `Err` 表示插件不可用（例如崩溃），触发 strict fallback。
     fn evaluate(&self, request: &PermissionRequest) -> Result<Verdict, String>;
 
@@ -32,8 +33,8 @@ pub struct PermissionDecision {
 /// 判定服务骨架：wide / strict / plugin；每次 evaluate 都写 journal。
 pub struct PermissionService {
     config: PermissionConfig,
-    plugin: Option<Box<dyn PermissionPlugin>>,
-    journal: AuditJournal,
+    plugin: Option<Arc<dyn PermissionPlugin>>,
+    journal: Arc<Mutex<AuditJournal>>,
     approvals: Option<ApprovalHandle>,
 }
 
@@ -42,7 +43,7 @@ impl PermissionService {
         Self {
             config,
             plugin: None,
-            journal: AuditJournal::new(),
+            journal: Arc::new(Mutex::new(AuditJournal::new())),
             approvals: None,
         }
     }
@@ -50,8 +51,8 @@ impl PermissionService {
     pub fn with_plugin(config: PermissionConfig, plugin: Box<dyn PermissionPlugin>) -> Self {
         Self {
             config,
-            plugin: Some(plugin),
-            journal: AuditJournal::new(),
+            plugin: Some(Arc::from(plugin)),
+            journal: Arc::new(Mutex::new(AuditJournal::new())),
             approvals: None,
         }
     }
@@ -61,13 +62,13 @@ impl PermissionService {
     }
 
     pub fn set_journal(&mut self, journal: AuditJournal) {
-        self.journal = journal;
+        self.journal = Arc::new(Mutex::new(journal));
     }
 
     fn invalidate_pending_approvals(&self) -> Result<(), String> {
         if let Some(handle) = &self.approvals {
             handle
-                .borrow_mut()
+                .lock().unwrap()
                 .invalidate_all_pending()
                 .map_err(|error| error.message())?;
         }
@@ -87,16 +88,25 @@ impl PermissionService {
     }
 
     pub fn set_plugin(&mut self, plugin: Option<Box<dyn PermissionPlugin>>) {
-        self.plugin = plugin;
+        self.plugin = plugin.map(Arc::from);
     }
 
-    pub fn journal(&self) -> &AuditJournal {
-        &self.journal
+    pub fn journal(&self) -> MutexGuard<'_, AuditJournal> {
+        self.journal.lock().unwrap()
+    }
+
+    pub fn fork(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            plugin: self.plugin.clone(),
+            journal: self.journal.clone(),
+            approvals: self.approvals.clone(),
+        }
     }
 
     pub fn evaluate(&mut self, request: PermissionRequest) -> Result<PermissionDecision, String> {
         let (verdict, reason) = self.decide(&request)?;
-        self.journal
+        self.journal.lock().unwrap()
             .record(request, verdict, reason.clone())
             .map_err(|error| format!("persist audit journal: {error}"))?;
         Ok(PermissionDecision { verdict, reason })

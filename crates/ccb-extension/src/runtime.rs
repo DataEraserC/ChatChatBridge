@@ -1,4 +1,4 @@
-use crate::approval::{ApprovalHandle, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS};
+use crate::approval::{ApprovalHandle, ApprovalPolicy, ApprovedAction, DEFAULT_APPROVAL_TTL_SECS};
 use crate::bus::{ActionBus, ActionResult, PermissionContext};
 use crate::commands::{self, CommandEngine, CommandIngest, CommandOutcome};
 use crate::dispatch::{self, DispatchBook};
@@ -19,6 +19,8 @@ use ccb_proto::room::SenderRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 pub struct ApprovedExecution {
@@ -36,8 +38,9 @@ pub struct RuntimeCommandOutcome {
 pub struct Runtime<R: Repository> {
     bridge: Bridge<R>,
     bus: ActionBus,
-    dispatches: DispatchBook,
-    command_engine: Option<CommandEngine>,
+    dispatches: Arc<Mutex<DispatchBook>>,
+    command_engine: Option<Arc<CommandEngine>>,
+    approved_sink: Option<Sender<ApprovedAction>>,
 }
 
 impl<R: Repository> Runtime<R> {
@@ -45,14 +48,15 @@ impl<R: Repository> Runtime<R> {
         Self {
             bridge,
             bus,
-            dispatches: DispatchBook::new(),
+            dispatches: Arc::new(Mutex::new(DispatchBook::new())),
             command_engine: None,
+            approved_sink: None,
         }
     }
 
     /// 注入网关构建的指令引擎；注入后 `ccb:send` 生成的指令消息也会像入站消息一样匹配一次。
     pub fn set_command_engine(&mut self, engine: CommandEngine) {
-        self.command_engine = Some(engine);
+        self.command_engine = Some(Arc::from(engine));
     }
 
     pub fn bridge(&self) -> &Bridge<R> {
@@ -71,8 +75,30 @@ impl<R: Repository> Runtime<R> {
         &mut self.bus
     }
 
-    pub fn dispatches(&self) -> &DispatchBook {
-        &self.dispatches
+    pub fn dispatches(&self) -> MutexGuard<'_, DispatchBook> {
+        self.dispatches.lock().unwrap()
+    }
+
+    pub fn set_approved_sink(&mut self, sink: Sender<ApprovedAction>) {
+        self.approved_sink = Some(sink);
+    }
+
+    /// Fork a worker runtime sharing storage, permissions, plugins, approvals and dispatch state.
+    pub fn fork_worker(&self) -> Self
+    where
+        R: Clone,
+    {
+        Self {
+            bridge: self.bridge.fork_with_repo(self.bridge.repository().clone()),
+            bus: self.bus.fork_for_worker(),
+            dispatches: self.dispatches.clone(),
+            command_engine: self.command_engine.clone(),
+            approved_sink: None,
+        }
+    }
+
+    pub fn execute_approved_action(&mut self, action: &Action) -> ActionResult {
+        self.execute_authorized_tool(action, Instant::now(), true)
     }
 
     pub fn approvals(&self) -> ApprovalHandle {
@@ -114,20 +140,28 @@ impl<R: Repository> Runtime<R> {
                 let result = send::execute_send(&mut self.bridge, action);
                 self.apply_command_to_sent_message(result)
             }
-            CCB_DISPATCH => dispatch::execute_dispatch(
-                &mut self.bridge,
-                &mut self.bus,
-                &mut self.dispatches,
-                action,
-                now,
-            ),
-            CCB_DISPATCH_RETRY => dispatch::execute_dispatch_retry(
-                &mut self.bridge,
-                &self.bus,
-                &mut self.dispatches,
-                action,
-                now,
-            ),
+            CCB_DISPATCH => {
+                let handle = self.dispatches.clone();
+                let mut dispatches = handle.lock().unwrap();
+                dispatch::execute_dispatch(
+                    &mut self.bridge,
+                    &mut self.bus,
+                    &mut dispatches,
+                    action,
+                    now,
+                )
+            }
+            CCB_DISPATCH_RETRY => {
+                let handle = self.dispatches.clone();
+                let mut dispatches = handle.lock().unwrap();
+                dispatch::execute_dispatch_retry(
+                    &mut self.bridge,
+                    &self.bus,
+                    &mut dispatches,
+                    action,
+                    now,
+                )
+            }
             CCB_RETRY_DELIVERY => send::execute_retry_delivery(&mut self.bridge, action),
             CCB_REQUEST_APPROVAL => self.execute_request_approval(action, now),
             CCB_QUERY_MESSAGES => query::execute_query_messages(&self.bridge, action),
@@ -139,7 +173,7 @@ impl<R: Repository> Runtime<R> {
     fn execute_request_approval(&mut self, action: &Action, now: Instant) -> ActionResult {
         let approvals = self.bus.approvals();
         let pending = {
-            let store = approvals.borrow();
+            let store = approvals.lock().unwrap();
             let request_id =
                 if let Some(request_id) = action.args.get("request_id").and_then(Value::as_str) {
                     Some(RequestId::new(request_id))
@@ -177,7 +211,7 @@ impl<R: Repository> Runtime<R> {
                 approval_failed(ErrorCode::ApprovalRejected, "approval rejected by policy")
             }
             ApprovalPolicy::Pending { approver } => {
-                let approval = match approvals.borrow_mut().create_approval(
+                let approval = match approvals.lock().unwrap().create_approval(
                     &pending.request,
                     &pending.action,
                     ApprovalStatus::Pending,
@@ -200,7 +234,7 @@ impl<R: Repository> Runtime<R> {
                 }
             }
             ApprovalPolicy::AutoApprove => {
-                let approval = match approvals.borrow_mut().create_approval(
+                let approval = match approvals.lock().unwrap().create_approval(
                     &pending.request,
                     &pending.action,
                     ApprovalStatus::Approved,
@@ -318,7 +352,7 @@ impl<R: Repository> Runtime<R> {
                 approval_failed(ErrorCode::ApprovalRejected, "approval rejected by policy")
             }
             ApprovalPolicy::Pending { approver } => {
-                let approval = match self.bus.approvals().borrow_mut().create_approval(
+                let approval = match self.bus.approvals().lock().unwrap().create_approval(
                     request,
                     outer,
                     ApprovalStatus::Pending,
@@ -341,7 +375,7 @@ impl<R: Repository> Runtime<R> {
                 }
             }
             ApprovalPolicy::AutoApprove => {
-                let approval = match self.bus.approvals().borrow_mut().create_approval(
+                let approval = match self.bus.approvals().lock().unwrap().create_approval(
                     request,
                     outer,
                     ApprovalStatus::Approved,
@@ -413,11 +447,27 @@ impl<R: Repository> Runtime<R> {
     }
 
     fn take_ready_executions(&mut self) -> Vec<ApprovedExecution> {
-        let ready = self.bus.approvals().borrow_mut().take_ready();
+        let ready = self.bus.approvals().lock().unwrap().take_ready();
         let now = Instant::now();
         let mut approved = Vec::with_capacity(ready.len());
         for item in ready {
-            let result = self.execute_authorized_tool(&item.action, now, true);
+            let result = if let Some(sink) = &self.approved_sink {
+                match sink.send(item.clone()) {
+                    Ok(()) => ActionResult::Succeeded {
+                        value: json!({
+                            "status": "queued",
+                            "approval_id": item.approval_id,
+                            "ticket_id": item.ticket_id,
+                        }),
+                    },
+                    Err(error) => {
+                        eprintln!("ccb-approved-worker: enqueue failed: {error}; executing inline");
+                        self.execute_authorized_tool(&item.action, now, true)
+                    }
+                }
+            } else {
+                self.execute_authorized_tool(&item.action, now, true)
+            };
             approved.push(ApprovedExecution {
                 approval_id: item.approval_id,
                 ticket_id: item.ticket_id,
@@ -438,7 +488,7 @@ impl<R: Repository> Runtime<R> {
         else {
             return ActionResult::Succeeded { value };
         };
-        let Some(engine) = self.command_engine.take() else {
+        let Some(engine) = self.command_engine.clone() else {
             return ActionResult::Succeeded { value };
         };
         let execution = match self.bridge.repository().get_message(&message_id) {
@@ -447,7 +497,6 @@ impl<R: Repository> Runtime<R> {
             }
             None => Ok(None),
         };
-        self.command_engine = Some(engine);
         match execution {
             Ok(Some(outcome)) => {
                 value["command"] = command_outcome_value(&outcome);
@@ -478,11 +527,10 @@ impl<R: Repository> Runtime<R> {
         &mut self,
         envelope: InboundEnvelope,
     ) -> Result<RuntimeCommandOutcome, CoreError> {
-        let engine = self.command_engine.take().ok_or_else(|| {
+        let engine = self.command_engine.clone().ok_or_else(|| {
             CoreError::new(ErrorCode::Internal, "command engine is not configured")
         })?;
         let result = commands::ingest_with_commands(&mut self.bridge, &engine, envelope);
-        self.command_engine = Some(engine);
         let command = result?;
         let approved = self.take_ready_executions();
         Ok(RuntimeCommandOutcome { command, approved })

@@ -22,8 +22,21 @@ use ccb_proto::port::DeliverOutcome;
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct SharedCell<T>(Arc<Mutex<T>>);
+impl<T: Copy> SharedCell<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+    fn get(&self) -> T {
+        *self.0.lock().unwrap()
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap() = value;
+    }
+}
 use std::time::{Duration, Instant};
 
 fn room(id: &str, adapter: &str) -> Room {
@@ -351,7 +364,7 @@ fn dispatch_action(ops: Value) -> Action {
 
 #[test]
 fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let calls_for_tool = calls.clone();
     let mut runtime = dispatch_runtime();
     runtime
@@ -488,7 +501,7 @@ fn dispatch_prevalidation_rejects_whole_batch_with_zero_sends() {
 
 #[test]
 fn dispatch_partial_failure_and_retry_only_failed_ops() {
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let calls_for_tool = calls.clone();
     let mut runtime = dispatch_runtime();
     runtime
@@ -581,7 +594,7 @@ fn dispatch_partial_failure_and_retry_only_failed_ops() {
 
 #[test]
 fn dispatch_retry_ticket_checks_sender_expiry_and_is_consumed() {
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let calls_for_tool = calls.clone();
     let mut runtime = dispatch_runtime();
     runtime
@@ -800,7 +813,7 @@ fn ccb_send_command_message_executes_once_and_replies_to_broadcast_domain() {
         vec![room("agent:doubao/new-1", "acp"), room("P1", "a1")],
         &["agent:doubao/new-1", "P1"],
     );
-    let calls = Rc::new(Cell::new(0usize));
+    let calls = SharedCell::new(0usize);
     let mut engine = CommandEngine::new();
     let counter = calls.clone();
     engine

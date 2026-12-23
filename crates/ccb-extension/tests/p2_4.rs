@@ -1,4 +1,5 @@
 use ccb_core::bridge::Bridge;
+use ccb_core::error::CoreError;
 use ccb_core::memory::MemoryRepository;
 use ccb_extension::approval::{
     ApprovalError, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS, approval_command_handler,
@@ -21,9 +22,22 @@ use ccb_proto::port::InboundEnvelope;
 use ccb_proto::room::{Room, RoomMember, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct SharedCell<T>(Arc<Mutex<T>>);
+impl<T: Copy> SharedCell<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+    fn get(&self) -> T {
+        *self.0.lock().unwrap()
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap() = value;
+    }
+}
 use std::time::{Duration, Instant};
 
 fn room(id: &str, adapter: &str) -> Room {
@@ -114,14 +128,14 @@ fn build_runtime(
 struct ScriptedPlugin {
     deny_tools: BTreeSet<String>,
     policy: ApprovalPolicy,
-    crash: Rc<Cell<bool>>,
+    crash: SharedCell<bool>,
 }
 
 impl ScriptedPlugin {
     fn new(
         deny: &[&str],
         policy: ApprovalPolicy,
-        crash: Rc<Cell<bool>>,
+        crash: SharedCell<bool>,
     ) -> Box<dyn PermissionPlugin> {
         Box::new(Self {
             deny_tools: deny.iter().map(|s| s.to_string()).collect(),
@@ -160,11 +174,11 @@ impl PermissionPlugin for ScriptedPlugin {
 
 struct BanSetup {
     runtime: Runtime<MemoryRepository>,
-    calls: Rc<Cell<usize>>,
+    calls: SharedCell<usize>,
 }
 
-fn ban_runtime(policy: ApprovalPolicy, crash: Rc<Cell<bool>>) -> BanSetup {
-    let calls = Rc::new(Cell::new(0));
+fn ban_runtime(policy: ApprovalPolicy, crash: SharedCell<bool>) -> BanSetup {
+    let calls = SharedCell::new(0);
     let calls_for_tool = calls.clone();
     let runtime = build_runtime(
         ScriptedPlugin::new(&["qq:ban"], policy, crash.clone()),
@@ -200,7 +214,7 @@ fn denied_request_id(result: ActionResult) -> RequestId {
 
 #[test]
 fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let approver = sender("P2", "admin");
     let mut setup = ban_runtime(
         ApprovalPolicy::Pending {
@@ -246,7 +260,7 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
         setup
             .runtime
             .approvals()
-            .borrow()
+            .lock().unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -283,7 +297,7 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
     ));
     assert_eq!(setup.calls.get(), 0);
     assert_eq!(
-        approvals.borrow().approval(&approval_id).unwrap().status,
+        approvals.lock().unwrap().approval(&approval_id).unwrap().status,
         ApprovalStatus::Pending
     );
 
@@ -304,7 +318,7 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
     ));
     assert_eq!(setup.calls.get(), 1);
     assert_eq!(setup.runtime.bus().permissions().journal().len(), 2);
-    let store = approvals.borrow();
+    let store = approvals.lock().unwrap();
     let record = store.record(&approval_id).unwrap();
     assert_eq!(record.approval.status, ApprovalStatus::Approved);
     assert!(record.consumed);
@@ -328,7 +342,7 @@ fn approval_pending_binds_snapshot_and_approves_once_without_reasking() {
 
 #[test]
 fn approval_auto_approve_executes_immediately_via_tool_and_args_lookup() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let mut setup = ban_runtime(ApprovalPolicy::AutoApprove, crash);
     let ban = action(
         "act-ban",
@@ -358,7 +372,7 @@ fn approval_auto_approve_executes_immediately_via_tool_and_args_lookup() {
     assert_eq!(setup.calls.get(), 1);
     assert_eq!(setup.runtime.bus().permissions().journal().len(), 2);
     let store = setup.runtime.approvals();
-    let store = store.borrow();
+    let store = store.lock().unwrap();
     let approval = store
         .approval_by_ticket(&TicketId::new(value["ticket_id"].as_str().unwrap()))
         .unwrap();
@@ -368,7 +382,7 @@ fn approval_auto_approve_executes_immediately_via_tool_and_args_lookup() {
 
 #[test]
 fn approval_reject_policy_denies_request() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let mut setup = ban_runtime(ApprovalPolicy::Reject, crash);
     let ban = action(
         "act-ban",
@@ -398,12 +412,12 @@ fn approval_reject_policy_denies_request() {
         }
     ));
     assert_eq!(setup.calls.get(), 0);
-    assert_eq!(setup.runtime.approvals().borrow().pending_count(), 0);
+    assert_eq!(setup.runtime.approvals().lock().unwrap().pending_count(), 0);
 }
 
 #[test]
 fn approval_expires_and_cannot_be_approved_after_ttl() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let approver = sender("P2", "admin");
     let mut setup = ban_runtime(
         ApprovalPolicy::Pending {
@@ -435,7 +449,7 @@ fn approval_expires_and_cannot_be_approved_after_ttl() {
     let ticket_id = TicketId::new(value["ticket_id"].as_str().unwrap());
     let approval_id = ApprovalId::new(value["approval_id"].as_str().unwrap());
 
-    let expired = setup.runtime.approvals().borrow_mut().approve_at_by_handle(
+    let expired = setup.runtime.approvals().lock().unwrap().approve_at_by_handle(
         ticket_id.as_str(),
         &approver,
         t0 + Duration::from_secs(DEFAULT_APPROVAL_TTL_SECS + 1),
@@ -445,7 +459,7 @@ fn approval_expires_and_cannot_be_approved_after_ttl() {
         setup
             .runtime
             .approvals()
-            .borrow()
+            .lock().unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -479,7 +493,7 @@ fn approval_expires_and_cannot_be_approved_after_ttl() {
 
 #[test]
 fn plugin_crash_invalidates_pending_approval() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let approver = sender("P2", "admin");
     let mut setup = ban_runtime(
         ApprovalPolicy::Pending {
@@ -509,7 +523,7 @@ fn plugin_crash_invalidates_pending_approval() {
     let value = succeeded_value(setup.runtime.call_tool(request));
     let ticket_id = TicketId::new(value["ticket_id"].as_str().unwrap());
     let approval_id = ApprovalId::new(value["approval_id"].as_str().unwrap());
-    assert_eq!(setup.runtime.approvals().borrow().pending_count(), 1);
+    assert_eq!(setup.runtime.approvals().lock().unwrap().pending_count(), 1);
 
     crash.set(true);
     // 插件崩溃后的任意判定都会让 pending 失效
@@ -528,13 +542,13 @@ fn plugin_crash_invalidates_pending_approval() {
         setup
             .runtime
             .approvals()
-            .borrow()
+            .lock().unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
         ApprovalStatus::Invalidated
     );
-    let approve_result = setup.runtime.approvals().borrow_mut().approve_at_by_handle(
+    let approve_result = setup.runtime.approvals().lock().unwrap().approve_at_by_handle(
         ticket_id.as_str(),
         &approver,
         Instant::now(),
@@ -545,7 +559,7 @@ fn plugin_crash_invalidates_pending_approval() {
 
 #[test]
 fn approver_validation_crash_invalidates_pending_approval() {
-    let crash = Rc::new(Cell::new(false));
+    let crash = SharedCell::new(false);
     let approver = sender("P2", "admin");
     let mut setup = ban_runtime(
         ApprovalPolicy::Pending {
@@ -601,7 +615,7 @@ fn approver_validation_crash_invalidates_pending_approval() {
         setup
             .runtime
             .approvals()
-            .borrow()
+            .lock().unwrap()
             .approval(&approval_id)
             .unwrap()
             .status,
@@ -646,8 +660,8 @@ impl PermissionPlugin for SuPlugin {
 fn su_runtime(
     allowed_target: SenderRef,
     deny_su: bool,
-) -> (Runtime<MemoryRepository>, Rc<RefCell<Vec<Action>>>) {
-    let executed = Rc::new(RefCell::new(Vec::new()));
+) -> (Runtime<MemoryRepository>, Arc<Mutex<Vec<Action>>>) {
+    let executed = Arc::new(Mutex::new(Vec::new()));
     let executed_for_tool = executed.clone();
     let runtime = build_runtime(
         Box::new(SuPlugin {
@@ -660,7 +674,7 @@ fn su_runtime(
                 .register(
                     descriptor("qq:post", ToolLayer::Curated, &["p"]),
                     Box::new(ToolFn(move |action: &Action| {
-                        executed_for_tool.borrow_mut().push(action.clone());
+                        executed_for_tool.lock().unwrap().push(action.clone());
                         Ok(json!({"posted": true}))
                     })),
                 )
@@ -711,7 +725,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
     let value = succeeded_value(runtime.call_tool(wrapper.clone()));
     assert_eq!(value["status"], "pending");
     assert_eq!(value["approver"]["sender_id"], "UserA");
-    assert_eq!(executed.borrow().len(), 0);
+    assert_eq!(executed.lock().unwrap().len(), 0);
     assert_eq!(runtime.bus().permissions().journal().len(), 1);
     assert_eq!(
         runtime.bus().permissions().journal().records()[0]
@@ -752,7 +766,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
     assert_eq!(approved_value["su"]["inner_action"], "qq:post");
     assert_eq!(approved_value["result"], json!({"posted": true}));
 
-    let calls = executed.borrow();
+    let calls = executed.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].sender, sender("P1", "agent"));
     assert_eq!(calls[0].effective_sender, target);
@@ -767,6 +781,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
     );
     assert_eq!(journal.records()[1].request.effective_sender, target);
     assert_eq!(journal.records()[1].audit.verdict, Verdict::Allow);
+    drop(journal);
 
     // 内层按 effective_sender 判定：无权限 target 即使本人同意也会被拒绝
     let other = sender("P2", "OtherUser");
@@ -797,12 +812,13 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
         outcome.approved[0].result,
         ActionResult::Denied { .. }
     ));
-    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.lock().unwrap().len(), 1);
     let journal = runtime.bus().permissions().journal();
     let last = journal.records().last().unwrap();
     assert_eq!(last.request.tool, "qq:post");
     assert_eq!(last.request.effective_sender, other);
     assert_eq!(last.audit.verdict, Verdict::Deny);
+    drop(journal);
 
     // 禁止递归 su
     let nested = su_action(
@@ -822,19 +838,19 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
             ..
         }
     ));
-    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.lock().unwrap().len(), 1);
 
     // 自然语言不是授权：普通消息不触发任何判定或执行
-    let journal_len_before = runtime.bus().permissions().journal().len();
+    let journal_len_before = { runtime.bus().permissions().journal().len() };
     runtime
         .ingest_with_commands(
             &engine,
             envelope("P1", "agent", "n-nl", "ccb:su P2/UserA qq:post hello"),
         )
         .unwrap();
-    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.lock().unwrap().len(), 1);
     assert_eq!(
-        runtime.bus().permissions().journal().len(),
+        { runtime.bus().permissions().journal().len() },
         journal_len_before
     );
 
@@ -856,7 +872,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
             ..
         }
     ));
-    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -884,7 +900,7 @@ fn su_target_approval_policy_requires_target_approver() {
         }),
     );
     let request_id = denied_request_id(runtime.call_tool(wrapper));
-    assert_eq!(executed.borrow().len(), 0);
+    assert_eq!(executed.lock().unwrap().len(), 0);
 
     let req = action(
         "act-req",
@@ -910,7 +926,7 @@ fn su_target_approval_policy_requires_target_approver() {
         outcome.approved[0].result,
         ActionResult::Succeeded { ref value } if value["result"]["posted"] == json!(true)
     ));
-    let calls = executed.borrow();
+    let calls = executed.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].effective_sender, target);
     drop(calls);
@@ -982,7 +998,7 @@ fn strict_fallback_does_not_allow_su_and_member_directory_works() {
 
 #[test]
 fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
-    let executed = Rc::new(RefCell::new(Vec::new()));
+    let executed = Arc::new(Mutex::new(Vec::new()));
     let executed_for_tool = executed.clone();
     let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
     bridge.register_room(room("P1", "a1"));
@@ -993,7 +1009,7 @@ fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
         .register(
             descriptor("qq:post", ToolLayer::Curated, &["p"]),
             Box::new(ToolFn(move |action: &Action| {
-                executed_for_tool.borrow_mut().push(action.clone());
+                executed_for_tool.lock().unwrap().push(action.clone());
                 Ok(json!({"posted": true}))
             })),
         )
@@ -1032,7 +1048,7 @@ fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
     let value = succeeded_value(runtime.call_tool(wrapper));
     assert_eq!(value["status"], "pending");
     assert_eq!(value["approver"]["sender_id"], "UserA");
-    assert_eq!(executed.borrow().len(), 0);
+    assert_eq!(executed.lock().unwrap().len(), 0);
     let ticket = TicketId::new(value["ticket_id"].as_str().unwrap());
     let outcome = runtime
         .ingest_with_commands(
@@ -1045,5 +1061,109 @@ fn wide_mode_su_requires_target_approval_and_executes_after_approve() {
         outcome.approved[0].result,
         ActionResult::Succeeded { .. }
     ));
-    assert_eq!(executed.borrow().len(), 1);
+    assert_eq!(executed.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn approved_execution_is_queued_and_does_not_block_gateway() {
+    use std::sync::mpsc;
+
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let mut bridge = Bridge::new("bridge-1", MemoryRepository::new());
+    bridge.register_room(room("P1", "a1"));
+    bridge.register_room(room("P2", "a2"));
+    let mut registry = ToolRegistry::new();
+    register_builtin_descriptors(&mut registry).unwrap();
+    registry
+        .register(
+            descriptor("qq:post", ToolLayer::Curated, &["p"]),
+            Box::new(ToolFn(move |_action: &Action| {
+                let _ = started_tx.send(());
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|error| {
+                        CoreError::new(ErrorCode::Internal, format!("release timeout: {error}"))
+                    })?;
+                Ok(json!({"posted": true}))
+            })),
+        )
+        .unwrap();
+    let config = PermissionConfig {
+        authority: None,
+        mode: PermissionMode::Wide,
+        fallback: FallbackMode::Strict,
+        strict: StrictConfig::default(),
+        admins: vec![],
+    };
+    let mut runtime = Runtime::new(
+        bridge,
+        ActionBus::new(registry, PermissionService::new(config)),
+    );
+    let approvals = runtime.approvals();
+    let mut engine = CommandEngine::new();
+    engine
+        .register(
+            "approve",
+            approval_command_handler(approvals, |approval: &Approval, who| {
+                Ok(approval.snapshot.tool == "ccb:su" && who == &approval.approver)
+            }),
+        )
+        .unwrap();
+    let (approved_tx, approved_rx) = mpsc::channel();
+    runtime.set_approved_sink(approved_tx);
+    let mut worker = runtime.fork_worker();
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(item) = approved_rx.recv() {
+            let result = worker.execute_approved_action(&item.action);
+            let _ = result_tx.send(result);
+        }
+    });
+
+    let target = sender("P2", "UserA");
+    let wrapper = su_action(
+        &target,
+        json!({
+            "action_type": "qq:post",
+            "target_kind": "room",
+            "target_id": "P1",
+            "args": {"text": "hello"}
+        }),
+    );
+    let value = succeeded_value(runtime.call_tool(wrapper));
+    let ticket = TicketId::new(value["ticket_id"].as_str().unwrap());
+    let started = Instant::now();
+    let outcome = runtime
+        .ingest_with_commands(
+            &engine,
+            envelope("P2", "UserA", "n1", &format!("/approve {}", ticket.as_str())),
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(500), "approve took {elapsed:?}");
+    assert_eq!(outcome.approved.len(), 1);
+    let queued = succeeded_value_value(&outcome.approved[0].result);
+    assert_eq!(queued["status"], "queued");
+
+    started_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("worker should reach tool");
+    release_tx.send(()).unwrap();
+    let result = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker should finish");
+    assert!(matches!(result, ActionResult::Succeeded { .. }));
+    drop(runtime);
+    worker_handle.join().unwrap();
+}
+
+fn succeeded_value_value(result: &ActionResult) -> Value {
+    match result {
+        ActionResult::Succeeded { value } => value.clone(),
+        other => panic!("expected success, got {other:?}"),
+    }
 }

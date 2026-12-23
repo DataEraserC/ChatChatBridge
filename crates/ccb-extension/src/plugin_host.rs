@@ -16,11 +16,10 @@ use ccb_proto::plugin_wire::{
 };
 use ccb_proto::room::SenderRef;
 use serde_json::{Value, json};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -254,12 +253,12 @@ impl Drop for PluginRuntime {
 
 #[derive(Clone)]
 pub struct PluginHandle {
-    inner: Rc<RefCell<PluginRuntime>>,
+    inner: Arc<Mutex<PluginRuntime>>,
 }
 
 impl PluginHandle {
     pub fn manifest(&self) -> PluginManifest {
-        self.inner.borrow().manifest.clone()
+        self.inner.lock().unwrap().manifest.clone()
     }
 
     fn rpc<T>(
@@ -268,7 +267,7 @@ impl PluginHandle {
         build: impl FnOnce(u64) -> HostToPlugin,
         extract: impl Fn(&PluginToHost, u64) -> Option<PluginResult<T>>,
     ) -> Result<T, String> {
-        self.inner.borrow_mut().rpc(label, build, extract)
+        self.inner.lock().unwrap().rpc(label, build, extract)
     }
 
     pub fn evaluate_permission(&self, request: &PermissionRequest) -> Result<Verdict, String> {
@@ -349,7 +348,7 @@ impl PluginHandle {
         invocation: &CommandInvocation,
     ) -> Result<PluginCommandResult, PluginCommandError> {
         self.inner
-            .borrow_mut()
+            .lock().unwrap()
             .rpc_raw(
                 "invoke_command",
                 |request_id| HostToPlugin::InvokeCommand {
@@ -382,7 +381,7 @@ impl PluginHandle {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.borrow_mut().is_running()
+        self.inner.lock().unwrap().is_running()
     }
 
     pub fn restart(
@@ -398,12 +397,12 @@ impl PluginHandle {
                 config.plugin_id
             ));
         }
-        *self.inner.borrow_mut() = runtime;
+        *self.inner.lock().unwrap() = runtime;
         Ok(())
     }
 
     pub fn shutdown(&self) {
-        self.inner.borrow_mut().shutdown();
+        self.inner.lock().unwrap().shutdown();
     }
 }
 
@@ -420,7 +419,7 @@ pub fn start_plugin(config: &PluginProcessConfig) -> Result<StartedPlugin, Strin
     Ok(StartedPlugin {
         manifest,
         handle: PluginHandle {
-            inner: Rc::new(RefCell::new(runtime)),
+            inner: Arc::new(Mutex::new(runtime)),
         },
     })
 }
@@ -653,7 +652,7 @@ impl CommandHandler for RemoteCommandHandler {
             raw_args: ctx.command.raw_args.clone(),
             message: ctx.message.clone(),
             sender: sender.clone(),
-            approvals: self.approvals.borrow().approvals(),
+            approvals: self.approvals.lock().unwrap().approvals(),
         };
         let result = self
             .handle
@@ -661,7 +660,7 @@ impl CommandHandler for RemoteCommandHandler {
             .map_err(|error| match error {
                 PluginCommandError::Plugin { code, message } => CoreError::new(code, message),
                 PluginCommandError::Transport(message) => {
-                    match self.approvals.borrow_mut().invalidate_all_pending() {
+                    match self.approvals.lock().unwrap().invalidate_all_pending() {
                         Ok(()) => CoreError::new(
                             ErrorCode::ApprovalRejected,
                             format!("command plugin unavailable: {message}"),
@@ -676,7 +675,7 @@ impl CommandHandler for RemoteCommandHandler {
                 CommandAction::Approve { handle } => {
                     let approved = self
                         .approvals
-                        .borrow_mut()
+                        .lock().unwrap()
                         .approve_at_by_handle(&handle, &sender, Instant::now())
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {
@@ -691,7 +690,7 @@ impl CommandHandler for RemoteCommandHandler {
                 CommandAction::Reject { handle, reason } => {
                     let rejected = self
                         .approvals
-                        .borrow_mut()
+                        .lock().unwrap()
                         .reject_at_by_handle(&handle, Instant::now())
                         .map_err(|error| CoreError::new(error.code(), error.message()))?;
                     Ok(CommandReply {

@@ -838,6 +838,25 @@ impl Gateway {
         let engine = build_command_engine(&mut runtime, &plugins, &plugin_manifests)?;
         runtime.set_command_engine(engine);
 
+        let (approved_tx, approved_rx) =
+            std::sync::mpsc::channel::<ccb_extension::approval::ApprovedAction>();
+        runtime.set_approved_sink(approved_tx);
+        let mut approved_runtime = runtime.fork_worker();
+        std::thread::Builder::new()
+            .name("ccb-approved-executor".into())
+            .spawn(move || {
+                while let Ok(item) = approved_rx.recv() {
+                    let result = approved_runtime.execute_approved_action(&item.action);
+                    if !matches!(result, ActionResult::Succeeded { .. }) {
+                        eprintln!(
+                            "ccb-gateway: approved action {} ({}) for ticket {} returned {:?}",
+                            item.action.id, item.action.action_type, item.ticket_id, result
+                        );
+                    }
+                }
+            })
+            .map_err(|error| format!("spawn approved execution worker: {error}"))?;
+
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(1));
         let flush_interval = Duration::from_millis(config.flush_interval_ms.max(1));
         let last_config_fingerprint =

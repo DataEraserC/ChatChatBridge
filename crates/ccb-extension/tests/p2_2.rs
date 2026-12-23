@@ -18,8 +18,21 @@ use ccb_proto::port::{InboundEnvelope, IngestOutcome};
 use ccb_proto::room::{MergedRoom, Room, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::json;
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct SharedCell<T>(Arc<Mutex<T>>);
+impl<T: Copy> SharedCell<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::new(Mutex::new(value)))
+    }
+    fn get(&self) -> T {
+        *self.0.lock().unwrap()
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap() = value;
+    }
+}
 
 fn room(id: &str, adapter: &str) -> Room {
     Room::new(RoomId::new(id), AdapterId::new(adapter))
@@ -61,7 +74,7 @@ fn link(bridge: &mut Bridge<MemoryRepository>, merged_id: &str, rooms: &[&str]) 
     }
 }
 
-fn status_engine(counter: Rc<Cell<usize>>, reply_text: &'static str) -> CommandEngine {
+fn status_engine(counter: SharedCell<usize>, reply_text: &'static str) -> CommandEngine {
     let mut engine = CommandEngine::new();
     engine
         .register(
@@ -115,7 +128,7 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
     let mut bridge = bridge_with(&["P1", "P2", "P3"]);
     link(&mut bridge, "M", &["P1", "P2", "P3"]);
 
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "all good");
 
     let result = ingest_with_commands(
@@ -189,7 +202,7 @@ fn human_command_message_is_broadcast_and_reply_echoes_to_whole_domain_including
 fn unmatched_command_is_still_ingested_and_broadcast_without_reply() {
     let mut bridge = bridge_with(&["P1", "P2"]);
     link(&mut bridge, "M", &["P1", "P2"]);
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "all good");
 
     let result =
@@ -217,7 +230,7 @@ fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
     bridge.register_room(room("opencode:1", "acp"));
     link(&mut bridge, "M", &["qq:1", "opencode:1"]);
 
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "ok");
     let result = ingest_with_commands(
         &mut bridge,
@@ -274,7 +287,7 @@ fn ai_command_uses_same_path_and_reply_includes_source_agent_room() {
 #[test]
 fn command_in_room_without_merged_room_replies_only_to_source_room() {
     let mut bridge = bridge_with(&["L1"]);
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "ok");
 
     let result =
@@ -295,7 +308,7 @@ fn matching_uses_canonical_only_and_replies_are_not_rematched() {
     // 只有 canonical 内容参与指令匹配；适配器展示不可能在 core 内触发指令
     let mut bridge = bridge_with(&["P1", "P2"]);
     link(&mut bridge, "M", &["P1", "P2"]);
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "/status");
 
     let result =
@@ -325,7 +338,7 @@ fn matching_uses_canonical_only_and_replies_are_not_rematched() {
 fn duplicate_ingest_does_not_reexecute_command() {
     let mut bridge = bridge_with(&["P1", "P2"]);
     link(&mut bridge, "M", &["P1", "P2"]);
-    let calls = Rc::new(Cell::new(0));
+    let calls = SharedCell::new(0);
     let engine = status_engine(calls.clone(), "ok");
 
     let first =

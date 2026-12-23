@@ -193,7 +193,8 @@ fn strict_uses_allowlist_then_admin_rescue_then_denies() {
         admin_bus.execute(action("ccb:send", "owner")),
         ActionResult::Succeeded { .. }
     ));
-    let record = &admin_bus.permissions().journal().records()[0];
+    let journal = admin_bus.permissions().journal();
+    let record = &journal.records()[0];
     assert!(record.audit.reason.contains("admin rescue"));
 }
 
@@ -228,7 +229,8 @@ fn plugin_mode_denies_and_falls_back_to_strict_on_plugin_failure() {
         fallback_bus.execute(action("ccb:send", "u1")),
         ActionResult::Denied { .. }
     ));
-    let record = &fallback_bus.permissions().journal().records()[0];
+    let journal = fallback_bus.permissions().journal();
+    let record = &journal.records()[0];
     assert!(record.audit.reason.contains("fallback strict"));
     assert!(record.audit.reason.contains("plugin crashed"));
 

@@ -96,7 +96,7 @@ pub trait Repository {
 }
 
 /// 审批与审计持久化接口。core 只定义契约；具体存储由下层实现（SQLite）。
-pub trait ApprovalAuditStore {
+pub trait ApprovalAuditStore: Send + Sync {
     fn load_approval_state(&self) -> Result<PersistedApprovalState, StoreError>;
     fn save_approval_state(&self, state: &PersistedApprovalState) -> Result<(), StoreError>;
     fn load_journal_records(&self) -> Result<Vec<PersistedJournalRecord>, StoreError>;

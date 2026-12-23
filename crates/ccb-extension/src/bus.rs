@@ -6,6 +6,8 @@ use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{MergedRoomId, RequestId};
 use ccb_proto::permission::{PermissionRequest, TargetRef, Verdict};
 use serde_json::Value;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionResult {
@@ -27,7 +29,7 @@ pub struct ActionBus {
     registry: ToolRegistry,
     permissions: PermissionService,
     approvals: ApprovalHandle,
-    next_seq: u64,
+    next_seq: Arc<AtomicU64>,
 }
 
 impl ActionBus {
@@ -42,14 +44,14 @@ impl ActionBus {
     ) -> Self {
         permissions.set_approval_handle(approvals.clone());
         let next_seq = approvals
-            .borrow()
+            .lock().unwrap()
             .max_request_seq()
             .max(permissions.journal().max_request_seq());
         Self {
             registry,
             permissions,
             approvals,
-            next_seq,
+            next_seq: Arc::new(AtomicU64::new(next_seq)),
         }
     }
 
@@ -59,6 +61,15 @@ impl ActionBus {
 
     pub fn registry(&self) -> &ToolRegistry {
         &self.registry
+    }
+
+    pub fn fork_for_worker(&self) -> Self {
+        Self {
+            registry: self.registry.clone(),
+            permissions: self.permissions.fork(),
+            approvals: self.approvals.clone(),
+            next_seq: self.next_seq.clone(),
+        }
     }
 
     pub fn registry_mut(&mut self) -> &mut ToolRegistry {
@@ -92,9 +103,9 @@ impl ActionBus {
             });
         };
 
-        self.next_seq += 1;
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let request = PermissionRequest {
-            id: RequestId::new(format!("req-{}", self.next_seq)),
+            id: RequestId::new(format!("req-{}", seq)),
             action_id: action.id.clone(),
             requester: action.sender.clone(),
             effective_sender: action.effective_sender.clone(),
@@ -125,7 +136,7 @@ impl ActionBus {
         match decision.verdict {
             Verdict::Deny => {
                 let request_id = request.id.clone();
-                if let Err(error) = self.approvals.borrow_mut().record_denied(&request, action) {
+                if let Err(error) = self.approvals.lock().unwrap().record_denied(&request, action) {
                     return Err(ActionResult::Failed {
                         code: ErrorCode::Internal,
                         message: error.message(),

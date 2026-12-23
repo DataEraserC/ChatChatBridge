@@ -421,6 +421,7 @@ fn restarted_system_resumes_request_ids_from_persisted_records() {
     action.id = ActionId::new("act-new");
     action.action_type = "ccb:send".into();
     bus.authorize(&action).unwrap();
-    let records = bus.permissions().journal().records();
+    let journal = bus.permissions().journal();
+    let records = journal.records();
     assert_eq!(records.last().unwrap().request.id.as_str(), "req-10");
 }

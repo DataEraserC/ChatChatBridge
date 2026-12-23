@@ -18,6 +18,8 @@ use ccb_proto::profile::{
 use ccb_proto::room::{MergedRoom, MergedRoomMembership, Room};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlushReport {
@@ -151,8 +153,8 @@ fn replace_quote_segments(content: &Value, quotes: Vec<Value>) -> Value {
 pub struct Bridge<R: Repository> {
     bridge_id: String,
     repo: R,
-    next_id: u64,
-    next_snapshot_id: u64,
+    next_id: Arc<AtomicU64>,
+    next_snapshot_id: Arc<AtomicU64>,
 }
 
 impl<R: Repository> Bridge<R> {
@@ -160,8 +162,17 @@ impl<R: Repository> Bridge<R> {
         Self {
             bridge_id: bridge_id.into(),
             repo,
-            next_id: 0,
-            next_snapshot_id: 0,
+            next_id: Arc::new(AtomicU64::new(0)),
+            next_snapshot_id: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn fork_with_repo(&self, repo: R) -> Self {
+        Self {
+            bridge_id: self.bridge_id.clone(),
+            repo,
+            next_id: self.next_id.clone(),
+            next_snapshot_id: self.next_snapshot_id.clone(),
         }
     }
 
@@ -179,8 +190,8 @@ impl<R: Repository> Bridge<R> {
 
     fn allocate_message_id(&mut self) -> MessageId {
         loop {
-            self.next_id += 1;
-            let candidate = MessageId::new(format!("{}-msg-{}", self.bridge_id, self.next_id));
+            let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let candidate = MessageId::new(format!("{}-msg-{}", self.bridge_id, seq));
             if self.repo.get_message(&candidate).is_none() {
                 return candidate;
             }
@@ -192,9 +203,9 @@ impl<R: Repository> Bridge<R> {
     }
     fn allocate_room_snapshot_id(&mut self) -> RoomSnapshotId {
         loop {
-            self.next_snapshot_id += 1;
+            let seq = self.next_snapshot_id.fetch_add(1, Ordering::SeqCst) + 1;
             let candidate =
-                RoomSnapshotId::new(format!("{}-rs-{}", self.bridge_id, self.next_snapshot_id));
+                RoomSnapshotId::new(format!("{}-rs-{}", self.bridge_id, seq));
             if self.repo.get_room_snapshot(&candidate).is_none() {
                 return candidate;
             }
@@ -203,9 +214,9 @@ impl<R: Repository> Bridge<R> {
 
     fn allocate_sender_snapshot_id(&mut self) -> SenderSnapshotId {
         loop {
-            self.next_snapshot_id += 1;
+            let seq = self.next_snapshot_id.fetch_add(1, Ordering::SeqCst) + 1;
             let candidate =
-                SenderSnapshotId::new(format!("{}-ss-{}", self.bridge_id, self.next_snapshot_id));
+                SenderSnapshotId::new(format!("{}-ss-{}", self.bridge_id, seq));
             if self.repo.get_sender_snapshot(&candidate).is_none() {
                 return candidate;
             }
