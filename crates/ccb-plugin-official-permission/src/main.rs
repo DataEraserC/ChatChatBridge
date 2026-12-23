@@ -918,59 +918,118 @@ fn execute_op(
     }
 }
 
-fn parse_manage_tokens(tokens: &[String]) -> Result<ManageOp, String> {
+fn merged_or_default(arg: Option<&String>, default: Option<&str>) -> Result<String, String> {
+    arg.cloned()
+        .or_else(|| default.map(str::to_string))
+        .ok_or_else(|| {
+            "当前房间没有唯一的 merged_room_id 上下文；请显式写出 <merged_room_id>".to_string()
+        })
+}
+
+fn parse_manage_tokens(tokens: &[String], default_merged: Option<&str>) -> Result<ManageOp, String> {
     let require = |condition: bool, usage: &str| {
         if condition {
             Ok(())
         } else {
-            Err(format!("usage: {usage}"))
+            Err(format!("用法错误：{usage}"))
         }
     };
     let first = tokens.first().map(String::as_str);
     let second = tokens.get(1).map(String::as_str);
     match (first, second) {
         (Some("member"), Some("list")) => {
-            require(tokens.len() == 3, "/perm member list <merged_room_id>")?;
+            require((2..=3).contains(&tokens.len()), "/perm member list [merged_room_id]")?;
             Ok(ManageOp::MemberList {
-                merged_room_id: tokens[2].clone(),
+                merged_room_id: merged_or_default(tokens.get(2).or_else(|| {
+                    if tokens.len() == 2 { None } else { tokens.get(2) }
+                }), default_merged)?,
             })
         }
         (Some("member"), Some("get")) => {
-            require(tokens.len() == 5, "/perm member get <merged_room_id> <room_id> <sender_id>")?;
+            require((4..=5).contains(&tokens.len()), "/perm member get [merged_room_id] <room_id> <sender_id>")?;
+            let (merged_room_id, room_id, sender_id) = if tokens.len() == 5 {
+                (tokens[2].clone(), tokens[3].clone(), tokens[4].clone())
+            } else {
+                (
+                    merged_or_default(None, default_merged)?,
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                )
+            };
             Ok(ManageOp::MemberGet {
-                merged_room_id: tokens[2].clone(),
-                room_id: tokens[3].clone(),
-                sender_id: tokens[4].clone(),
+                merged_room_id,
+                room_id,
+                sender_id,
             })
         }
         (Some("member"), Some("set")) => {
-            require(tokens.len() == 6, "/perm member set <merged_room_id> <room_id> <sender_id> <chars|->")?;
+            require((5..=6).contains(&tokens.len()), "/perm member set [merged_room_id] <room_id> <sender_id> <chars|->")?;
+            let (merged_room_id, room_id, sender_id, chars) = if tokens.len() == 6 {
+                (
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                    tokens[4].clone(),
+                    tokens[5].clone(),
+                )
+            } else {
+                (
+                    merged_or_default(None, default_merged)?,
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                    tokens[4].clone(),
+                )
+            };
             Ok(ManageOp::MemberSet {
-                merged_room_id: tokens[2].clone(),
-                room_id: tokens[3].clone(),
-                sender_id: tokens[4].clone(),
-                permission_chars: vec![tokens[5].clone()],
+                merged_room_id,
+                room_id,
+                sender_id,
+                permission_chars: vec![chars],
             })
         }
         (Some("member"), Some("remove")) => {
-            require(tokens.len() == 5, "/perm member remove <merged_room_id> <room_id> <sender_id>")?;
+            require((4..=5).contains(&tokens.len()), "/perm member remove [merged_room_id] <room_id> <sender_id>")?;
+            let (merged_room_id, room_id, sender_id) = if tokens.len() == 5 {
+                (tokens[2].clone(), tokens[3].clone(), tokens[4].clone())
+            } else {
+                (
+                    merged_or_default(None, default_merged)?,
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                )
+            };
             Ok(ManageOp::MemberRemove {
-                merged_room_id: tokens[2].clone(),
-                room_id: tokens[3].clone(),
-                sender_id: tokens[4].clone(),
+                merged_room_id,
+                room_id,
+                sender_id,
             })
         }
         (Some("role"), Some("list")) => {
-            require(tokens.len() == 3, "/perm role list <merged_room_id>")?;
+            require((2..=3).contains(&tokens.len()), "/perm role list [merged_room_id]")?;
             Ok(ManageOp::RoleList {
-                merged_room_id: tokens[2].clone(),
+                merged_room_id: merged_or_default(tokens.get(2), default_merged)?,
             })
         }
         (Some("role"), Some("set")) => {
-            require(tokens.len() >= 5, "/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]")?;
+            require(tokens.len() >= 4, "/perm role set [merged_room_id] <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]")?;
+            let (merged_room_id, role, chars, mut index) = if tokens.len() == 4
+                || tokens.get(4).is_some_and(|value| value.starts_with("--"))
+            {
+                (
+                    merged_or_default(None, default_merged)?,
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                    4,
+                )
+            } else {
+                (
+                    tokens[2].clone(),
+                    tokens[3].clone(),
+                    tokens[4].clone(),
+                    5,
+                )
+            };
             let mut target_kind = TargetRefKind::MergedRoom;
             let mut delegable = false;
-            let mut index = 5;
             while index < tokens.len() {
                 match tokens[index].as_str() {
                     "--target-kind" => {
@@ -992,55 +1051,119 @@ fn parse_manage_tokens(tokens: &[String]) -> Result<ManageOp, String> {
                 }
             }
             Ok(ManageOp::RoleSet {
-                merged_room_id: tokens[2].clone(),
-                role: tokens[3].clone(),
-                permission_chars: vec![tokens[4].clone()],
+                merged_room_id,
+                role,
+                permission_chars: vec![chars],
                 target_kind,
                 delegable,
             })
         }
         (Some("role"), Some("remove")) => {
-            require(tokens.len() == 4, "/perm role remove <merged_room_id> <role>")?;
+            require((3..=4).contains(&tokens.len()), "/perm role remove [merged_room_id] <role>")?;
+            let (merged_room_id, role) = if tokens.len() == 4 {
+                (tokens[2].clone(), tokens[3].clone())
+            } else {
+                (merged_or_default(None, default_merged)?, tokens[2].clone())
+            };
             Ok(ManageOp::RoleRemove {
-                merged_room_id: tokens[2].clone(),
-                role: tokens[3].clone(),
+                merged_room_id,
+                role,
             })
         }
         (Some("assign"), _) => {
-            require(tokens.len() == 7, "/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            require((6..=7).contains(&tokens.len()), "/perm assign [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            let (merged_room_id, offset) = if tokens.len() == 7 {
+                (tokens[1].clone(), 2)
+            } else {
+                (merged_or_default(None, default_merged)?, 1)
+            };
             Ok(ManageOp::Assign {
-                merged_room_id: tokens[1].clone(),
-                room_id: tokens[2].clone(),
-                sender_id: tokens[3].clone(),
-                role: tokens[4].clone(),
-                target_kind: parse_target_kind(&tokens[5])?,
-                target_id: tokens[6].clone(),
+                merged_room_id,
+                room_id: tokens[offset].clone(),
+                sender_id: tokens[offset + 1].clone(),
+                role: tokens[offset + 2].clone(),
+                target_kind: parse_target_kind(&tokens[offset + 3])?,
+                target_id: tokens[offset + 4].clone(),
             })
         }
         (Some("revoke"), _) => {
-            require(tokens.len() == 7, "/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            require((6..=7).contains(&tokens.len()), "/perm revoke [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>")?;
+            let (merged_room_id, offset) = if tokens.len() == 7 {
+                (tokens[1].clone(), 2)
+            } else {
+                (merged_or_default(None, default_merged)?, 1)
+            };
             Ok(ManageOp::Revoke {
-                merged_room_id: tokens[1].clone(),
-                room_id: tokens[2].clone(),
-                sender_id: tokens[3].clone(),
-                role: tokens[4].clone(),
-                target_kind: parse_target_kind(&tokens[5])?,
-                target_id: tokens[6].clone(),
+                merged_room_id,
+                room_id: tokens[offset].clone(),
+                sender_id: tokens[offset + 1].clone(),
+                role: tokens[offset + 2].clone(),
+                target_kind: parse_target_kind(&tokens[offset + 3])?,
+                target_id: tokens[offset + 4].clone(),
             })
         }
         (Some("bindings"), _) => {
-            require(tokens.len() == 4, "/perm bindings <merged_room_id> <room_id> <sender_id>")?;
+            require((3..=4).contains(&tokens.len()), "/perm bindings [merged_room_id] <room_id> <sender_id>")?;
+            let (merged_room_id, room_id, sender_id) = if tokens.len() == 4 {
+                (tokens[1].clone(), tokens[2].clone(), tokens[3].clone())
+            } else {
+                (
+                    merged_or_default(None, default_merged)?,
+                    tokens[1].clone(),
+                    tokens[2].clone(),
+                )
+            };
             Ok(ManageOp::Bindings {
-                merged_room_id: tokens[1].clone(),
-                room_id: tokens[2].clone(),
-                sender_id: tokens[3].clone(),
+                merged_room_id,
+                room_id,
+                sender_id,
             })
         }
-        _ => Err("usage: /perm member|role|assign|revoke|bindings ...".into()),
+        _ => Err("用法错误：/perm member|role|assign|revoke|bindings ...（输入 /perm help 查看说明）".into()),
     }
 }
 
-const PERM_HELP: &str = "用法（别名 /permission）：\n/perm help\n/perm member list <merged_room_id>\n/perm member get <merged_room_id> <room_id> <sender_id>\n/perm member set <merged_room_id> <room_id> <sender_id> <chars|->\n/perm member remove <merged_room_id> <room_id> <sender_id>\n/perm role list <merged_room_id>\n/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]\n/perm role remove <merged_room_id> <role>\n/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>\n/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>\n/perm bindings <merged_room_id> <room_id> <sender_id>";
+const PERM_HELP_BODY: &str = "权限字符：s=发送消息/文件；r=查询历史；d=dispatch 调度；a=申请审批；u=ccb:su 代理执行；m=权限管理；*=通配\n\
+\n\
+用法（以下命令中的 [merged_room_id] 可省略，省略时使用当前 merged room）：\n\
+/perm help\n\
+  显示本帮助、当前房间和当前 merged room。\n\
+/perm member list [merged_room_id]\n\
+  列出成员及其直授权限字符、角色绑定。\n\
+/perm member get [merged_room_id] <room_id> <sender_id>\n\
+  查看指定成员详情。\n\
+/perm member set [merged_room_id] <room_id> <sender_id> <chars|->\n\
+  整条替换成员直授权限字符；- 表示清空。\n\
+/perm member remove [merged_room_id] <room_id> <sender_id>\n\
+  从权限库移除成员。\n\
+/perm role list [merged_room_id]\n\
+  列出角色定义（权限字符、target_kind、是否 delegable）。\n\
+/perm role set [merged_room_id] <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]\n\
+  新建或更新角色定义；仅 system_admin 可操作。\n\
+/perm role remove [merged_room_id] <role>\n\
+  删除角色定义。\n\
+/perm assign [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>\n\
+  给成员绑定角色；普通 m 管理者只能分配 delegable 且 target 为当前 merged room 的角色。\n\
+/perm revoke [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>\n\
+  解除成员角色绑定。\n\
+/perm bindings [merged_room_id] <room_id> <sender_id>\n\
+  查看成员的角色绑定列表。\n\
+\n\
+管理权限：调用者必须是当前 merged room 的登记成员，并拥有 system_admin、* 或 m。";
+
+fn render_perm_help(invocation: &CommandInvocation) -> String {
+    let merged = if invocation.source_merged_room_ids.is_empty() {
+        "未识别（当前房间不属于任何 merged room，或宿主未提供上下文）".to_string()
+    } else {
+        invocation.source_merged_room_ids.join("、")
+    };
+    format!(
+        "权限管理帮助（别名 /permission）\n当前房间：{}\n当前 merged room：{}\n\n{}",
+        invocation.sender.room_id.as_str(),
+        merged,
+        PERM_HELP_BODY
+    )
+}
 
 fn manage_reply(text: String, result: Option<Value>) -> PluginCommandResult {
     let content = match result {
@@ -1065,12 +1188,20 @@ fn handle_manage_command(
         .map(str::to_string)
         .collect();
     if tokens.is_empty() || matches!(tokens[0].as_str(), "help" | "?" | "--help") {
-        return Ok(manage_reply(PERM_HELP.to_string(), None));
+        return Ok(manage_reply(render_perm_help(invocation), None));
     }
-    let op = match parse_manage_tokens(&tokens) {
+    let default_merged = if invocation.source_merged_room_ids.len() == 1 {
+        Some(invocation.source_merged_room_ids[0].as_str())
+    } else {
+        None
+    };
+    let op = match parse_manage_tokens(&tokens, default_merged) {
         Ok(op) => op,
         Err(message) => {
-            return Ok(manage_reply(format!("{message}\n\n{PERM_HELP}"), None));
+            return Ok(manage_reply(
+                format!("{message}\n\n{}", render_perm_help(invocation)),
+                None,
+            ));
         }
     };
     let mut connection = match open_db(state_path) {

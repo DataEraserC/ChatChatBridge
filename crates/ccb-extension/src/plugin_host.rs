@@ -653,6 +653,11 @@ impl CommandHandler for RemoteCommandHandler {
             message: ctx.message.clone(),
             sender: sender.clone(),
             approvals: self.approvals.lock().unwrap().approvals(),
+            source_merged_room_ids: ctx
+                .source_merged_room_ids
+                .iter()
+                .map(|id| id.as_str().to_string())
+                .collect(),
         };
         let result = self
             .handle

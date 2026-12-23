@@ -2,7 +2,7 @@ use ccb_core::bridge::Bridge;
 use ccb_core::error::CoreError;
 use ccb_core::repository::Repository;
 use ccb_proto::error::{ContractViolation, ErrorCode};
-use ccb_proto::ids::MessageId;
+use ccb_proto::ids::{MergedRoomId, MessageId};
 use ccb_proto::message::Message;
 use ccb_proto::port::{InboundEnvelope, IngestOutcome};
 use serde_json::Value;
@@ -40,6 +40,7 @@ pub struct CommandReply {
 pub struct CommandContext<'a> {
     pub message: &'a Message,
     pub command: &'a ParsedCommand,
+    pub source_merged_room_ids: &'a [MergedRoomId],
 }
 
 pub trait CommandHandler: Send + Sync {
@@ -124,11 +125,21 @@ impl CommandEngine {
 
     /// 对 canonical 消息匹配一次指令；没有匹配返回 `None`。
     pub fn execute(&self, message: &Message) -> Option<CommandExecution> {
+        self.execute_with_merged(message, &[])
+    }
+
+    /// 对 canonical 消息匹配一次指令，并附带宿主解析的当前房间所属 merged room。
+    pub fn execute_with_merged(
+        &self,
+        message: &Message,
+        source_merged_room_ids: &[MergedRoomId],
+    ) -> Option<CommandExecution> {
         let command = parse_command(&message.content)?;
         let handler = self.handlers.get(&command.name)?;
         let ctx = CommandContext {
             message,
             command: &command,
+            source_merged_room_ids,
         };
         Some(match handler.handle(&ctx) {
             Ok(reply) => CommandExecution::Replied {
@@ -150,7 +161,12 @@ pub fn execute_command_for_message<R: Repository>(
     engine: &CommandEngine,
     message: &Message,
 ) -> Result<Option<CommandOutcome>, CoreError> {
-    let Some(execution) = engine.execute(message) else {
+    let source_merged_room_ids: Vec<MergedRoomId> = bridge
+        .repository()
+        .memberships_for_room(&message.origin_room_id)
+        .into_iter()
+        .collect();
+    let Some(execution) = engine.execute_with_merged(message, &source_merged_room_ids) else {
         return Ok(None);
     };
     let command = match execution {

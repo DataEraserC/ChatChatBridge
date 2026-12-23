@@ -32,6 +32,8 @@ pub struct CommandInvocation {
     pub message: Message,
     pub sender: SenderRef,
     pub approvals: Vec<Approval>,
+    #[serde(default)]
+    pub source_merged_room_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

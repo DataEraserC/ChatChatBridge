@@ -62,20 +62,22 @@ member_roles(id, member_id, role_id, target_kind, target_id, granted_by, created
 
 除本地 CLI 外，权限管理也可通过聊天指令和 Agent 工具完成，二者复用同一套数据库操作与授权规则。
 
-聊天指令（单条消息以 `/perm` 或 `/permission` 开头，支持人类或 Agent 通过 `ccb:send` 发出；不带参数或 `/perm help` 会返回用法，校验失败也会在聊天中返回错误说明）：
+聊天指令（单条消息以 `/perm` 或 `/permission` 开头，支持人类或 Agent 通过 `ccb:send` 发出）。宿主会在 `CommandInvocation.source_merged_room_ids` 中传入来源房间所属的 merged room；`/perm help` 会显示当前房间、当前 merged room、权限字符含义以及每条指令的功能说明，校验失败也会附带帮助。下列指令中的 `merged_room_id` 可省略，省略时使用当前唯一的 merged room：
 
 ```text
-/perm member list <merged_room_id>
-/perm member get <merged_room_id> <room_id> <sender_id>
-/perm member set <merged_room_id> <room_id> <sender_id> <chars|->
-/perm member remove <merged_room_id> <room_id> <sender_id>
-/perm role list <merged_room_id>
-/perm role set <merged_room_id> <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]
-/perm role remove <merged_room_id> <role>
-/perm assign <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>
-/perm revoke <merged_room_id> <room_id> <sender_id> <role> <target_kind> <target_id>
-/perm bindings <merged_room_id> <room_id> <sender_id>
+/perm member list [merged_room_id]
+/perm member get [merged_room_id] <room_id> <sender_id>
+/perm member set [merged_room_id] <room_id> <sender_id> <chars|->
+/perm member remove [merged_room_id] <room_id> <sender_id>
+/perm role list [merged_room_id]
+/perm role set [merged_room_id] <role> <chars|-> [--target-kind global|merged_room|account] [--delegable|--no-delegable]
+/perm role remove [merged_room_id] <role>
+/perm assign [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>
+/perm revoke [merged_room_id] <room_id> <sender_id> <role> <target_kind> <target_id>
+/perm bindings [merged_room_id] <room_id> <sender_id>
 ```
+
+权限字符：`s`=发送消息/文件，`r`=查询历史，`d`=dispatch 调度，`a`=申请审批，`u`=`ccb:su` 代理执行，`m`=权限管理，`*`=通配。
 
 Agent 工具：`permission:manage`（Curated 层、Class C、权限字符 `m`），参数 `{ "op": "...", "merged_room_id": "...", ... }`，`op` 取值与上面的子命令对应：`member_list`、`member_get`、`member_set`、`member_remove`、`role_list`、`role_set`、`role_remove`、`assign`、`revoke`、`bindings`。多字符权限用 `permission_chars` 数组传递。
 

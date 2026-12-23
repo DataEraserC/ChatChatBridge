@@ -131,6 +131,7 @@ fn plugin_wire_messages_round_trip() {
         message,
         sender: sender("P1", "u1"),
         approvals: vec![approval.clone()],
+        source_merged_room_ids: vec!["M1".into()],
     };
     let invoke = HostToPlugin::InvokeCommand {
         request_id: 10,

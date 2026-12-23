@@ -160,6 +160,7 @@ fn invocation(
         message,
         sender,
         approvals,
+        source_merged_room_ids: vec!["M1".into()],
     }
 }
 
@@ -650,6 +651,16 @@ fn management_command_and_tool_paths_authorize_and_mutate() {
             .unwrap(),
     );
     assert!(help.contains("用法") && help.contains("/perm help"), "{help}");
+    assert!(help.contains("当前 merged room：M1"), "{help}");
+    assert!(help.contains("省略时使用当前 merged room"), "{help}");
+    assert!(help.contains("显示本帮助"), "{help}");
+    assert!(help.contains("s=发送消息"), "{help}");
+    let shorthand = reply_text(
+        handle
+            .invoke_command(&invocation("manage", "member list", admin.clone(), vec![]))
+            .unwrap(),
+    );
+    assert!(shorthand.contains("alice"), "{shorthand}");
     let bad = reply_text(
         handle
             .invoke_command(&invocation("manage", "bogus", admin.clone(), vec![]))
