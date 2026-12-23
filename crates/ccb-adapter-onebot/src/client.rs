@@ -267,6 +267,70 @@ impl OneBotClient {
         })
     }
 
+    /// 发送一条不落库的单消息临时回复（不附归属、不拆文件），用于“正在处理”提示。
+    pub fn deliver_ephemeral(
+        &mut self,
+        request: &DeliverRequest,
+        timeout: Duration,
+    ) -> Result<DeliverOutcome, PortError> {
+        let (send_action, send_base) =
+            send_action_for_room(&request.target_room_id).map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
+        let card_options = ccb_card_render::CardRenderOptions::from_env();
+        let parsed = content_to_onebot_with_card_mode(
+            &request.content,
+            ccb_card_render::CardRenderMode::Text,
+            &card_options,
+        )
+        .map_err(|message| PortError {
+            code: ErrorCode::InvalidArgument,
+            message,
+            retryable: false,
+        })?;
+        self.call_outcome(
+            send_action,
+            &with_message(&send_base, parsed.segments),
+            timeout,
+        )
+    }
+
+    /// 尝试通过 delete_msg 撤回一条已发送消息。
+    pub fn recall_message(
+        &mut self,
+        native_message_id: &str,
+        timeout: Duration,
+    ) -> Result<(), PortError> {
+        let message_id = native_message_id
+            .trim()
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(native_message_id.to_string()));
+        let response = self
+            .call_action("delete_msg", json!({"message_id": message_id}), timeout)
+            .map_err(|error| PortError {
+                code: ErrorCode::Internal,
+                message: format!("onebot delete_msg failed: {error}"),
+                retryable: true,
+            })?;
+        let ok = response
+            .get("retcode")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code == 0)
+            || response.get("status").and_then(Value::as_str) == Some("ok");
+        if ok {
+            Ok(())
+        } else {
+            Err(PortError {
+                code: ErrorCode::Internal,
+                message: format!("onebot delete_msg rejected: {response}"),
+                retryable: false,
+            })
+        }
+    }
+
     fn call_outcome(
         &mut self,
         action: &str,

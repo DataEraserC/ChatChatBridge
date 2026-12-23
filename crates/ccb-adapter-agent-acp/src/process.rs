@@ -462,6 +462,7 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
             rooms: registration.rooms,
             senders: registration.senders,
             room_profiles: registration.room_profiles,
+            features: Vec::new(),
         })
         .map_err(|error| format!("send register: {error}"))?;
 
@@ -540,6 +541,7 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
                     .send(&AdapterToHost::Reloaded { request_id, result })
                     .map_err(|error| format!("send reloaded: {error}"))?;
             }
+            HostToAdapter::EphemeralReply { .. } | HostToAdapter::RecallMessage { .. } => {}
             HostToAdapter::Shutdown => break,
         }
     }

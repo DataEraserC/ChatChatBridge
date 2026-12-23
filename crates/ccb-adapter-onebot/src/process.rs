@@ -9,7 +9,7 @@ use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
 use ccb_card_render::{CardRenderMode, render_mode_from_settings};
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
-    WireResult,
+    RecallOutcome, WireResult,
 };
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
@@ -614,6 +614,7 @@ pub fn run(config: Config) -> Result<(), String> {
             rooms: all_rooms,
             senders: Vec::new(),
             room_profiles: Vec::new(),
+            features: vec!["ephemeral_reply".into(), "recall".into()],
         },
     )
     .map_err(|error| format!("send register: {error}"))?;
@@ -1259,6 +1260,61 @@ fn handle_host_message(
                 .map_err(|error| format!("send deliver result: {error}"))?;
             Ok(HostAction::Continue)
         }
+        HostToAdapter::EphemeralReply {
+            request_id,
+            request,
+        } => {
+            let result = match room_index.get(request.target_room_id.as_str()) {
+                Some(&index) => connections[index].link.deliver_ephemeral(&request),
+                None => Err(PortError {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!(
+                        "room {} is not registered by this onebot adapter",
+                        request.target_room_id.as_str()
+                    ),
+                    retryable: false,
+                }),
+            };
+            let result = match result {
+                Ok(outcome) => WireResult::Ok { value: outcome },
+                Err(error) => WireResult::Err { error },
+            };
+            send(
+                writer,
+                &AdapterToHost::EphemeralReplyResult { request_id, result },
+            )
+            .map_err(|error| format!("send ephemeral reply result: {error}"))?;
+            Ok(HostAction::Continue)
+        }
+        HostToAdapter::RecallMessage {
+            request_id,
+            room_id,
+            native_message_id,
+        } => {
+            let result = match room_index.get(room_id.as_str()) {
+                Some(&index) => connections[index].link.recall_message(&native_message_id),
+                None => Err(PortError {
+                    code: ErrorCode::InvalidArgument,
+                    message: format!(
+                        "room {} is not registered by this onebot adapter",
+                        room_id.as_str()
+                    ),
+                    retryable: false,
+                }),
+            };
+            let result = match result {
+                Ok(()) => WireResult::Ok {
+                    value: RecallOutcome::Recalled,
+                },
+                Err(error) => WireResult::Err { error },
+            };
+            send(
+                writer,
+                &AdapterToHost::RecallMessageResult { request_id, result },
+            )
+            .map_err(|error| format!("send recall result: {error}"))?;
+            Ok(HostAction::Continue)
+        }
         HostToAdapter::IngestResult { request_id, result } => {
             if let WireResult::Err { error } = result {
                 let account = ingest_accounts
@@ -1342,6 +1398,28 @@ impl Link {
         self.client
             .as_ref()
             .is_some_and(|client| !client.is_closed())
+    }
+
+    fn deliver_ephemeral(&mut self, request: &DeliverRequest) -> Result<DeliverOutcome, PortError> {
+        let result = self
+            .ensure_client()?
+            .deliver_ephemeral(request, Duration::from_secs(10));
+        if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
+            self.client = None;
+            self.next_connect = Instant::now() + Duration::from_millis(500);
+        }
+        result
+    }
+
+    fn recall_message(&mut self, native_message_id: &str) -> Result<(), PortError> {
+        let result = self
+            .ensure_client()?
+            .recall_message(native_message_id, Duration::from_secs(10));
+        if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
+            self.client = None;
+            self.next_connect = Instant::now() + Duration::from_millis(500);
+        }
+        result
     }
 
     fn call_action(

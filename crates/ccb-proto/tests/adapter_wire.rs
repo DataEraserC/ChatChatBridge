@@ -48,6 +48,7 @@ fn adapter_wire_messages_round_trip() {
                 },
             ])),
         }],
+        features: Vec::new(),
     };
     assert_eq!(roundtrip(&register), register);
 
@@ -197,6 +198,7 @@ fn adapter_wire_is_tagged_and_versioned() {
         rooms: Vec::new(),
         senders: Vec::new(),
         room_profiles: Vec::new(),
+        features: Vec::new(),
     })
     .unwrap();
     assert_eq!(register["type"], "register");
@@ -215,6 +217,7 @@ fn adapter_wire_is_tagged_and_versioned() {
             rooms: Vec::new(),
             senders: Vec::new(),
             room_profiles: Vec::new(),
+            features: Vec::new(),
         }
     );
 

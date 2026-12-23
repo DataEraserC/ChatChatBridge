@@ -12,7 +12,7 @@ use base64::Engine as _;
 use ccb_card_render::{CardRenderMode, CardRenderOptions, render_mode_from_settings};
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
-    WireResult,
+    RecallOutcome, WireResult,
 };
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
@@ -363,6 +363,7 @@ fn run() -> Result<(), String> {
             rooms,
             senders: Vec::new(),
             room_profiles: Vec::new(),
+            features: vec!["ephemeral_reply".into(), "recall".into()],
         },
     )?;
 
@@ -444,6 +445,36 @@ fn run() -> Result<(), String> {
                     send(
                         &mut writer,
                         &AdapterToHost::DeliverResult { request_id, result },
+                    )?;
+                }
+                HostToAdapter::EphemeralReply {
+                    request_id,
+                    request,
+                } => {
+                    let result = match deliver_ephemeral(&agent, &config, &request) {
+                        Ok(outcome) => WireResult::Ok { value: outcome },
+                        Err(error) => WireResult::Err { error },
+                    };
+                    send(
+                        &mut writer,
+                        &AdapterToHost::EphemeralReplyResult { request_id, result },
+                    )?;
+                }
+                HostToAdapter::RecallMessage {
+                    request_id,
+                    room_id,
+                    native_message_id,
+                } => {
+                    let result = match recall_message(&agent, &config, &room_id, &native_message_id)
+                    {
+                        Ok(()) => WireResult::Ok {
+                            value: RecallOutcome::Recalled,
+                        },
+                        Err(error) => WireResult::Err { error },
+                    };
+                    send(
+                        &mut writer,
+                        &AdapterToHost::RecallMessageResult { request_id, result },
                     )?;
                 }
                 HostToAdapter::IngestResult { .. } | HostToAdapter::AvatarBlob { .. } => {}
@@ -1462,6 +1493,92 @@ fn resolve_blob_avatar_url(
             eprintln!("ccb-adapter-discord: avatar {hash} upload failed: {error}");
             None
         }
+    }
+}
+
+fn deliver_ephemeral(
+    agent: &ureq::Agent,
+    config: &Config,
+    request: &DeliverRequest,
+) -> Result<DeliverOutcome, PortError> {
+    let Some(webhook_url) = config.webhooks.get(request.target_room_id.as_str()) else {
+        return Ok(DeliverOutcome::Skipped {
+            reason: format!(
+                "room {} is not configured with a discord webhook",
+                request.target_room_id.as_str()
+            ),
+        });
+    };
+    let rendered = render_content_with_card_mode(
+        &request.content,
+        CardRenderMode::Text,
+        &CardRenderOptions::from_env(),
+    )
+    .map_err(|message| PortError {
+        code: ErrorCode::InvalidArgument,
+        message,
+        retryable: false,
+    })?;
+    let payload = json!({
+        "content": truncate_chars(&rendered.text, 1900),
+        "allowed_mentions": {"parse": []}
+    });
+    match post_webhook(agent, &with_wait_param(webhook_url), &payload, &[]) {
+        Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+        Err(outcome) => Ok(outcome),
+    }
+}
+
+fn recall_message(
+    agent: &ureq::Agent,
+    config: &Config,
+    room_id: &RoomId,
+    native_message_id: &str,
+) -> Result<(), PortError> {
+    let Some(webhook_url) = config.webhooks.get(room_id.as_str()) else {
+        return Err(PortError {
+            code: ErrorCode::InvalidArgument,
+            message: format!(
+                "room {} is not configured with a discord webhook",
+                room_id.as_str()
+            ),
+            retryable: false,
+        });
+    };
+    let base = webhook_url
+        .split('?')
+        .next()
+        .unwrap_or(webhook_url)
+        .trim_end_matches('/');
+    let url = format!("{base}/messages/{native_message_id}");
+    let mut response = match agent.delete(&url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            return Err(PortError {
+                code: ErrorCode::Internal,
+                message: format!("discord delete message failed: {error}"),
+                retryable: true,
+            });
+        }
+    };
+    let status = response.status().as_u16();
+    if (200..300).contains(&status) || status == 404 {
+        Ok(())
+    } else {
+        let detail = response
+            .body_mut()
+            .with_config()
+            .limit(2048)
+            .read_to_string()
+            .unwrap_or_default();
+        Err(PortError {
+            code: ErrorCode::Internal,
+            message: format!(
+                "discord delete message HTTP {status}: {}",
+                truncate_chars(detail.trim(), 200)
+            ),
+            retryable: status == 429 || (500..600).contains(&status),
+        })
     }
 }
 

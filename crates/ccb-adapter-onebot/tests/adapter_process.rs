@@ -375,6 +375,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
             rooms,
             senders,
             room_profiles: _,
+            features: _,
         } => {
             assert_eq!(version, ADAPTER_WIRE_VERSION);
             assert_eq!(adapter_id.as_str(), "qq-test");

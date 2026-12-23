@@ -230,6 +230,7 @@ fn run() -> Result<(), String> {
             rooms: rooms.clone(),
             senders: Vec::new(),
             room_profiles: room_profiles.clone(),
+            features: Vec::new(),
         },
     )
     .map_err(|error| format!("send register: {error}"))?;
@@ -410,6 +411,7 @@ fn run() -> Result<(), String> {
                 )
                 .map_err(|error| format!("send reload result: {error}"))?;
             }
+            HostToAdapter::EphemeralReply { .. } | HostToAdapter::RecallMessage { .. } => {}
             HostToAdapter::Shutdown => break,
         }
     }

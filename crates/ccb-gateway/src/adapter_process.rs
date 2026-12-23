@@ -40,6 +40,7 @@ pub struct ExternalAdapter {
     next_request_id: u64,
     deliver_timeout: Duration,
     alive: bool,
+    features: BTreeSet<String>,
 }
 
 impl ExternalAdapter {
@@ -128,6 +129,7 @@ impl ExternalAdapter {
             next_request_id: 0,
             deliver_timeout,
             alive: true,
+            features: BTreeSet::new(),
         };
 
         let deadline = Instant::now() + startup_timeout;
@@ -149,6 +151,7 @@ impl ExternalAdapter {
                     rooms,
                     senders,
                     room_profiles,
+                    features,
                 })) => {
                     if let Err(error) = validate_registration(
                         &config.adapter_id,
@@ -161,6 +164,7 @@ impl ExternalAdapter {
                         adapter.terminate();
                         return Err(error);
                     }
+                    adapter.features = features.into_iter().collect();
                     return Ok(StartedExternalAdapter {
                         adapter,
                         rooms,
@@ -231,6 +235,63 @@ impl ExternalAdapter {
 
     /// Start a delivery without waiting for its result. The response arrives as
     /// `AdapterToHost::DeliverResult` during a later `poll()`.
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.contains(feature)
+    }
+
+    pub fn start_ephemeral_reply(&mut self, request: DeliverRequest) -> Result<u64, PortError> {
+        if !self.alive {
+            return Err(self.not_running_error());
+        }
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        let message = HostToAdapter::EphemeralReply {
+            request_id,
+            request,
+        };
+        if let Err(error) = self.write_message(&message) {
+            self.alive = false;
+            return Err(PortError {
+                code: ErrorCode::Internal,
+                message: format!(
+                    "adapter {} ephemeral reply write failed: {}",
+                    self.adapter_id, error.message
+                ),
+                retryable: true,
+            });
+        }
+        Ok(request_id)
+    }
+
+    pub fn start_recall(
+        &mut self,
+        room_id: ccb_proto::ids::RoomId,
+        native_message_id: String,
+    ) -> Result<u64, PortError> {
+        if !self.alive {
+            return Err(self.not_running_error());
+        }
+        self.next_request_id += 1;
+        let request_id = self.next_request_id;
+        let message = HostToAdapter::RecallMessage {
+            request_id,
+            room_id,
+            native_message_id,
+        };
+        if let Err(error) = self.write_message(&message) {
+            self.alive = false;
+            return Err(PortError {
+                code: ErrorCode::Internal,
+                message: format!(
+                    "adapter {} recall write failed: {}",
+                    self.adapter_id, error.message
+                ),
+                retryable: true,
+            });
+        }
+        Ok(request_id)
+    }
+
     pub fn start_deliver(&mut self, request: DeliverRequest) -> Result<u64, PortError> {
         if !self.alive {
             return Err(self.not_running_error());

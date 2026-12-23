@@ -897,6 +897,54 @@ impl<R: Repository> Bridge<R> {
 
     /// 处理 outbox 里所有 Pending 投递，每次从 canonical `Message` 组装请求；
     /// 得到 `Unknown` 的投递不再自动重试（桥级 at-most-once）。
+    /// 构造一条仅发往来源房间的临时回复（如“正在处理”），不写入消息/投递表，
+    /// 供适配器发送后由宿主按需撤回。
+    pub fn prepare_ephemeral_reply(
+        &self,
+        reply_to: &MessageId,
+        command: &str,
+    ) -> Result<(AdapterId, DeliverRequest), CoreError> {
+        let referenced = self.repo.get_message(reply_to).ok_or_else(|| {
+            CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!("unknown message {reply_to}"),
+            )
+        })?;
+        let room = self
+            .repo
+            .get_room(&referenced.origin_room_id)
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::TargetNotFound,
+                    format!("unknown origin room {}", referenced.origin_room_id),
+                )
+            })?;
+        let room_snapshot = referenced
+            .origin_room_snapshot_id
+            .as_ref()
+            .and_then(|id| self.repo.get_room_snapshot(id));
+        let text = format!("正在处理 /{command}，请稍候…");
+        let mut segments = Vec::new();
+        if let Some(quote) = self.quote_segment_for(&referenced, &room.id) {
+            segments.push(quote);
+        }
+        segments.push(json!({"type": "text", "text": text}));
+        let request = DeliverRequest {
+            message_id: MessageId::new(format!("pending-{}", reply_to.as_str())),
+            target_room_id: room.id.clone(),
+            origin_room_id: referenced.origin_room_id,
+            speaker: "content".into(),
+            content: json!({"text": text, "segments": segments}),
+            origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
+            origin_room_avatar: None,
+            sender_name: Some("content".into()),
+            sender_avatar: None,
+            merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
+        };
+        Ok((room.adapter_id, request))
+    }
+
     pub fn prepare_delivery_request(
         &self,
         key: &DeliveryKey,

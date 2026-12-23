@@ -54,6 +54,8 @@ pub enum AdapterToHost {
         adapter_id: AdapterId,
         #[serde(default)]
         rooms: Vec<Room>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
         #[serde(default)]
         senders: Vec<SenderBinding>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +75,14 @@ pub enum AdapterToHost {
     DeliverResult {
         request_id: u64,
         result: WireResult<DeliverOutcome>,
+    },
+    EphemeralReplyResult {
+        request_id: u64,
+        result: WireResult<DeliverOutcome>,
+    },
+    RecallMessageResult {
+        request_id: u64,
+        result: WireResult<RecallOutcome>,
     },
     DeliveryUpdate {
         message_id: MessageId,
@@ -99,6 +109,17 @@ pub enum HostToAdapter {
         request_id: u64,
         request: DeliverRequest,
     },
+    /// 发送一条不落库的临时回复（如“正在处理”），由宿主决定何时撤回。
+    EphemeralReply {
+        request_id: u64,
+        request: DeliverRequest,
+    },
+    /// 尝试撤回此前由适配器发送的临时消息。
+    RecallMessage {
+        request_id: u64,
+        room_id: RoomId,
+        native_message_id: String,
+    },
     IngestResult {
         request_id: u64,
         result: WireResult<IngestOutcome>,
@@ -111,6 +132,12 @@ pub enum HostToAdapter {
         result: WireResult<AvatarData>,
     },
     Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecallOutcome {
+    Recalled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -28,7 +28,7 @@ use ccb_extension::send::{CCB_DISPATCH, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, SenderBinding, WireResult};
 use ccb_proto::error::ErrorCode;
-use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, RoomId, SenderId};
+use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, MessageId, RoomId, SenderId};
 use ccb_proto::message::{DeliveryKey, DeliveryStatus};
 use ccb_proto::permission::Approval;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
@@ -39,10 +39,10 @@ use ccb_proto::tool::ToolDescriptor;
 use ccb_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +223,16 @@ struct InflightDelivery {
     started_at: Instant,
 }
 
+struct ProcessingIndicator {
+    message_id: MessageId,
+    adapter_id: String,
+    request_id: u64,
+    room_id: RoomId,
+    native_id: Option<String>,
+    completed: bool,
+    started_at: Instant,
+}
+
 pub struct Gateway {
     runtime: Runtime<SqliteStore>,
     external_adapters: BTreeMap<String, AdapterSlot>,
@@ -241,6 +251,8 @@ pub struct Gateway {
     last_config_fingerprint: String,
     last_reload_error: Option<String>,
     inflight_deliveries: Vec<InflightDelivery>,
+    processing_indicators: Vec<ProcessingIndicator>,
+    processing_done: Arc<Mutex<HashSet<MessageId>>>,
 }
 
 fn resolve_config_text(input: &str, vars: &BTreeMap<String, String>) -> Result<String, String> {
@@ -899,6 +911,8 @@ impl Gateway {
             last_config_fingerprint,
             last_reload_error: None,
             inflight_deliveries: Vec::new(),
+            processing_indicators: Vec::new(),
+            processing_done: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -950,6 +964,7 @@ impl Gateway {
                 self.poll_external_adapters();
             }
         }
+        self.drive_processing_indicators();
         self.expire_inflight_deliveries();
         Ok(())
     }
@@ -1067,6 +1082,16 @@ impl Gateway {
                                     let command = command.clone();
                                     let worker_command = command.clone();
                                     let message_id = message_id.clone();
+                                    if let Err(error) =
+                                        self.start_processing_indicator(&message_id, &command)
+                                    {
+                                        eprintln!(
+                                            "ccb-gateway: cannot send processing indicator for /{command}: {error}"
+                                        );
+                                    }
+                                    let done_id = message_id.clone();
+                                    let spawn_fallback_id = message_id.clone();
+                                    let processing_done = self.processing_done.clone();
                                     let mut worker = self.runtime.fork_worker();
                                     let spawned = std::thread::Builder::new()
                                         .name(format!("ccb-command-{command}"))
@@ -1079,8 +1104,14 @@ impl Gateway {
                                                     error.code, error.message
                                                 );
                                             }
+                                            if let Ok(mut done) = processing_done.lock() {
+                                                done.insert(done_id);
+                                            }
                                         });
                                     if let Err(error) = spawned {
+                                        if let Ok(mut done) = self.processing_done.lock() {
+                                            done.insert(spawn_fallback_id);
+                                        }
                                         eprintln!(
                                             "ccb-gateway: cannot spawn command worker for /{command}: {error}"
                                         );
@@ -1192,6 +1223,57 @@ impl Gateway {
                         } else {
                             eprintln!(
                                 "ccb-gateway: adapter {adapter_id} sent unexpected deliver result"
+                            );
+                        }
+                    }
+                    AdapterEvent::Message(AdapterToHost::EphemeralReplyResult {
+                        request_id,
+                        result,
+                    }) => {
+                        let index = self.processing_indicators.iter().position(|indicator| {
+                            indicator.adapter_id == adapter_id && indicator.request_id == request_id
+                        });
+                        if let Some(index) = index {
+                            match result {
+                                WireResult::Ok {
+                                    value: DeliverOutcome::Sent { native_id },
+                                } => {
+                                    let message_id =
+                                        self.processing_indicators[index].message_id.clone();
+                                    self.processing_indicators[index].native_id =
+                                        Some(native_id.clone());
+                                    eprintln!(
+                                        "ccb-gateway: processing indicator sent for {message_id} ({native_id})"
+                                    );
+                                }
+                                WireResult::Ok { value } => {
+                                    eprintln!(
+                                        "ccb-gateway: adapter {adapter_id} ephemeral reply not sent: {value:?}"
+                                    );
+                                    self.processing_indicators.remove(index);
+                                }
+                                WireResult::Err { error } => {
+                                    eprintln!(
+                                        "ccb-gateway: adapter {adapter_id} ephemeral reply failed: {:?} {}",
+                                        error.code, error.message
+                                    );
+                                    self.processing_indicators.remove(index);
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} sent unexpected ephemeral reply result"
+                            );
+                        }
+                    }
+                    AdapterEvent::Message(AdapterToHost::RecallMessageResult {
+                        request_id,
+                        result,
+                    }) => {
+                        if let WireResult::Err { error } = result {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} recall {request_id} failed: {:?} {}",
+                                error.code, error.message
                             );
                         }
                     }
@@ -2172,6 +2254,93 @@ impl Gateway {
                 "ccb-gateway: delivery result for {} -> {} failed: {:?} {}",
                 key.message_id, key.target_room_id, error.code, error.message
             ),
+        }
+    }
+
+    fn start_processing_indicator(
+        &mut self,
+        message_id: &MessageId,
+        command: &str,
+    ) -> Result<(), String> {
+        let prepared = self
+            .runtime
+            .bridge()
+            .prepare_ephemeral_reply(message_id, command)
+            .ok();
+        let Some((adapter_id, request)) = prepared else {
+            return Ok(());
+        };
+        let Some(slot) = self.external_adapters.get_mut(adapter_id.as_str()) else {
+            return Ok(());
+        };
+        let Some(adapter) = slot.adapter.as_mut() else {
+            return Ok(());
+        };
+        if !adapter.supports("ephemeral_reply") || !adapter.supports("recall") {
+            return Ok(());
+        }
+        let room_id = request.target_room_id.clone();
+        let request_id = adapter
+            .start_ephemeral_reply(request)
+            .map_err(|error| error.message)?;
+        self.processing_indicators.push(ProcessingIndicator {
+            message_id: message_id.clone(),
+            adapter_id: adapter_id.as_str().to_string(),
+            request_id,
+            room_id,
+            native_id: None,
+            completed: false,
+            started_at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn drive_processing_indicators(&mut self) {
+        let completed: HashSet<MessageId> = match self.processing_done.lock() {
+            Ok(mut done) => done.drain().collect(),
+            Err(_) => HashSet::new(),
+        };
+        if !completed.is_empty() {
+            for indicator in &mut self.processing_indicators {
+                if completed.contains(&indicator.message_id) {
+                    indicator.completed = true;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut index = 0;
+        while index < self.processing_indicators.len() {
+            let ready = {
+                let indicator = &self.processing_indicators[index];
+                (indicator.completed && indicator.native_id.is_some())
+                    || now.duration_since(indicator.started_at) >= Duration::from_secs(120)
+            };
+            if ready {
+                let indicator = self.processing_indicators.remove(index);
+                if indicator.completed {
+                    if let Some(native_id) = indicator.native_id {
+                        if let Some(adapter) = self
+                            .external_adapters
+                            .get_mut(indicator.adapter_id.as_str())
+                            .and_then(|slot| slot.adapter.as_mut())
+                        {
+                            match adapter.start_recall(indicator.room_id.clone(), native_id.clone())
+                            {
+                                Ok(_) => eprintln!(
+                                    "ccb-gateway: recalling processing indicator for {} ({native_id})",
+                                    indicator.message_id
+                                ),
+                                Err(error) => eprintln!(
+                                    "ccb-gateway: cannot recall processing indicator for {}: {}",
+                                    indicator.message_id, error.message
+                                ),
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            index += 1;
         }
     }
 
