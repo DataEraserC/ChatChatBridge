@@ -1165,11 +1165,8 @@ fn render_perm_help(invocation: &CommandInvocation) -> String {
     )
 }
 
-fn manage_reply(text: String, result: Option<Value>) -> PluginCommandResult {
-    let content = match result {
-        Some(result) => json!({"text": text, "result": result}),
-        None => json!({"text": text}),
-    };
+fn manage_reply(text: String) -> PluginCommandResult {
+    let content = json!({"text": text});
     PluginCommandResult::Handled {
         action: CommandAction::Reply {
             speaker: "tool:permission".into(),
@@ -1188,7 +1185,7 @@ fn handle_manage_command(
         .map(str::to_string)
         .collect();
     if tokens.is_empty() || matches!(tokens[0].as_str(), "help" | "?" | "--help") {
-        return Ok(manage_reply(render_perm_help(invocation), None));
+        return Ok(manage_reply(render_perm_help(invocation)));
     }
     let default_merged = if invocation.source_merged_room_ids.len() == 1 {
         Some(invocation.source_merged_room_ids[0].as_str())
@@ -1198,19 +1195,13 @@ fn handle_manage_command(
     let op = match parse_manage_tokens(&tokens, default_merged) {
         Ok(op) => op,
         Err(message) => {
-            return Ok(manage_reply(
-                format!("{message}\n\n{}", render_perm_help(invocation)),
-                None,
-            ));
+            return Ok(manage_reply(format!("{message}\n\n{}", render_perm_help(invocation))));
         }
     };
     let mut connection = match open_db(state_path) {
         Ok(connection) => connection,
         Err(error) => {
-            return Ok(manage_reply(
-                format!("permission error: database unavailable: {error}"),
-                None,
-            ));
+            return Ok(manage_reply(format!("permission error: database unavailable: {error}")));
         }
     };
     let granted_by = format!(
@@ -1227,9 +1218,9 @@ fn handle_manage_command(
                 op.name(),
                 serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
             );
-            Ok(manage_reply(text, Some(value)))
+            Ok(manage_reply(text))
         }
-        Err(message) => Ok(manage_reply(format!("permission error: {message}"), None)),
+        Err(message) => Ok(manage_reply(format!("permission error: {message}"))),
     }
 }
 
