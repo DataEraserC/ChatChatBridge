@@ -1270,10 +1270,7 @@ impl Gateway {
                                 }
                             };
                             let sent_native_id = match &outcome {
-                                DeliverOutcome::Sent { native_id } => Some(native_id.clone()),
-                                DeliverOutcome::SentMany { native_ids }
-                                    if native_ids.len() == 1 =>
-                                {
+                                DeliverOutcome::Sent { native_ids } if native_ids.len() == 1 => {
                                     native_ids.first().cloned()
                                 }
                                 _ => None,

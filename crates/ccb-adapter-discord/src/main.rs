@@ -1591,7 +1591,7 @@ fn deliver_ephemeral(
         "allowed_mentions": {"parse": []}
     });
     match post_webhook(agent, &with_wait_param(webhook_url), &payload, &[]) {
-        Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+        Ok(id) => Ok(deliver_outcome_with_ids(vec![id])),
         Err(outcome) => Ok(outcome),
     }
 }
@@ -1699,9 +1699,7 @@ fn deliver(
         || !prepared.attachments.is_empty()
         || !prepared.embed_urls.is_empty();
     if !has_body {
-        return Ok(DeliverOutcome::Sent {
-            native_id: attribution_id,
-        });
+        return Ok(deliver_outcome_with_ids(vec![attribution_id]));
     }
     // 2) 正文消息独立承载文字与附件；Discord 支持文字+附件混发，合成一条请求。
     // 返回 [主正文, 归属] 两条原生消息 ID，供撤回时一并处理。
@@ -1740,16 +1738,8 @@ fn deliver_outcome_with_ids(native_ids: Vec<String>) -> DeliverOutcome {
             deduped.push(trimmed.to_string());
         }
     }
-    match deduped.len() {
-        0 => DeliverOutcome::Sent {
-            native_id: String::new(),
-        },
-        1 => DeliverOutcome::Sent {
-            native_id: deduped.remove(0),
-        },
-        _ => DeliverOutcome::SentMany {
-            native_ids: deduped,
-        },
+    DeliverOutcome::Sent {
+        native_ids: deduped,
     }
 }
 

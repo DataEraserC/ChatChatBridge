@@ -93,15 +93,7 @@ fn apply_delivery_outcome<R: Repository>(
     outcome: DeliverOutcome,
 ) -> DeliveryEffect {
     match outcome {
-        DeliverOutcome::Sent { native_id } => {
-            apply_sent_native_ids(repo, delivery, vec![native_id]);
-            if delivery.status == DeliveryStatus::Sent {
-                DeliveryEffect::Sent
-            } else {
-                DeliveryEffect::Failed
-            }
-        }
-        DeliverOutcome::SentMany { native_ids } => {
+        DeliverOutcome::Sent { native_ids } => {
             apply_sent_native_ids(repo, delivery, native_ids);
             if delivery.status == DeliveryStatus::Sent {
                 DeliveryEffect::Sent

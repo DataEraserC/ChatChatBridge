@@ -216,8 +216,8 @@ impl OneBotClient {
             }
             let params = with_messages(&forward_base, nodes);
             match self.call_outcome(forward_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_id } => {
-                    return Ok(DeliverOutcome::Sent { native_id });
+                DeliverOutcome::Sent { native_ids } => {
+                    return Ok(DeliverOutcome::Sent { native_ids });
                 }
                 DeliverOutcome::Failed { error, .. } => {
                     eprintln!(
@@ -237,7 +237,9 @@ impl OneBotClient {
             timeout,
         )?;
         let attribution_id = match attribution_outcome {
-            DeliverOutcome::Sent { native_id } => native_id,
+            DeliverOutcome::Sent { native_ids } => {
+                native_ids.into_iter().next().unwrap_or_default()
+            }
             other => return Ok(other),
         };
 
@@ -245,7 +247,9 @@ impl OneBotClient {
         if !parsed.segments.is_empty() {
             let params = with_message(&send_base, parsed.segments);
             match self.call_outcome(send_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_id } => body_id = Some(native_id),
+                DeliverOutcome::Sent { native_ids } => {
+                    body_id = native_ids.into_iter().next().or(body_id);
+                }
                 other => return Ok(other),
             }
         }
@@ -258,12 +262,7 @@ impl OneBotClient {
                 object.insert("name".into(), Value::String(file.name.clone()));
             }
             match self.call_outcome(upload_action, &params, timeout)? {
-                DeliverOutcome::Sent { native_id } => {
-                    if !native_id.trim().is_empty() {
-                        file_ids.push(native_id);
-                    }
-                }
-                DeliverOutcome::SentMany { native_ids } => {
+                DeliverOutcome::Sent { native_ids } => {
                     file_ids.extend(
                         native_ids
                             .into_iter()
@@ -443,16 +442,8 @@ fn deliver_outcome_from_ids(native_ids: Vec<String>) -> DeliverOutcome {
             deduped.push(trimmed.to_string());
         }
     }
-    match deduped.len() {
-        0 => DeliverOutcome::Sent {
-            native_id: String::new(),
-        },
-        1 => DeliverOutcome::Sent {
-            native_id: deduped.remove(0),
-        },
-        _ => DeliverOutcome::SentMany {
-            native_ids: deduped,
-        },
+    DeliverOutcome::Sent {
+        native_ids: deduped,
     }
 }
 
@@ -497,5 +488,7 @@ pub fn parse_deliver_response(response: &Value) -> DeliverOutcome {
             _ => None,
         })
         .unwrap_or_default();
-    DeliverOutcome::Sent { native_id }
+    DeliverOutcome::Sent {
+        native_ids: vec![native_id],
+    }
 }

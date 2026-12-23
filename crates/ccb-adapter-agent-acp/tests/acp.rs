@@ -170,7 +170,7 @@ fn agent_adapter_pushes_delivery_and_agent_calls_mcp_tool() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_id: "m1".into()
+            native_ids: vec!["m1".into()]
         }
     );
 
@@ -258,7 +258,7 @@ fn wake_condition_skips_without_creating_session() {
     assert_eq!(
         sent,
         DeliverOutcome::Sent {
-            native_id: "m-wake".into()
+            native_ids: vec!["m-wake".into()]
         }
     );
     let params = endpoint
@@ -289,7 +289,7 @@ fn wake_condition_skips_without_creating_session() {
     assert_eq!(
         reply_sent,
         DeliverOutcome::Sent {
-            native_id: "m-reply".into()
+            native_ids: vec!["m-reply".into()]
         }
     );
     let params = endpoint
@@ -1389,7 +1389,7 @@ fn background_session_load_failure_reports_delivery_update() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_id: "m-update".into()
+            native_ids: vec!["m-update".into()]
         }
     );
     let (message_id, target_room_id, update) = rx

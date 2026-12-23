@@ -439,7 +439,7 @@ fn standalone_onebot_process_registers_ingests_and_delivers() {
                 result,
                 WireResult::Ok {
                     value: DeliverOutcome::Sent {
-                        native_id: "9001".into()
+                        native_ids: vec!["9001".into()]
                     }
                 }
             );
@@ -715,7 +715,7 @@ fn mention_all_policy_skips_without_send_and_allows_at_all() {
                 result,
                 WireResult::Ok {
                     value: DeliverOutcome::Sent {
-                        native_id: "9002".into()
+                        native_ids: vec!["9002".into()]
                     }
                 }
             );

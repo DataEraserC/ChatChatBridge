@@ -485,7 +485,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
         .unwrap();
     assert_eq!(
         outcome,
-        DeliverOutcome::SentMany {
+        DeliverOutcome::Sent {
             native_ids: vec!["9001".into(), "9000".into()]
         }
     );
@@ -543,7 +543,7 @@ fn deliver_quote_sends_attribution_then_quoted_body_message() {
         .unwrap();
     assert_eq!(
         outcome,
-        DeliverOutcome::SentMany {
+        DeliverOutcome::Sent {
             native_ids: vec!["9101".into(), "9100".into()]
         }
     );
@@ -604,7 +604,7 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
         .unwrap();
     assert_eq!(
         outcome,
-        DeliverOutcome::SentMany {
+        DeliverOutcome::Sent {
             native_ids: vec!["101".into(), "100".into(), "102".into()]
         }
     );
@@ -741,7 +741,7 @@ fn deliver_file_only_sends_attribution_and_upload() {
     assert_eq!(
         outcome,
         DeliverOutcome::Sent {
-            native_id: "7".into()
+            native_ids: vec!["7".into()]
         }
     );
     let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();

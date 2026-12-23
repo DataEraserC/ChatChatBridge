@@ -350,7 +350,7 @@ fn run() -> Result<(), String> {
                         request_id,
                         result: WireResult::Ok {
                             value: DeliverOutcome::Sent {
-                                native_id: format!("fixture-{}", request.message_id),
+                                native_ids: vec![format!("fixture-{}", request.message_id)],
                             },
                         },
                     },

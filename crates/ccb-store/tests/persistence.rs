@@ -263,30 +263,48 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
 }
 
 #[test]
-fn legacy_delivery_rows_with_rendered_content_still_load() {
-    let path = temp_db_path("legacy-delivery");
-    drop(SqliteStore::open(&path).unwrap());
+fn delivery_indexes_every_native_message_id() {
+    let mut store = SqliteStore::open_in_memory().unwrap();
+    let room_id = RoomId::new("qq:group/1");
+    let message_id = MessageId::new("m1");
+    let delivery = Delivery {
+        message_id: message_id.clone(),
+        target_room_id: room_id.clone(),
+        status: DeliveryStatus::Sent,
+        native_ids: vec!["part-text".into(), "part-file".into()],
+        error: None,
+        skip_reason: None,
+    };
+    let key = delivery.key();
+    assert!(store.insert_delivery(delivery));
+    for native_id in ["part-text", "part-file"] {
+        let key = store
+            .delivery_by_native_id(&room_id, native_id)
+            .expect("indexed native id");
+        assert_eq!(key.message_id, message_id);
+        assert_eq!(key.target_room_id, room_id);
+    }
 
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute(
-        "INSERT INTO deliveries(message_id, target_room_id, native_id, data) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![
-            "m1",
-            "qq:group/1",
-            "out-1",
-            r#"{"message_id":"m1","target_room_id":"qq:group/1","status":"sent","native_id":"out-1","error":null,"rendered_content":{"text":"old snapshot"}}"#
-        ],
-    )
-    .unwrap();
-    drop(conn);
-
-    let store = SqliteStore::open(&path).unwrap();
-    let deliveries = store.all_deliveries();
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].status, DeliveryStatus::Sent);
-    assert_eq!(deliveries[0].native_ids, vec!["out-1"]);
-    assert_eq!(deliveries[0].skip_reason, None);
-    let _ = std::fs::remove_file(&path);
+    let updated = Delivery {
+        message_id: message_id.clone(),
+        target_room_id: room_id.clone(),
+        status: DeliveryStatus::Sent,
+        native_ids: vec!["part-file".into(), "part-file-2".into()],
+        error: None,
+        skip_reason: None,
+    };
+    store.put_delivery(updated);
+    assert!(store.delivery_by_native_id(&room_id, "part-text").is_none());
+    assert!(store.delivery_by_native_id(&room_id, "part-file").is_some());
+    assert!(
+        store
+            .delivery_by_native_id(&room_id, "part-file-2")
+            .is_some()
+    );
+    assert_eq!(
+        store.get_delivery(&key).unwrap().native_ids,
+        vec!["part-file", "part-file-2"]
+    );
 }
 
 #[test]

@@ -95,12 +95,20 @@ impl SqliteStore {
              CREATE TABLE IF NOT EXISTS deliveries (
                  message_id TEXT NOT NULL,
                  target_room_id TEXT NOT NULL,
-                 native_id TEXT,
                  data TEXT NOT NULL,
                  PRIMARY KEY (message_id, target_room_id)
              );
-             CREATE INDEX IF NOT EXISTS deliveries_target_native_idx
-                 ON deliveries(target_room_id, native_id);
+             CREATE TABLE IF NOT EXISTS delivery_native_ids (
+                 target_room_id TEXT NOT NULL,
+                 native_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 PRIMARY KEY (target_room_id, native_id),
+                 FOREIGN KEY (message_id, target_room_id)
+                     REFERENCES deliveries(message_id, target_room_id)
+                     ON DELETE CASCADE
+             );
+             CREATE INDEX IF NOT EXISTS delivery_native_ids_message_idx
+                 ON delivery_native_ids(message_id, target_room_id);
              CREATE TABLE IF NOT EXISTS approval_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  data TEXT NOT NULL
@@ -399,14 +407,6 @@ fn db_error(context: &str, error: rusqlite::Error) -> StoreError {
     StoreError(format!("{context}: {error}"))
 }
 
-fn parse_delivery(text: &str) -> Delivery {
-    let mut value: serde_json::Value = serde_json::from_str(text).expect("decode delivery");
-    if let Some(object) = value.as_object_mut() {
-        object.remove("rendered_content");
-    }
-    serde_json::from_value(value).expect("decode delivery")
-}
-
 fn insert_message_tx(tx: &rusqlite::Transaction<'_>, message: &Message) -> Result<(), StoreError> {
     let id_exists: i64 = tx
         .query_row(
@@ -480,23 +480,46 @@ fn append_projection_tx(
     Ok(seq)
 }
 
+fn insert_delivery_native_ids_tx(
+    tx: &rusqlite::Transaction<'_>,
+    delivery: &Delivery,
+) -> Result<(), StoreError> {
+    for native_id in &delivery.native_ids {
+        tx.execute(
+            "INSERT INTO delivery_native_ids(target_room_id, native_id, message_id)
+             VALUES (?1, ?2, ?3)",
+            params![
+                delivery.target_room_id.as_str(),
+                native_id,
+                delivery.message_id.as_str()
+            ],
+        )
+        .map_err(|error| db_error("insert delivery native id", error))?;
+    }
+    Ok(())
+}
+
 fn insert_delivery_tx(
     tx: &rusqlite::Transaction<'_>,
     delivery: &Delivery,
 ) -> Result<bool, StoreError> {
     let data = to_json("delivery", delivery)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO deliveries(message_id, target_room_id, native_id, data)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            delivery.message_id.as_str(),
-            delivery.target_room_id.as_str(),
-            delivery.native_ids.first().map(String::as_str),
-            data
-        ],
-    )
-    .map_err(|error| db_error("insert delivery", error))
-    .map(|rows| rows > 0)
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO deliveries(message_id, target_room_id, data)
+             VALUES (?1, ?2, ?3)",
+            params![
+                delivery.message_id.as_str(),
+                delivery.target_room_id.as_str(),
+                data
+            ],
+        )
+        .map_err(|error| db_error("insert delivery", error))?
+        > 0;
+    if inserted {
+        insert_delivery_native_ids_tx(tx, delivery)?;
+    }
+    Ok(inserted)
 }
 
 impl Repository for SqliteStore {
@@ -896,26 +919,35 @@ impl Repository for SqliteStore {
             )
             .optional()
             .expect("get delivery");
-        data.map(|text| parse_delivery(&text))
+        data.map(|text| serde_json::from_str::<Delivery>(&text).expect("decode delivery"))
     }
 
     fn put_delivery(&mut self, delivery: Delivery) {
         let data = serde_json::to_string(&delivery).expect("serialize delivery");
-        self.lock()
-            .execute(
-                "INSERT INTO deliveries(message_id, target_room_id, native_id, data)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(message_id, target_room_id) DO UPDATE SET
-                     native_id = excluded.native_id,
-                     data = excluded.data",
-                params![
-                    delivery.message_id.as_str(),
-                    delivery.target_room_id.as_str(),
-                    delivery.native_ids.first().map(String::as_str),
-                    data
-                ],
-            )
-            .expect("put delivery");
+        let mut conn = self.lock();
+        let tx = conn.transaction().expect("begin put delivery transaction");
+        tx.execute(
+            "INSERT INTO deliveries(message_id, target_room_id, data)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(message_id, target_room_id) DO UPDATE SET
+                 data = excluded.data",
+            params![
+                delivery.message_id.as_str(),
+                delivery.target_room_id.as_str(),
+                data
+            ],
+        )
+        .expect("put delivery");
+        tx.execute(
+            "DELETE FROM delivery_native_ids WHERE message_id = ?1 AND target_room_id = ?2",
+            params![
+                delivery.message_id.as_str(),
+                delivery.target_room_id.as_str()
+            ],
+        )
+        .expect("delete old delivery native ids");
+        insert_delivery_native_ids_tx(&tx, &delivery).expect("insert delivery native ids");
+        tx.commit().expect("commit put delivery transaction");
     }
 
     fn all_deliveries(&self) -> Vec<Delivery> {
@@ -926,53 +958,27 @@ impl Repository for SqliteStore {
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .expect("query all_deliveries");
-        rows.map(|row| parse_delivery(&row.expect("delivery row")))
-            .collect()
+        rows.map(|row| {
+            serde_json::from_str::<Delivery>(&row.expect("delivery row")).expect("decode delivery")
+        })
+        .collect()
     }
 
     fn delivery_by_native_id(&self, room_id: &RoomId, native_id: &str) -> Option<DeliveryKey> {
-        let conn = self.lock();
-        let primary = conn
+        self.lock()
             .query_row(
-                "SELECT message_id FROM deliveries
+                "SELECT message_id FROM delivery_native_ids
                  WHERE target_room_id = ?1 AND native_id = ?2
-                 ORDER BY message_id, target_room_id LIMIT 1",
+                 LIMIT 1",
                 params![room_id.as_str(), native_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .expect("delivery_by_native_id");
-        if let Some(message_id) = primary {
-            return Some(DeliveryKey {
+            .expect("delivery_by_native_id")
+            .map(|message_id| DeliveryKey {
                 message_id: MessageId::new(message_id),
                 target_room_id: room_id.clone(),
-            });
-        }
-        // 一条投递可能对应多条平台原生消息；native_id 列仅镜像主 ID（native_ids[0]），
-        // 其余 ID 位于 data JSON 的 native_ids 数组中，主索引未命中时在同一房间的投递记录里查找。
-        let mut stmt = conn
-            .prepare(
-                "SELECT message_id, data FROM deliveries
-                 WHERE target_room_id = ?1
-                 ORDER BY message_id, target_room_id",
-            )
-            .expect("prepare delivery_by_native_id fallback");
-        let rows = stmt
-            .query_map(params![room_id.as_str()], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
-            .expect("query delivery_by_native_id fallback");
-        for row in rows {
-            let (message_id, data) = row.expect("read delivery_by_native_id fallback");
-            let delivery = parse_delivery(&data);
-            if delivery.native_ids.iter().any(|id| id == native_id) {
-                return Some(DeliveryKey {
-                    message_id: MessageId::new(message_id),
-                    target_room_id: room_id.clone(),
-                });
-            }
-        }
-        None
     }
 
     fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool {
@@ -1203,7 +1209,9 @@ impl Repository for SqliteStore {
                     for row in rows {
                         let data = row
                             .map_err(|error| db_error("read query_messages delivery row", error))?;
-                        deliveries.push(parse_delivery(&data));
+                        deliveries.push(
+                            serde_json::from_str::<Delivery>(&data).expect("decode delivery"),
+                        );
                     }
                     Some(deliveries)
                 }

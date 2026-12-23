@@ -187,8 +187,21 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
 }
 
 #[test]
-fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
+fn delivery_roundtrips_native_ids_and_rejects_legacy_fields() {
     let delivery = Delivery {
+        message_id: MessageId::new("m1"),
+        target_room_id: RoomId::new("qq:2"),
+        status: DeliveryStatus::Sent,
+        native_ids: vec!["part-1".into(), "part-2".into()],
+        error: None,
+        skip_reason: None,
+    };
+    let value = serde_json::to_value(&delivery).unwrap();
+    assert_eq!(value["status"], "sent");
+    assert_eq!(value["native_ids"], json!(["part-1", "part-2"]));
+    assert_eq!(serde_json::from_value::<Delivery>(value).unwrap(), delivery);
+
+    let skipped = Delivery {
         message_id: MessageId::new("m1"),
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Skipped,
@@ -196,36 +209,30 @@ fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
         error: None,
         skip_reason: Some("only @all is broadcast".into()),
     };
-    let value = serde_json::to_value(&delivery).unwrap();
+    let value = serde_json::to_value(&skipped).unwrap();
     assert_eq!(value["status"], "skipped");
     assert_eq!(value["skip_reason"], "only @all is broadcast");
-    assert_eq!(serde_json::from_value::<Delivery>(value).unwrap(), delivery);
+    assert_eq!(serde_json::from_value::<Delivery>(value).unwrap(), skipped);
 
-    let legacy = serde_json::from_value::<Delivery>(json!({
-        "message_id": "m1",
-        "target_room_id": "qq:2",
-        "status": "pending",
-        "native_id": null,
-        "error": null
-    }))
-    .unwrap();
-    assert_eq!(legacy.skip_reason, None);
-    assert!(legacy.native_ids.is_empty());
-
-    let legacy_sent = serde_json::from_value::<Delivery>(json!({
-        "message_id": "m1",
-        "target_room_id": "qq:2",
-        "status": "sent",
-        "native_id": "old-1",
-        "additional_native_ids": ["old-2"],
-        "error": null
-    }))
-    .unwrap();
-    assert_eq!(legacy_sent.native_ids, vec!["old-1", "old-2"]);
-    let serialized = serde_json::to_value(&legacy_sent).unwrap();
-    assert_eq!(serialized["native_ids"], json!(["old-1", "old-2"]));
-    assert!(serialized.get("native_id").is_none());
-    assert!(serialized.get("additional_native_ids").is_none());
+    for legacy in [
+        json!({
+            "message_id": "m1",
+            "target_room_id": "qq:2",
+            "status": "pending",
+            "native_id": null,
+            "error": null
+        }),
+        json!({
+            "message_id": "m1",
+            "target_room_id": "qq:2",
+            "status": "sent",
+            "native_id": "old-1",
+            "additional_native_ids": ["old-2"],
+            "error": null
+        }),
+    ] {
+        assert!(serde_json::from_value::<Delivery>(legacy).is_err());
+    }
 }
 
 #[test]

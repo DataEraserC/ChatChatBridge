@@ -156,7 +156,7 @@ fn flush_requests_list_shared_merged_rooms_per_delivery() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: "native-1".into(),
+                native_ids: vec!["native-1".into()],
             })
         })
         .unwrap();
@@ -276,7 +276,7 @@ fn flush_requests_carry_canonical_content_and_source_per_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: "native-1".into(),
+                native_ids: vec!["native-1".into()],
             })
         })
         .unwrap();
@@ -361,7 +361,7 @@ fn echo_of_own_delivery_is_ignored() {
     bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_id: "native-42".into(),
+                native_ids: vec!["native-42".into()],
             })
         })
         .unwrap();
@@ -407,7 +407,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
                     error: Some("ack lost".into()),
                 }),
                 "P4" => Ok(DeliverOutcome::Sent {
-                    native_id: "native-4".into(),
+                    native_ids: vec!["native-4".into()],
                 }),
                 other => panic!("unexpected target {other}"),
             }
@@ -455,7 +455,7 @@ fn outbox_flush_classifies_outcomes_and_retry_reuses_canonical_request() {
         .flush_outbox(|_, req| {
             seen.borrow_mut().push(req.clone());
             Ok(DeliverOutcome::Sent {
-                native_id: format!("native-{}", req.target_room_id),
+                native_ids: vec![format!("native-{}", req.target_room_id)],
             })
         })
         .unwrap();
@@ -540,11 +540,11 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
     let report = bridge
         .flush_outbox(|_, req| {
             Ok(DeliverOutcome::Sent {
-                native_id: if req.message_id == MessageId::new("bridge-1-msg-1") {
+                native_ids: vec![if req.message_id == MessageId::new("bridge-1-msg-1") {
                     "".into()
                 } else {
                     "   ".into()
-                },
+                }],
             })
         })
         .unwrap();
@@ -576,7 +576,7 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
 }
 
 #[test]
-fn sent_many_tracks_all_native_ids() {
+fn sent_tracks_all_native_ids() {
     let mut bridge = bridge_with(&["P0", "P2"]);
     bridge.register_merged_room(merged("M"));
     for r in ["P0", "P2"] {
@@ -587,7 +587,7 @@ fn sent_many_tracks_all_native_ids() {
     let message_id = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
     let report = bridge
         .flush_outbox(|_, _| {
-            Ok(DeliverOutcome::SentMany {
+            Ok(DeliverOutcome::Sent {
                 native_ids: vec!["body-1".into(), "attr-1".into(), "file-1".into()],
             })
         })
@@ -633,7 +633,7 @@ fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
     let report = bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_id: "native-dup".into(),
+                native_ids: vec!["native-dup".into()],
             })
         })
         .unwrap();
@@ -698,7 +698,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
     let report = bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_id: "native-1".into(),
+                native_ids: vec!["native-1".into()],
             })
         })
         .unwrap();
@@ -731,7 +731,7 @@ fn delivery_update_reconciles_background_failure_and_stays_terminal() {
         .apply_delivery_update(
             key,
             DeliverOutcome::Sent {
-                native_id: "late-native".into(),
+                native_ids: vec!["late-native".into()],
             },
         )
         .unwrap();
@@ -780,7 +780,7 @@ fn delivery_update_reconciles_unknown_to_sent() {
         .apply_delivery_update(
             key,
             DeliverOutcome::Sent {
-                native_id: "native-late".into(),
+                native_ids: vec!["native-late".into()],
             },
         )
         .unwrap();
@@ -830,7 +830,7 @@ fn retry_delivery_requeues_only_unknown_delivery() {
         .flush_outbox(|_, req| {
             seen.borrow_mut().push(req.clone());
             Ok(DeliverOutcome::Sent {
-                native_id: "native-retry".into(),
+                native_ids: vec!["native-retry".into()],
             })
         })
         .unwrap();
@@ -931,7 +931,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
     bridge
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_id: "queued-native".into(),
+                native_ids: vec!["queued-native".into()],
             })
         })
         .unwrap();
@@ -966,7 +966,7 @@ fn delivery_update_can_mark_queued_sent_as_skipped_and_is_terminal() {
         .apply_delivery_update(
             key.clone(),
             DeliverOutcome::Sent {
-                native_id: "late-native".into(),
+                native_ids: vec!["late-native".into()],
             },
         )
         .unwrap();
@@ -1125,7 +1125,7 @@ fn deliveries_use_per_message_profile_snapshots_and_deduplicate_avatars() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("native-{}", counter.get()),
+                native_ids: vec![format!("native-{}", counter.get())],
             })
         })
         .unwrap();
@@ -1219,7 +1219,7 @@ fn public_avatar_urls_are_deduplicated_and_expanded_for_delivery() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("native-{}", counter.get()),
+                native_ids: vec![format!("native-{}", counter.get())],
             })
         })
         .unwrap();
@@ -1254,7 +1254,7 @@ fn public_avatar_urls_are_deduplicated_and_expanded_for_delivery() {
             seen.borrow_mut().push(request);
             counter.set(counter.get() + 1);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("native-{}", counter.get()),
+                native_ids: vec![format!("native-{}", counter.get())],
             })
         })
         .unwrap();
@@ -1317,7 +1317,7 @@ fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1335,7 +1335,7 @@ fn discord_reply_to_bridged_qq_message_quotes_original_qq_message() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("sent-{}", seen.borrow().len()),
+                native_ids: vec![format!("sent-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1374,7 +1374,7 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1392,7 +1392,7 @@ fn qq_reply_to_bridged_discord_message_quotes_original_discord_message() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("sent-{}", seen.borrow().len()),
+                native_ids: vec![format!("sent-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1419,7 +1419,7 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1448,7 +1448,7 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("generated-{}", seen.borrow().len()),
+                native_ids: vec![format!("generated-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1495,7 +1495,7 @@ fn generated_quote_uses_canonical_message_id_and_resolves_for_each_target() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("generated-unknown-{}", seen.borrow().len()),
+                native_ids: vec![format!("generated-unknown-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1535,7 +1535,7 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
                 "agent"
             };
             Ok(DeliverOutcome::Sent {
-                native_id: format!("{prefix}-{index}"),
+                native_ids: vec![format!("{prefix}-{index}")],
             })
         })
         .unwrap();
@@ -1562,7 +1562,7 @@ fn multiple_reply_targets_resolve_to_ordered_canonical_messages_and_quotes() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("multi-{}", seen.borrow().len()),
+                native_ids: vec![format!("multi-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1602,7 +1602,7 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1618,7 +1618,7 @@ fn reply_to_agent_generated_message_carries_reply_target_metadata() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("reply-sent-{}", seen.borrow().len()),
+                native_ids: vec![format!("reply-sent-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1667,7 +1667,7 @@ fn unresolved_or_foreign_quote_segment_is_dropped_before_delivery() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("sent-{}", seen.borrow().len()),
+                native_ids: vec![format!("sent-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1692,7 +1692,7 @@ fn truncated_reply_context_includes_original_message_id_hint() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1705,7 +1705,7 @@ fn truncated_reply_context_includes_original_message_id_hint() {
         .flush_outbox(|_, request| {
             seen.borrow_mut().push(request);
             Ok(DeliverOutcome::Sent {
-                native_id: format!("sent-{}", seen.borrow().len()),
+                native_ids: vec![format!("sent-{}", seen.borrow().len())],
             })
         })
         .unwrap();
@@ -1743,7 +1743,7 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();
@@ -1857,7 +1857,7 @@ fn mark_message_removed_records_room_removal_and_delivery() {
                 other => panic!("unexpected target {other}"),
             };
             Ok(DeliverOutcome::Sent {
-                native_id: native_id.into(),
+                native_ids: vec![native_id.into()],
             })
         })
         .unwrap();

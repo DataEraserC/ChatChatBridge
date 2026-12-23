@@ -773,7 +773,7 @@ fn ccb_retry_delivery_requeues_only_unknown_delivery() {
         .bridge_mut()
         .flush_outbox(|_, _| {
             Ok(DeliverOutcome::Sent {
-                native_id: "native-retry".into(),
+                native_ids: vec!["native-retry".into()],
             })
         })
         .unwrap();

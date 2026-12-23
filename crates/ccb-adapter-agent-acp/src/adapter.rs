@@ -1305,7 +1305,9 @@ impl AcpAgentAdapter {
             };
         };
         match tx.send(WorkerCommand::Deliver(request)) {
-            Ok(()) => DeliverOutcome::Sent { native_id },
+            Ok(()) => DeliverOutcome::Sent {
+                native_ids: vec![native_id],
+            },
             Err(_) => DeliverOutcome::Failed {
                 error: "agent adapter worker stopped".into(),
                 retryable: true,

@@ -93,7 +93,7 @@ cargo test --offline -p ccb-adapter-fixture
 - **注册与握手**：版本号不匹配、`adapter_id` 不一致、房间冲突、重复 sender 绑定、stdout 混入日志导致解析失败；
 - **入站**：文本/提及/图片/文件/引用/未知段转换；多个回复目标按顺序去重；确认 `Accepted`/`Duplicate`/`IgnoredEcho` 处理；webhook/bot 自身消息过滤；
 - **出站**：独立归属消息先于正文；多个 `quote` 的顺序和原生/引用块映射；图片/文件自下载与上传；文件路径在本机与容器场景的配置校验；失败时不报告成功；
-- **投递语义**：`sent` 带非空且在该房间不重复的 `native_id`；不可恢复错误返回不可重试 `failed`；不确定结果返回 `unknown`；策略跳过返回 `skipped + reason`；异步失败可发 `delivery_update`；
+- **投递语义**：`sent` 带非空且在该房间不重复的 `native_ids` 数组；不可恢复错误返回不可重试 `failed`；不确定结果返回 `unknown`；策略跳过返回 `skipped + reason`；异步失败可发 `delivery_update`；
 - **生命周期**：`reload_config` 可热更新与 `restart_required` 分支；进程崩溃后网关重启并重新注册；重启窗口内投递不丢；
 - **安全**：不在 stdout 输出日志、不把真实 token/用户隐私写入错误信息或日志、不执行来源内容中的任意命令。
 
@@ -115,6 +115,6 @@ cargo test --offline -p ccb-adapter-fixture
 3. 正确处理 echo 回环（返回 `IgnoredEcho`），避免自己消息无限循环。
 4. 严格遵守规范内容段语义：自己下载/上传图片与文件，未知段占位降级，不把 `file.path` 当文本发送。
 5. 先发送独立归属消息，再发送正文/附件；多个 `quote` 按顺序处理。
-6. 明确投递结果：成功返回非空且不重复的 `native_id`；不可恢复错误不要标记为可重试；无法确认用 `unknown`；按策略跳过用 `skipped + reason`。
+6. 明确投递结果：成功返回非空且不重复的 `native_ids`；不可恢复错误不要标记为可重试；无法确认用 `unknown`；按策略跳过用 `skipped + reason`。
 7. 支持 `reload_config`，用正确的 `request_id` 回复 `reloaded`；进程级配置变化返回 `restart_required=true`。
 8. 同步更新适配器开发者文档、用户文档中对应官方适配器页面（如涉及官方适配器）以及受影响的测试。

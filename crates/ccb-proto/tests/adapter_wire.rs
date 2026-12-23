@@ -114,7 +114,7 @@ fn adapter_wire_messages_round_trip() {
         request_id: 2,
         result: WireResult::Ok {
             value: DeliverOutcome::Sent {
-                native_id: "out-1".into(),
+                native_ids: vec!["out-1".into()],
             },
         },
     };
