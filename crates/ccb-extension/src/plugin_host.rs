@@ -382,7 +382,14 @@ impl PluginHandle {
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.lock().unwrap().is_running()
+        match self.inner.try_lock() {
+            Ok(mut runtime) => runtime.is_running(),
+            // A long-running plugin RPC holds this lock. Reporting "running"
+            // keeps the gateway main loop from blocking; the RPC itself will
+            // notice a dead plugin via EOF/timeout and mark the process dead.
+            Err(std::sync::TryLockError::WouldBlock) => true,
+            Err(std::sync::TryLockError::Poisoned(_)) => false,
+        }
     }
 
     pub fn restart(
