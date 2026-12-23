@@ -8,6 +8,7 @@ license.workspace = true
 ccb-proto = { path = "../ccb-proto" }
 serde.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 ccb-extension = { path = "../ccb-extension" }

@@ -69,10 +69,15 @@
     "tool": "ccb:send",
     "args": {"content": {"text": "hi"}},
     "class_a_f": "B",
-    "permission_chars": ["s"]
+    "permission_chars": ["s"],
+    "actor_merged_room_id": "prod-verify",
+    "targets": [{"kind": "merged_room", "id": "prod-verify"}],
+    "bootstrap_admin": false
   }
 }
 ```
+
+协议版本为 `2`。`actor_merged_room_id`、`targets`、`bootstrap_admin` 均由宿主计算填充；`bootstrap_admin` 是只读事实，官方权限插件忽略它，第三方插件可按需使用。
 
 `request_approval` 携带同一个 `PermissionRequest` 形状，只是 `type` 不同：
 

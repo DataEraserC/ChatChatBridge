@@ -22,7 +22,7 @@ use ccb_proto::room::{Room, RoomMember, SenderRef};
 use ccb_proto::tool::{ToolDescriptor, ToolLayer};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -689,6 +689,16 @@ fn su_action(target: &SenderRef, inner: Value) -> Action {
 fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
     let target = sender("P2", "UserA");
     let (mut runtime, executed) = su_runtime(target.clone(), false);
+    let approvals = runtime.approvals();
+    let mut engine = CommandEngine::new();
+    engine
+        .register(
+            "approve",
+            approval_command_handler(approvals, |approval: &Approval, who| {
+                Ok(who == &approval.approver)
+            }),
+        )
+        .unwrap();
     let wrapper = su_action(
         &target,
         json!({
@@ -699,10 +709,48 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
         }),
     );
     let value = succeeded_value(runtime.call_tool(wrapper.clone()));
-    assert_eq!(value["su"]["requester"]["sender_id"], "agent");
-    assert_eq!(value["su"]["effective_sender"]["sender_id"], "UserA");
-    assert_eq!(value["su"]["inner_action"], "qq:post");
-    assert_eq!(value["result"], json!({"posted": true}));
+    assert_eq!(value["status"], "pending");
+    assert_eq!(value["approver"]["sender_id"], "UserA");
+    assert_eq!(executed.borrow().len(), 0);
+    assert_eq!(runtime.bus().permissions().journal().len(), 1);
+    assert_eq!(
+        runtime.bus().permissions().journal().records()[0]
+            .request
+            .tool,
+        "ccb:su"
+    );
+    assert_eq!(
+        runtime.bus().permissions().journal().records()[0]
+            .request
+            .effective_sender,
+        sender("P1", "agent")
+    );
+    assert_eq!(
+        runtime.bus().permissions().journal().records()[0]
+            .audit
+            .verdict,
+        Verdict::Allow
+    );
+
+    let ticket_id = TicketId::new(value["ticket_id"].as_str().unwrap());
+    let path = format!("/approve {}", ticket_id.as_str());
+    let outcome = runtime
+        .ingest_with_commands(&engine, envelope("P2", "UserA", "n1", &path))
+        .unwrap();
+    assert_eq!(outcome.approved.len(), 1);
+    let ActionResult::Succeeded {
+        value: approved_value,
+    } = &outcome.approved[0].result
+    else {
+        panic!("approved su should succeed");
+    };
+    assert_eq!(approved_value["su"]["requester"]["sender_id"], "agent");
+    assert_eq!(
+        approved_value["su"]["effective_sender"]["sender_id"],
+        "UserA"
+    );
+    assert_eq!(approved_value["su"]["inner_action"], "qq:post");
+    assert_eq!(approved_value["result"], json!({"posted": true}));
 
     let calls = executed.borrow();
     assert_eq!(calls.len(), 1);
@@ -712,12 +760,6 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
 
     let journal = runtime.bus().permissions().journal();
     assert_eq!(journal.len(), 2);
-    assert_eq!(journal.records()[0].request.tool, "ccb:su");
-    assert_eq!(
-        journal.records()[0].request.effective_sender,
-        sender("P1", "agent")
-    );
-    assert_eq!(journal.records()[0].audit.verdict, Verdict::Allow);
     assert_eq!(journal.records()[1].request.tool, "qq:post");
     assert_eq!(
         journal.records()[1].request.requester,
@@ -726,7 +768,7 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
     assert_eq!(journal.records()[1].request.effective_sender, target);
     assert_eq!(journal.records()[1].audit.verdict, Verdict::Allow);
 
-    // 内层按 effective_sender 判定：无权限 target 被拒绝
+    // 内层按 effective_sender 判定：无权限 target 即使本人同意也会被拒绝
     let other = sender("P2", "OtherUser");
     let wrapper_other = su_action(
         &other,
@@ -737,11 +779,30 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
             "args": {"text": "hello"}
         }),
     );
+    let other_pending = succeeded_value(runtime.call_tool(wrapper_other));
+    assert_eq!(other_pending["status"], "pending");
+    let other_ticket = TicketId::new(other_pending["ticket_id"].as_str().unwrap());
+    let outcome = runtime
+        .ingest_with_commands(
+            &engine,
+            envelope(
+                "P2",
+                "OtherUser",
+                "n2",
+                &format!("/approve {}", other_ticket.as_str()),
+            ),
+        )
+        .unwrap();
     assert!(matches!(
-        runtime.call_tool(wrapper_other),
+        outcome.approved[0].result,
         ActionResult::Denied { .. }
     ));
     assert_eq!(executed.borrow().len(), 1);
+    let journal = runtime.bus().permissions().journal();
+    let last = journal.records().last().unwrap();
+    assert_eq!(last.request.tool, "qq:post");
+    assert_eq!(last.request.effective_sender, other);
+    assert_eq!(last.audit.verdict, Verdict::Deny);
 
     // 禁止递归 su
     let nested = su_action(
@@ -765,7 +826,6 @@ fn su_judges_outer_by_requester_and_inner_by_effective_sender() {
 
     // 自然语言不是授权：普通消息不触发任何判定或执行
     let journal_len_before = runtime.bus().permissions().journal().len();
-    let engine = CommandEngine::new();
     runtime
         .ingest_with_commands(
             &engine,
@@ -911,9 +971,7 @@ fn strict_fallback_does_not_allow_su_and_member_directory_works() {
     let member = RoomMember {
         sender: human.clone(),
         roles: BTreeSet::from(["admin".to_string()]),
-        scopes: BTreeMap::from([("qq".to_string(), json!(true))]),
         permission_chars: PermissionChars::from_iter(["s".to_string()]),
-        is_system_admin: true,
     };
     directory.upsert(member.clone());
     assert_eq!(directory.get(&human), Some(&member));

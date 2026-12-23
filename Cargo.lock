@@ -149,6 +149,7 @@ version = "0.1.0"
 dependencies = [
  "ccb-extension",
  "ccb-proto",
+ "rusqlite",
  "serde",
  "serde_json",
 ]

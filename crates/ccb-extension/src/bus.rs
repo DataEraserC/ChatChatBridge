@@ -3,8 +3,8 @@ use crate::permission::PermissionService;
 use crate::registry::ToolRegistry;
 use ccb_proto::action::Action;
 use ccb_proto::error::ErrorCode;
-use ccb_proto::ids::RequestId;
-use ccb_proto::permission::{PermissionRequest, Verdict};
+use ccb_proto::ids::{MergedRoomId, RequestId};
+use ccb_proto::permission::{PermissionRequest, TargetRef, Verdict};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -12,6 +12,13 @@ pub enum ActionResult {
     Succeeded { value: Value },
     Denied { request_id: RequestId },
     Failed { code: ErrorCode, message: String },
+}
+
+/// 宿主机根据拓扑计算出的权限上下文；插件不解析任意 args 猜房间或资源目标。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionContext {
+    pub actor_merged_room_id: Option<MergedRoomId>,
+    pub targets: Vec<TargetRef>,
 }
 
 /// Action Bus：解析工具、生成 PermissionRequest、判定、执行并留 journal。
@@ -68,6 +75,16 @@ impl ActionBus {
 
     /// 解析工具、生成 PermissionRequest、判定并留 journal；不执行。
     pub fn authorize(&mut self, action: &Action) -> Result<(), ActionResult> {
+        self.authorize_with_context(action, PermissionContext::default())
+            .map(|_| ())
+    }
+
+    /// 同 `authorize`，但带上宿主计算的 mergedroom / targets 上下文，并返回生成的请求。
+    pub fn authorize_with_context(
+        &mut self,
+        action: &Action,
+        context: PermissionContext,
+    ) -> Result<PermissionRequest, ActionResult> {
         let Some(descriptor) = self.registry.get(&action.action_type).cloned() else {
             return Err(ActionResult::Failed {
                 code: ErrorCode::NotFound,
@@ -86,6 +103,14 @@ impl ActionBus {
             args: action.args.clone(),
             class_a_f: descriptor.class_a_f,
             permission_chars: descriptor.permission_chars.clone(),
+            actor_merged_room_id: context.actor_merged_room_id,
+            targets: context.targets,
+            bootstrap_admin: self
+                .permissions
+                .config()
+                .admins
+                .iter()
+                .any(|admin| admin == &action.effective_sender),
         };
 
         let decision = match self.permissions.evaluate(request.clone()) {
@@ -108,8 +133,16 @@ impl ActionBus {
                 }
                 Err(ActionResult::Denied { request_id })
             }
-            Verdict::Allow => Ok(()),
+            Verdict::Allow => Ok(request),
         }
+    }
+
+    /// 无宿主拓扑上下文时的简化入口；保留给只关心工具/权限字符的调用方。
+    pub fn authorize_request(
+        &mut self,
+        action: &Action,
+    ) -> Result<PermissionRequest, ActionResult> {
+        self.authorize_with_context(action, PermissionContext::default())
     }
 
     /// 执行已通过 `authorize` 的动作，不再重复判定。

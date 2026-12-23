@@ -1,6 +1,6 @@
 # 官方权限插件：`ccb-plugin-official-permission`
 
-仓库内置的官方权限插件二进制为 `ccb-plugin-official-permission`，manifest `id = "official.permission"`，声明 `permission` 与 `command` 能力（实现 `/approve`、`/reject`）。它使用 `ccb-proto` 的 `RoomMember` 作为持久化权限主体，支持成员直授权限字符、角色授权与 system admin 救生通道。
+仓库内置的官方权限插件二进制为 `ccb-plugin-official-permission`，manifest `id = "official.permission"`，声明 `permission` 与 `command` 能力（实现 `/approve`、`/reject`）。v2 使用独立的 SQLite 数据库保存 RBAC 数据：成员按逻辑房间（mergedroom）划分，角色绑定到结构化 target。
 
 ## 1. 启动配置
 
@@ -10,88 +10,87 @@
 [[plugins]]
 plugin_id = "official.permission"
 command = "/opt/ccb/ccb-plugin-official-permission"
-args = ["--state", "/home/user/.local/state/ccb/permission-members.json"]
+args = ["--state", "/home/user/.local/state/ccb/permission.sqlite3"]
 startup_timeout_secs = 5
 request_timeout_secs = 5
-# 可选：非 ccb:su 的 denied 请求固定交给这个 system admin 审批；
-# 未配置时按 SenderRef 排序选择第一个 system admin。
+# 可选：非 ccb:su 的 denied 请求固定交给这个 system_admin 审批；
+# 未配置时按成员排序选择该逻辑房间内第一个 system_admin。
 # args = ["--state", "...", "--approver", "qq:group/123", "admin"]
 ```
 
-`bootstrap.toml`：
+`--state` 与 `--db` 等价，指向 SQLite 文件。v1 的 JSON 状态文件不能直接作为 SQLite 打开，升级时需先用 CLI 导入并切换路径。
 
-```toml
-[permission]
-mode = "plugin"
-authority = "official.permission"
-fallback = "strict"
-strict = { allowlist = ["s", "r"] }
+`bootstrap.toml` 仍是唯一信任根：`mode`、`authority`、`fallback`、`strict.allowlist`、`admins` 只从这里读取。`permission.admins` 由宿主计算成 `PermissionRequest.bootstrap_admin` 只读事实传给插件；**官方权限插件当前忽略该字段**，第三方权限插件可以选择用它兼容旧管理员名单或实现自己的策略。宿主 strict fallback 的救生管理员仍由核心使用。
+
+## 2. 数据模型与 SQLite 表
+
+成员唯一键为 `(merged_room_id, room_id, sender_id)`，同一个 `SenderRef` 在不同 mergedroom 中是不同成员。角色拥有 capability 集合，角色绑定为 `(member, role, target)`。
+
+```sql
+members(id, merged_room_id, room_id, sender_id, UNIQUE(merged_room_id, room_id, sender_id));
+member_permissions(member_id, capability);
+roles(id, name, builtin, delegable, target_kind);
+role_permissions(role_id, capability);
+member_roles(id, member_id, role_id, target_kind, target_id, granted_by, created_at);
 ```
 
-`bootstrap.toml` 仍是唯一信任根：`mode`、`authority`、`fallback`、`strict.allowlist`、`admins` 只从这里读取。插件的 `--state` 文件是权限数据（`RoomMember` / 角色表），不能自报成为 authority。
+内置角色 `system_admin` 的 `permissions = ["*"]`、`target_kind = "global"`、不可修改或删除；绑定到 `global/global` 后代表全局通配权限。它只解决权限判定，**不能绕过 `ccb:su` 的 target 强制同意**。
 
-## 2. 状态文件与权限模型
+`PermissionRequest` 由宿主提供以下上下文：
 
-`--state <path>` 必填。文件为 JSON（版本 `1`），写入时原子替换并设为 `0600`；插件每次判定/审批/指令都重新读取，所以用同一二进制的管理子命令修改后立即生效，无需重启网关：
+- `actor_merged_room_id`：按 `effective_sender` 判定成员时所在的逻辑房间；缺失时拒绝；
+- `targets`：本次动作实际影响的 `TargetRef { kind, id }`，初始支持 `global`、`merged_room`、`account`；为空时拒绝；
+- `permission_chars`：工具要求的权限字符；
+- `bootstrap_admin`：宿主事实，官方插件忽略。
 
-```json
-{
-  "version": 1,
-  "members": [
-    {
-      "sender": {"room_id": "agent:doubao/prod-1", "sender_id": "doubao"},
-      "roles": ["agent"],
-      "scopes": {},
-      "permission_chars": ["s", "r"],
-      "is_system_admin": false
-    }
-  ],
-  "role_grants": {
-    "agent": ["s", "r"]
-  }
-}
-```
+判定规则：
 
-判定规则（始终以 `request.effective_sender` 为主体）：
+1. 在 `actor_merged_room_id` 中按 `effective_sender` 查找成员，找不到 → `deny`。
+2. 对 `targets` 中**每一个** target 分别计算能力：
+   - 成员直授 `member_permissions`；
+   - 该成员在 `target` 上的角色绑定（绑定 target 必须与请求 target 相同，或绑定为 `global/global` 时匹配任意 target）；
+   - 合并角色权限后包含通配 `*`，或包含请求的全部 `permission_chars`，该 target 通过。
+3. 所有 target 通过才 `allow`；任意一个不满足即 `deny`。
 
-1. 找不到该 `SenderRef` 的 `RoomMember` → `deny`。
-2. `member.is_system_admin == true` → `allow`（救生通道；AI 以自己的身份发起调用时仍是普通成员，不会因管理员在 `requester` 位置而获得豁免）。
-3. 请求的 `permission_chars` 是「成员直授字符 ∪ 其所有 `roles` 对应 `role_grants`」的子集 → `allow`，否则 `deny`。
-4. `scopes` 作为成员元数据持久化，当前 v1 判定不消费；需要资源级 scopes 时再扩展。
+## 3. 审批策略
 
-审批策略：
+- `ccb:su`：解析 `args.target` 为 `SenderRef`，目标必须是与请求相同逻辑房间内的已登记成员，返回 `Pending { approver: target }`；否则 `Reject`。宿主在 `ccb:su` 外层判定通过后仍会强制创建这项 target 同意审批，异步等待，不阻塞无关调用。
+- 其他被拒请求：使用 `--approver` 指定且为 system_admin 的成员；未指定时选择请求逻辑房间内按 `(room_id, sender_id)` 排序的第一个 system_admin；没有 system_admin 则 `Reject`。
+- `validate_approver` 与 `/approve`、`/reject` 实时校验：批准人必须等于票据 `approver`；`ccb:su` 票据要求该 target 是登记成员，其他票据要求其是 system_admin。
 
-- `tool == "ccb:su"`：解析 `args.target` 为 `SenderRef`，目标是已登记成员时返回 `pending`，审批人就是该 target（本人同意后内层任务才按 target 的 `effective_sender` 重新判权）；目标未登记或参数非法则 `reject`。
-- 其他被拒请求：使用 `--approver` 指定且为 system admin 的成员；未指定时选择按 `SenderRef` 排序的第一个 system admin；没有任何 system admin 则 `reject`。
-- `validate_approver` 与 `/approve`、`/reject` 指令实时校验：批准人必须等于票据 `approver`；`ccb:su` 票据要求该 target 是已登记成员，其他票据要求其是 system admin。
+## 4. 控制面 CLI
 
-## 3. 控制面 CLI
-
-同一二进制支持离线/在线管理命令，只操作本地状态文件，不暴露成员隐私到聊天平台：
+CLI 只操作本地 SQLite，不暴露成员隐私到聊天平台：
 
 ```bash
-# 首次初始化系统管理员（权限字符按需给，- 表示空）
-ccb-plugin-official-permission --state /path/permission-members.json \
-  member set qq:group/123 admin s,r --admin
+DB=/home/user/.local/state/ccb/permission.sqlite3
 
-# 成员管理
-ccb-plugin-official-permission --state /path/permission-members.json member list
-ccb-plugin-official-permission --state /path/permission-members.json member get qq:group/123 admin
-ccb-plugin-official-permission --state /path/permission-members.json \
-  member set agent:doubao/prod-1 doubao s,r --roles agent
-ccb-plugin-official-permission --state /path/permission-members.json member remove qq:group/123 someone
+# 成员；chars 为直授权限字符，- 表示空
+ccb-plugin-official-permission --state "$DB" member set prod-verify agent:doubao/prod-1 doubao s,r
+ccb-plugin-official-permission --state "$DB" member list [--merged-room prod-verify]
+ccb-plugin-official-permission --state "$DB" member get prod-verify agent:doubao/prod-1 doubao
+ccb-plugin-official-permission --state "$DB" member remove prod-verify agent:doubao/prod-1 doubao
 
-# 角色授权
-ccb-plugin-official-permission --state /path/permission-members.json role set agent s,r
-ccb-plugin-official-permission --state /path/permission-members.json role list
-ccb-plugin-official-permission --state /path/permission-members.json role remove agent
+# 角色；默认 target_kind=merged_room
+ccb-plugin-official-permission --state "$DB" role set room_manager s,r --target-kind merged_room --delegable
+ccb-plugin-official-permission --state "$DB" role list
+ccb-plugin-official-permission --state "$DB" role remove room_manager
+
+# 把角色绑定到某个 target
+ccb-plugin-official-permission --state "$DB" assign prod-verify agent:doubao/prod-1 doubao room_manager merged_room prod-verify
+ccb-plugin-official-permission --state "$DB" revoke prod-verify agent:doubao/prod-1 doubao room_manager merged_room prod-verify
+ccb-plugin-official-permission --state "$DB" bindings prod-verify agent:doubao/prod-1 doubao
+
+# 初始化/授予 system_admin（需要 global/global）
+ccb-plugin-official-permission --state "$DB" assign prod-verify qq:group/123 admin system_admin global global
 ```
 
-`member set` 是整条替换：`<chars|->` 必填，`--admin` / `--no-admin` 默认非管理员，`--roles a,b` 与 `--scopes '{"k":true}'` 默认空。为避免锁死，若当前已有 system admin，任何会移除最后一个 system admin 的 CLI 操作都会失败。
+`member set` 整条替换成员直授字符；角色通过 `assign`/`revoke` 单独管理。角色绑定的 target kind 必须与角色的 `target_kind` 一致；`system_admin` 只能绑定 `global/global`。为避免锁死，任何会移除最后一个 system_admin 的 CLI 操作都会失败。
 
-## 4. 失败与安全语义
+## 5. 失败与安全语义
 
-- 状态文件不存在视为空目录：所有判定 `deny`、不生成审批；初始化第一个管理员请用上面的 CLI。
-- 状态文件损坏/不可读时，`evaluate_permission` 直接返回 `Deny`（不会返回错误触发宿主 strict fallback 放宽权限）；审批策略和批准人校验返回错误，`/approve`、`/reject` 返回显式错误。
+- SQLite 文件不存在时会初始化空库和内置 `system_admin` 角色：所有成员判定 `deny`；需用 CLI 初始化成员。
+- 数据库损坏/不可读时，`evaluate_permission` 直接返回 `Deny`（不会返回错误触发宿主 strict fallback 放宽权限）；审批策略和批准人校验返回错误，`/approve`、`/reject` 返回显式错误。
+- 文件权限固定为 `0600`；写入使用 SQLite 事务，并开启 `foreign_keys` 与 5 秒 busy timeout。
 - 插件进程崩溃/超时由宿主按原 fail-closed 逻辑处理（见 [capabilities.md](capabilities.md)）。
-- 插件不再提供查看/修改成员的聊天指令，避免管理数据通过公开回复泄露；`/approve`、`/reject` 仅返回审批动作意图，票据状态机、TTL、快照与一次性消费仍由宿主校验。
+- 插件不提供查看/修改成员的聊天指令；`/approve`、`/reject` 仅返回审批动作意图，票据状态机、TTL、快照与一次性消费仍由宿主校验。

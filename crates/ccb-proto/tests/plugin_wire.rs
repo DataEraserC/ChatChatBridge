@@ -55,6 +55,9 @@ fn plugin_wire_messages_round_trip() {
         args: json!({"text": "hi"}),
         class_a_f: ToolClass::B,
         permission_chars: PermissionChars::from_iter(["s".to_string()]),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     };
     let evaluate = HostToPlugin::EvaluatePermission {
         request_id: 7,

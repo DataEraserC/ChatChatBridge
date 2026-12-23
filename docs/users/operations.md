@@ -81,4 +81,4 @@ cargo test --offline -p ccb-gateway
 
 - 审批状态恢复语义：pending 审批票据及请求快照跨重启恢复，TTL 按原签发时间计算，过期直接标为 expired；已批准但尚未执行的待执行队列不持久化，重启后不会自动补执行，票据保持已消费。审计日志只追加，编号跨重启接续；持久化写入失败时审批变更回滚并报错。
 - 不要把真实 token/Webhook 写进命令行参数、仓库、公开日志或 issue；用 600 配置文件或加密的 `config_vars`。加密只保护静态数据库/备份，不能防止进程或 root 读取运行期内存。
-- 生产环境可使用 `mode = "strict"` 并最小化 `strict.allowlist`，或使用官方权限插件 `mode = "plugin"`（备份其 `permission-members.json` 状态文件并保持 `600`）；`strict` 的 admin rescue 与权限插件一样按 `effective_sender` 判定。
+- 生产环境可使用 `mode = "strict"` 并最小化 `strict.allowlist`，或使用官方权限插件 `mode = "plugin"`（v2 使用 SQLite 权限库 `permission.sqlite3`，备份该文件并保持 `600`）；`strict` 的 admin rescue 与权限插件一样按 `effective_sender` 判定。

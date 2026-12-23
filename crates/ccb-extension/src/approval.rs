@@ -432,10 +432,12 @@ impl ApprovalStore {
             {
                 Check::Expired
             } else {
-                let snapshot_ok = self
-                    .denied
-                    .get(&record.approval.request_id)
-                    .is_some_and(|pending| record.approval.snapshot.matches(&pending.request))
+                let request_ok = match self.denied.get(&record.approval.request_id) {
+                    Some(pending) => record.approval.snapshot.matches(&pending.request),
+                    // ccb:su 的强制 target 同意不来自 denied 请求，快照本身已绑定完整动作。
+                    None => true,
+                };
+                let snapshot_ok = request_ok
                     && action_matches_snapshot(&record.action, &record.approval.snapshot);
                 if snapshot_ok {
                     Check::Ready {
@@ -539,10 +541,12 @@ impl ApprovalStore {
             {
                 Check::Expired
             } else {
-                let snapshot_ok = self
-                    .denied
-                    .get(&record.approval.request_id)
-                    .is_some_and(|pending| record.approval.snapshot.matches(&pending.request))
+                let request_ok = match self.denied.get(&record.approval.request_id) {
+                    Some(pending) => record.approval.snapshot.matches(&pending.request),
+                    // ccb:su 的强制 target 同意不来自 denied 请求，快照本身已绑定完整动作。
+                    None => true,
+                };
+                let snapshot_ok = request_ok
                     && action_matches_snapshot(&record.action, &record.approval.snapshot);
                 if snapshot_ok {
                     Check::Ready
@@ -718,6 +722,9 @@ mod tests {
             args: json!({"target": "x"}),
             class_a_f: ToolClass::A,
             permission_chars: PermissionChars::default(),
+            actor_merged_room_id: None,
+            targets: Vec::new(),
+            bootstrap_admin: false,
         };
         let action = Action {
             id: ActionId::new("act-1"),

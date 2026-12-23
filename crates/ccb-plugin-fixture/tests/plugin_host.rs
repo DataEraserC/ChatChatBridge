@@ -46,6 +46,9 @@ fn request(tool: &str) -> PermissionRequest {
         args: json!({"text": "hi"}),
         class_a_f: ToolClass::B,
         permission_chars: PermissionChars::default(),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     }
 }
 

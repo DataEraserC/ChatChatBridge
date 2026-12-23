@@ -372,6 +372,9 @@ fn approval_and_journal_state_roundtrip_survives_reopen() {
         args: json!({"target": "x"}),
         class_a_f: ToolClass::A,
         permission_chars: PermissionChars::default(),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     };
     let action = Action {
         id: ActionId::new("act-1"),

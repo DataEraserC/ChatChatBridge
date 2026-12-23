@@ -1,5 +1,5 @@
 use crate::approval::{ApprovalHandle, ApprovalPolicy, DEFAULT_APPROVAL_TTL_SECS};
-use crate::bus::{ActionBus, ActionResult};
+use crate::bus::{ActionBus, ActionResult, PermissionContext};
 use crate::commands::{self, CommandEngine, CommandIngest, CommandOutcome};
 use crate::dispatch::{self, DispatchBook};
 use crate::query::{self, CCB_QUERY_MESSAGES};
@@ -12,12 +12,13 @@ use ccb_core::error::CoreError;
 use ccb_core::repository::Repository;
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
 use ccb_proto::error::ErrorCode;
-use ccb_proto::ids::{ActionId, ApprovalId, MessageId, RequestId, TicketId};
-use ccb_proto::permission::{ApprovalStatus, PermissionChars};
+use ccb_proto::ids::{ActionId, ApprovalId, MergedRoomId, MessageId, RequestId, RoomId, TicketId};
+use ccb_proto::permission::{ApprovalStatus, PermissionChars, PermissionRequest, TargetRef};
 use ccb_proto::port::InboundEnvelope;
 use ccb_proto::room::SenderRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 pub struct ApprovedExecution {
@@ -84,14 +85,30 @@ impl<R: Repository> Runtime<R> {
 
     /// `now` 显式传入，便于确定性测试票据 TTL。
     pub fn call_tool_at(&mut self, action: Action, now: Instant) -> ActionResult {
-        if let Err(result) = self.bus.authorize(&action) {
-            return result;
+        let request = match self.authorize_action(&action) {
+            Ok(request) => request,
+            Err(result) => return result,
+        };
+        if action.action_type == CCB_SU {
+            return self.begin_su_approval(&action, &request, now);
         }
-        self.execute_authorized_tool(&action, now)
+        self.execute_authorized_tool(&action, now, false)
+    }
+
+    fn authorize_action(&mut self, action: &Action) -> Result<PermissionRequest, ActionResult> {
+        let context = permission_context(self.bridge.repository(), action);
+        self.bus.authorize_with_context(action, context)
     }
 
     /// 执行已通过权限判定（或审批票据）的动作，不再重复判定外层工具。
-    fn execute_authorized_tool(&mut self, action: &Action, now: Instant) -> ActionResult {
+    /// `approved_execution` 表示该动作来自批准票据的待执行队列；`ccb:su` 用它区分
+    /// “普通刚通过外层校验的调用”与“target 已经同意的恢复执行”。
+    fn execute_authorized_tool(
+        &mut self,
+        action: &Action,
+        now: Instant,
+        approved_execution: bool,
+    ) -> ActionResult {
         match action.action_type.as_str() {
             CCB_SEND => {
                 let result = send::execute_send(&mut self.bridge, action);
@@ -114,7 +131,7 @@ impl<R: Repository> Runtime<R> {
             CCB_RETRY_DELIVERY => send::execute_retry_delivery(&mut self.bridge, action),
             CCB_REQUEST_APPROVAL => self.execute_request_approval(action, now),
             CCB_QUERY_MESSAGES => query::execute_query_messages(&self.bridge, action),
-            CCB_SU => self.execute_su(action, now),
+            CCB_SU => self.execute_su(action, now, approved_execution),
             _ => self.bus.execute_authorized(action),
         }
     }
@@ -194,7 +211,7 @@ impl<R: Repository> Runtime<R> {
                     Ok(approval) => approval,
                     Err(error) => return approval_failed(error.code(), error.message()),
                 };
-                let inner = self.execute_authorized_tool(&pending.action, now);
+                let inner = self.execute_authorized_tool(&pending.action, now, true);
                 ActionResult::Succeeded {
                     value: json!({
                         "status": "auto_approved",
@@ -207,47 +224,146 @@ impl<R: Repository> Runtime<R> {
         }
     }
 
-    fn execute_su(&mut self, outer: &Action, now: Instant) -> ActionResult {
+    fn parse_su(outer: &Action) -> Result<(SenderRef, SuInnerAction), ActionResult> {
         let Some(target_value) = outer.args.get("target") else {
-            return approval_failed(
+            return Err(approval_failed(
                 ErrorCode::InvalidArgument,
                 "ccb:su requires explicit target {room_id, sender_id}",
-            );
+            ));
         };
         let target: SenderRef = match serde_json::from_value(target_value.clone()) {
             Ok(target) => target,
             Err(error) => {
-                return approval_failed(
+                return Err(approval_failed(
                     ErrorCode::InvalidArgument,
                     format!("invalid ccb:su target: {error}"),
-                );
+                ));
             }
         };
+        if outer.sender == target {
+            return Err(approval_failed(
+                ErrorCode::InvalidArgument,
+                "ccb:su target must differ from requester",
+            ));
+        }
         let Some(inner_value) = outer.args.get("action") else {
-            return approval_failed(
+            return Err(approval_failed(
                 ErrorCode::InvalidArgument,
                 "ccb:su requires explicit inner action",
-            );
+            ));
         };
         let inner: SuInnerAction = match serde_json::from_value(inner_value.clone()) {
             Ok(inner) => inner,
             Err(error) => {
-                return approval_failed(
+                return Err(approval_failed(
                     ErrorCode::InvalidArgument,
                     format!("invalid ccb:su action: {error}"),
-                );
+                ));
             }
         };
         if inner.action_type.is_empty() {
-            return approval_failed(
+            return Err(approval_failed(
                 ErrorCode::InvalidArgument,
                 "ccb:su inner action_type must not be empty",
-            );
+            ));
         }
         if inner.action_type == CCB_SU {
-            return approval_failed(ErrorCode::InvalidArgument, "recursive ccb:su is forbidden");
+            return Err(approval_failed(
+                ErrorCode::InvalidArgument,
+                "recursive ccb:su is forbidden",
+            ));
         }
+        Ok((target, inner))
+    }
 
+    /// 外层 `ccb:su` 判定通过后，不直接执行内层动作；先建立 target 同意审批。
+    /// 这里只创建票据并立即返回 pending，不等待 target 回复。
+    fn begin_su_approval(
+        &mut self,
+        outer: &Action,
+        request: &PermissionRequest,
+        now: Instant,
+    ) -> ActionResult {
+        if let Err(result) = Self::parse_su(outer) {
+            return result;
+        }
+        let policy = match self.bus.permissions_mut().request_approval_policy(request) {
+            Ok(policy) => policy,
+            Err(error) => {
+                return approval_failed(
+                    ErrorCode::ApprovalRejected,
+                    format!("approval unavailable: {error}"),
+                );
+            }
+        };
+        match policy {
+            ApprovalPolicy::Reject => {
+                approval_failed(ErrorCode::ApprovalRejected, "approval rejected by policy")
+            }
+            ApprovalPolicy::Pending { approver } => {
+                let approval = match self.bus.approvals().borrow_mut().create_approval(
+                    request,
+                    outer,
+                    ApprovalStatus::Pending,
+                    approver,
+                    DEFAULT_APPROVAL_TTL_SECS,
+                    now,
+                ) {
+                    Ok(approval) => approval,
+                    Err(error) => return approval_failed(error.code(), error.message()),
+                };
+                ActionResult::Succeeded {
+                    value: json!({
+                        "status": "pending",
+                        "approval_id": approval.id,
+                        "ticket_id": approval.ticket_id,
+                        "approver": approval.approver,
+                        "ttl": approval.ttl,
+                        "snapshot": approval.snapshot,
+                    }),
+                }
+            }
+            ApprovalPolicy::AutoApprove => {
+                let approval = match self.bus.approvals().borrow_mut().create_approval(
+                    request,
+                    outer,
+                    ApprovalStatus::Approved,
+                    request.requester.clone(),
+                    DEFAULT_APPROVAL_TTL_SECS,
+                    now,
+                ) {
+                    Ok(approval) => approval,
+                    Err(error) => return approval_failed(error.code(), error.message()),
+                };
+                let inner = self.execute_authorized_tool(outer, now, true);
+                ActionResult::Succeeded {
+                    value: json!({
+                        "status": "auto_approved",
+                        "approval_id": approval.id,
+                        "ticket_id": approval.ticket_id,
+                        "result": action_result_json(&inner),
+                    }),
+                }
+            }
+        }
+    }
+
+    fn execute_su(
+        &mut self,
+        outer: &Action,
+        now: Instant,
+        approved_execution: bool,
+    ) -> ActionResult {
+        if !approved_execution {
+            return approval_failed(
+                ErrorCode::ApprovalRejected,
+                "ccb:su requires target approval before execution",
+            );
+        }
+        let (target, inner) = match Self::parse_su(outer) {
+            Ok(parsed) => parsed,
+            Err(result) => return result,
+        };
         let inner_action = Action {
             id: ActionId::new(format!("{}-su", outer.id.as_str())),
             action_type: inner.action_type,
@@ -260,10 +376,10 @@ impl<R: Repository> Runtime<R> {
             permission_chars: PermissionChars::default(),
             status: ActionStatus::Pending,
         };
-        if let Err(result) = self.bus.authorize(&inner_action) {
+        if let Err(result) = self.authorize_action(&inner_action) {
             return result;
         }
-        match self.execute_authorized_tool(&inner_action, now) {
+        match self.execute_authorized_tool(&inner_action, now, false) {
             ActionResult::Succeeded { value } => ActionResult::Succeeded {
                 value: json!({
                     "su": {
@@ -284,7 +400,7 @@ impl<R: Repository> Runtime<R> {
         let now = Instant::now();
         let mut approved = Vec::with_capacity(ready.len());
         for item in ready {
-            let result = self.execute_authorized_tool(&item.action, now);
+            let result = self.execute_authorized_tool(&item.action, now, true);
             approved.push(ApprovedExecution {
                 approval_id: item.approval_id,
                 ticket_id: item.ticket_id,
@@ -364,6 +480,126 @@ impl<R: Repository> Runtime<R> {
         let command = commands::ingest_with_commands(&mut self.bridge, engine, envelope)?;
         let approved = self.take_ready_executions();
         Ok(RuntimeCommandOutcome { command, approved })
+    }
+}
+
+fn explicit_merged_room_for_action(action: &Action) -> Option<MergedRoomId> {
+    match action.action_type.as_str() {
+        CCB_QUERY_MESSAGES | CCB_DISPATCH => action
+            .args
+            .get("merged_room_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(MergedRoomId::new),
+        CCB_SU => {
+            let inner = action.args.get("action")?;
+            if let Some(id) = inner
+                .get("args")
+                .and_then(|args| args.get("merged_room_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(MergedRoomId::new(id));
+            }
+            (inner.get("target_kind").and_then(Value::as_str) == Some("merged_room"))
+                .then(|| {
+                    inner
+                        .get("target_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(MergedRoomId::new)
+                })
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn collect_action_targets<R: Repository>(
+    repo: &R,
+    action: &Action,
+    targets: &mut BTreeSet<TargetRef>,
+) {
+    if action.action_type == CCB_SU {
+        if let Some(inner) = action.args.get("action") {
+            let kind = inner
+                .get("target_kind")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<TargetKind>(value).ok());
+            if let Some(kind) = kind {
+                match kind {
+                    TargetKind::MergedRoom => {
+                        if let Some(id) = inner
+                            .get("target_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        {
+                            targets.insert(TargetRef::merged_room(id));
+                        }
+                    }
+                    TargetKind::Room => {
+                        if let Some(room_id) = inner
+                            .get("target_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                        {
+                            for merged in repo.memberships_for_room(&RoomId::new(room_id)) {
+                                targets.insert(TargetRef::merged_room(merged.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            for merged in repo.memberships_for_room(&action.source_room_id) {
+                targets.insert(TargetRef::merged_room(merged.as_str()));
+            }
+        }
+        return;
+    }
+
+    if action.action_type == CCB_RETRY_DELIVERY
+        && let Some(room_id) = action.args.get("target_room_id").and_then(Value::as_str)
+    {
+        for merged in repo.memberships_for_room(&RoomId::new(room_id)) {
+            targets.insert(TargetRef::merged_room(merged.as_str()));
+        }
+        return;
+    }
+
+    if let Some(merged) = explicit_merged_room_for_action(action) {
+        targets.insert(TargetRef::merged_room(merged.as_str()));
+        return;
+    }
+
+    match action.target_kind {
+        TargetKind::MergedRoom => {
+            if !action.target_id.is_empty() {
+                targets.insert(TargetRef::merged_room(action.target_id.clone()));
+            }
+        }
+        TargetKind::Room => {
+            for merged in repo.memberships_for_room(&RoomId::new(action.target_id.clone())) {
+                targets.insert(TargetRef::merged_room(merged.as_str()));
+            }
+        }
+    }
+}
+
+fn permission_context<R: Repository>(repo: &R, action: &Action) -> PermissionContext {
+    let explicit = explicit_merged_room_for_action(action);
+    let actor_memberships = repo.memberships_for_room(&action.effective_sender.room_id);
+    let actor_merged_room_id = match &explicit {
+        Some(merged) if actor_memberships.contains(merged) => Some(merged.clone()),
+        _ if actor_memberships.len() == 1 => actor_memberships.iter().next().cloned(),
+        _ => None,
+    };
+    let mut targets = BTreeSet::new();
+    collect_action_targets(repo, action, &mut targets);
+    PermissionContext {
+        actor_merged_room_id,
+        targets: targets.into_iter().collect(),
     }
 }
 

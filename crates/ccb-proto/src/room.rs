@@ -81,8 +81,6 @@ impl SenderRef {
     }
 }
 
-/// sender 的权限配置事实。`is_system_admin` 是配置值（通常配给人类），
-/// 不是主体类型；AI 工具调用不因它获得豁免。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomMember {
@@ -90,9 +88,5 @@ pub struct RoomMember {
     #[serde(default)]
     pub roles: BTreeSet<String>,
     #[serde(default)]
-    pub scopes: BTreeMap<String, Value>,
-    #[serde(default)]
     pub permission_chars: PermissionChars,
-    #[serde(default)]
-    pub is_system_admin: bool,
 }

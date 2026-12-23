@@ -12,7 +12,7 @@ use crate::room::SenderRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PLUGIN_WIRE_VERSION: u32 = 1;
+pub const PLUGIN_WIRE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]

@@ -239,6 +239,9 @@ fn permission_request_has_sender_refs_and_no_subject_type() {
         args: json!({"text": "hi"}),
         class_a_f: ToolClass::A,
         permission_chars: PermissionChars::default(),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     };
     let v = serde_json::to_value(&req).unwrap();
     let obj = v.as_object().unwrap();
@@ -257,26 +260,29 @@ fn permission_request_has_sender_refs_and_no_subject_type() {
 }
 
 #[test]
-fn room_member_is_config_fact_and_defaults_non_admin() {
+fn room_member_proto_view_has_no_admin_or_freeform_scopes() {
     let member: RoomMember = serde_json::from_value(json!({
         "sender": {"room_id": "qq:1", "sender_id": "u1"}
     }))
     .unwrap();
-    assert!(!member.is_system_admin);
     assert!(member.roles.is_empty());
     assert!(member.permission_chars.is_empty());
 
     let admin: RoomMember = serde_json::from_value(json!({
         "sender": {"room_id": "qq:1", "sender_id": "owner"},
         "roles": ["admin"],
-        "scopes": {"merged:1": ["manage"]},
-        "permission_chars": ["m", "r"],
-        "is_system_admin": true
+        "permission_chars": ["m", "r"]
     }))
     .unwrap();
-    assert!(admin.is_system_admin);
     assert!(admin.permission_chars.contains("r"));
     let v = serde_json::to_value(&admin).unwrap();
+    assert!(v.get("is_system_admin").is_none());
+    assert!(v.get("scopes").is_none());
+    let rejected = serde_json::from_value::<RoomMember>(json!({
+        "sender": {"room_id": "qq:1", "sender_id": "owner"},
+        "is_system_admin": true
+    }));
+    assert!(rejected.is_err());
     for forbidden in ["kind", "type", "subject"] {
         assert!(v.get(forbidden).is_none());
     }
@@ -312,6 +318,9 @@ fn approval_binds_original_snapshot_and_ticket() {
         args: json!({"target": "userA", "action": "ccb:send", "args": {"text": "hi"}}),
         class_a_f: ToolClass::C,
         permission_chars: PermissionChars::from_iter(["w".to_string()]),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     };
     let snapshot = ApprovalSnapshot::from_request(&req);
     assert!(snapshot.matches(&req));
@@ -452,6 +461,9 @@ fn all_contract_types_round_trip() {
         args: action.args.clone(),
         class_a_f: ToolClass::A,
         permission_chars: action.permission_chars.clone(),
+        actor_merged_room_id: None,
+        targets: Vec::new(),
+        bootstrap_admin: false,
     };
     let approval = Approval {
         id: ApprovalId::new("apr-1"),

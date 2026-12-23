@@ -1,5 +1,5 @@
 use crate::action::Action;
-use crate::ids::{ActionId, ApprovalId, AuditEntryId, RequestId, RoomId, TicketId};
+use crate::ids::{ActionId, ApprovalId, AuditEntryId, MergedRoomId, RequestId, RoomId, TicketId};
 use crate::room::SenderRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +35,46 @@ impl FromIterator<String> for PermissionChars {
     }
 }
 
+/// 权限目标的资源类型。初始只定义核心类型，后续按需要扩展。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetRefKind {
+    Global,
+    MergedRoom,
+    Account,
+}
+
+/// 结构化权限目标；角色绑定与 PermissionRequest.targets 共用。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetRef {
+    pub kind: TargetRefKind,
+    pub id: String,
+}
+
+impl TargetRef {
+    pub fn global() -> Self {
+        Self {
+            kind: TargetRefKind::Global,
+            id: "global".into(),
+        }
+    }
+
+    pub fn merged_room(id: impl Into<String>) -> Self {
+        Self {
+            kind: TargetRefKind::MergedRoom,
+            id: id.into(),
+        }
+    }
+
+    pub fn account(id: impl Into<String>) -> Self {
+        Self {
+            kind: TargetRefKind::Account,
+            id: id.into(),
+        }
+    }
+}
+
 /// 判定插件 verdict 只有两个值；不存在 abstain / reject。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +106,12 @@ pub struct PermissionRequest {
     pub args: Value,
     pub class_a_f: ToolClass,
     pub permission_chars: PermissionChars,
+    #[serde(default)]
+    pub actor_merged_room_id: Option<MergedRoomId>,
+    #[serde(default)]
+    pub targets: Vec<TargetRef>,
+    #[serde(default)]
+    pub bootstrap_admin: bool,
 }
 
 /// 批准时绑定的原请求快照；执行时按它校验，不重问。
@@ -81,6 +127,12 @@ pub struct ApprovalSnapshot {
     pub args: Value,
     pub class_a_f: ToolClass,
     pub permission_chars: PermissionChars,
+    #[serde(default)]
+    pub actor_merged_room_id: Option<MergedRoomId>,
+    #[serde(default)]
+    pub targets: Vec<TargetRef>,
+    #[serde(default)]
+    pub bootstrap_admin: bool,
 }
 
 impl ApprovalSnapshot {
@@ -95,6 +147,9 @@ impl ApprovalSnapshot {
             args: request.args.clone(),
             class_a_f: request.class_a_f,
             permission_chars: request.permission_chars.clone(),
+            actor_merged_room_id: request.actor_merged_room_id.clone(),
+            targets: request.targets.clone(),
+            bootstrap_admin: request.bootstrap_admin,
         }
     }
 

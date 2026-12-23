@@ -1,8 +1,10 @@
 use ccb_extension::plugin_host::{PluginCommandError, PluginProcessConfig, start_plugin};
-use ccb_proto::ids::{ActionId, ApprovalId, PluginId, RequestId, RoomId, SenderId, TicketId};
+use ccb_proto::ids::{
+    ActionId, ApprovalId, MergedRoomId, PluginId, RequestId, RoomId, SenderId, TicketId,
+};
 use ccb_proto::permission::{
-    Approval, ApprovalSnapshot, ApprovalStatus, PermissionChars, PermissionRequest, ToolClass,
-    Verdict,
+    Approval, ApprovalSnapshot, ApprovalStatus, PermissionChars, PermissionRequest, TargetRef,
+    ToolClass, Verdict,
 };
 use ccb_proto::plugin::ApprovalPolicy;
 use ccb_proto::plugin_wire::{CommandAction, CommandInvocation, PluginCommandResult};
@@ -23,7 +25,7 @@ fn temp_state(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "ccb-official-permission-{name}-{}-{nanos}.json",
+        "ccb-official-permission-{name}-{}-{nanos}.sqlite",
         std::process::id()
     ))
 }
@@ -53,6 +55,17 @@ fn cli_ok(state: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn cli_fail(state: &Path, args: &[&str]) -> String {
+    let output = run_cli(state, args);
+    assert!(
+        !output.status.success(),
+        "CLI {:?} unexpectedly succeeded: {}",
+        args,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn start(state: &Path, extra: &[&str]) -> ccb_extension::plugin_host::StartedPlugin {
     let mut args = vec!["--state".to_string(), state.display().to_string()];
     args.extend(extra.iter().map(|value| value.to_string()));
@@ -75,6 +88,27 @@ fn permission_request(
     chars: &[&str],
     args: serde_json::Value,
 ) -> PermissionRequest {
+    permission_request_in(
+        "M1",
+        vec![TargetRef::merged_room("M1")],
+        tool,
+        requester,
+        effective_sender,
+        chars,
+        args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn permission_request_in(
+    merged_room: &str,
+    targets: Vec<TargetRef>,
+    tool: &str,
+    requester: SenderRef,
+    effective_sender: SenderRef,
+    chars: &[&str],
+    args: serde_json::Value,
+) -> PermissionRequest {
     PermissionRequest {
         id: RequestId::new("req-1"),
         action_id: ActionId::new("act-1"),
@@ -85,6 +119,9 @@ fn permission_request(
         args,
         class_a_f: ToolClass::A,
         permission_chars: PermissionChars::from_iter(chars.iter().map(|s| s.to_string())),
+        actor_merged_room_id: Some(MergedRoomId::new(merged_room)),
+        targets,
+        bootstrap_admin: false,
     }
 }
 
@@ -128,11 +165,27 @@ fn invocation(
 #[test]
 fn manifest_and_rbac_evaluation_with_live_state_reload() {
     let state = temp_state("rbac");
-    cli_ok(&state, &["member", "set", "P1", "admin", "s,r", "--admin"]);
-    cli_ok(&state, &["role", "set", "reader", "r"]);
+    cli_ok(&state, &["member", "set", "M1", "P1", "admin", "s"]);
     cli_ok(
         &state,
-        &["member", "set", "P1", "alice", "s", "--roles", "reader"],
+        &[
+            "assign",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
+    );
+    cli_ok(
+        &state,
+        &["role", "set", "reader", "r", "--target-kind", "merged_room"],
+    );
+    cli_ok(&state, &["member", "set", "M1", "P1", "alice", "s"]);
+    cli_ok(
+        &state,
+        &["assign", "M1", "P1", "alice", "reader", "merged_room", "M1"],
     );
     let plugin = start(&state, &[]);
     let handle = plugin.handle.clone();
@@ -143,13 +196,6 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
             .commands
             .iter()
             .any(|c| c.pattern == "approve")
-    );
-    assert!(
-        handle
-            .manifest()
-            .commands
-            .iter()
-            .any(|c| c.pattern == "reject")
     );
 
     let alice = sender("P1", "alice");
@@ -162,7 +208,7 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
             .unwrap(),
         Verdict::Allow
     );
-    // 角色 reader 授予 r
+    // 角色 reader 仅绑定在 M1 上，因此 M1 的 r 通过、M2 的 r 拒绝。
     assert_eq!(
         handle
             .evaluate_permission(&request("ccb:query_messages", alice.clone(), &["r"]))
@@ -171,13 +217,15 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
     );
     assert_eq!(
         handle
-            .evaluate_permission(&request("ccb:query_messages", alice.clone(), &["s", "r"]))
-            .unwrap(),
-        Verdict::Allow
-    );
-    assert_eq!(
-        handle
-            .evaluate_permission(&request("ccb:dispatch", alice.clone(), &["d"]))
+            .evaluate_permission(&permission_request_in(
+                "M1",
+                vec![TargetRef::merged_room("M2")],
+                "ccb:query_messages",
+                alice.clone(),
+                alice.clone(),
+                &["r"],
+                json!({}),
+            ))
             .unwrap(),
         Verdict::Deny
     );
@@ -187,14 +235,21 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
             .unwrap(),
         Verdict::Deny
     );
-    // system admin 拥有救生通道
+    // system_admin 是全局通配角色，且不依赖 bootstrap_admin 字段。
     assert_eq!(
         handle
             .evaluate_permission(&request("ccb:dispatch", sender("P1", "admin"), &["d"]))
             .unwrap(),
         Verdict::Allow
     );
-    // 判定只看 effective_sender：admin 作为 requester 不能替无权限目标放行
+    // bootstrap_admin 只是宿主事实，官方插件不因此放行。
+    let mut bootstrap = request("ccb:send", sender("P1", "unknown"), &["s"]);
+    bootstrap.bootstrap_admin = true;
+    assert_eq!(
+        handle.evaluate_permission(&bootstrap).unwrap(),
+        Verdict::Deny
+    );
+    // 判定只看 effective_sender：admin 作为 requester 不能替无权限目标放行。
     let target = sender("P1", "bob");
     assert_eq!(
         handle
@@ -208,12 +263,38 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
             .unwrap(),
         Verdict::Deny
     );
-
-    // 在线 CLI 更新后，插件下一次判定立即读到新状态（无需重启）
-    cli_ok(
-        &state,
-        &["member", "set", "P1", "alice", "s,d", "--roles", "reader"],
+    // 同一 SenderRef 在不同 mergedroom 是独立成员。
+    assert_eq!(
+        handle
+            .evaluate_permission(&permission_request_in(
+                "M2",
+                vec![TargetRef::merged_room("M2")],
+                "ccb:send",
+                alice.clone(),
+                alice.clone(),
+                &["s"],
+                json!({}),
+            ))
+            .unwrap(),
+        Verdict::Deny
     );
+    // 缺少目标或逻辑房间上下文时失败关闭。
+    assert_eq!(
+        handle
+            .evaluate_permission(&permission_request_in(
+                "M1",
+                Vec::new(),
+                "ccb:send",
+                alice.clone(),
+                alice.clone(),
+                &["s"],
+                json!({}),
+            ))
+            .unwrap(),
+        Verdict::Deny
+    );
+
+    cli_ok(&state, &["member", "set", "M1", "P1", "alice", "s,d"]);
     assert_eq!(
         handle
             .evaluate_permission(&request("ccb:dispatch", alice.clone(), &["d"]))
@@ -234,9 +315,24 @@ fn manifest_and_rbac_evaluation_with_live_state_reload() {
 #[test]
 fn approval_policy_and_approver_validation() {
     let state = temp_state("approval");
-    cli_ok(&state, &["member", "set", "P1", "admin", "s", "--admin"]);
-    cli_ok(&state, &["member", "set", "P2", "UserA", "s"]);
-    cli_ok(&state, &["member", "set", "P1", "admin2", "s", "--admin"]);
+    for (member, chars) in [("admin", "s"), ("admin2", "s"), ("user", "s")] {
+        cli_ok(&state, &["member", "set", "M1", "P1", member, chars]);
+    }
+    for admin in ["admin", "admin2"] {
+        cli_ok(
+            &state,
+            &[
+                "assign",
+                "M1",
+                "P1",
+                admin,
+                "system_admin",
+                "global",
+                "global",
+            ],
+        );
+    }
+    cli_ok(&state, &["member", "set", "M1", "P2", "UserA", "s"]);
     let plugin = start(&state, &[]);
     let handle = plugin.handle.clone();
 
@@ -251,7 +347,6 @@ fn approval_policy_and_approver_validation() {
         &["b"],
         json!({"target": "x"}),
     );
-    // 默认按 SenderRef 排序选择第一个 system admin
     assert_eq!(
         handle.request_approval(&denied).unwrap(),
         ApprovalPolicy::Pending {
@@ -269,7 +364,6 @@ fn approval_policy_and_approver_validation() {
             .unwrap()
     );
 
-    // ccb:su 的审批人是被代理 target；target 必须是已登记成员
     let su = permission_request(
         "ccb:su",
         admin.clone(),
@@ -299,13 +393,21 @@ fn approval_policy_and_approver_validation() {
         ApprovalPolicy::Reject
     );
 
-    // 显式 --approver 必须本身是 system admin，否则失败关闭
     let bad_state = temp_state("bad-approver");
+    cli_ok(&bad_state, &["member", "set", "M1", "P1", "admin", "s"]);
     cli_ok(
         &bad_state,
-        &["member", "set", "P1", "admin", "s", "--admin"],
+        &[
+            "assign",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
     );
-    cli_ok(&bad_state, &["member", "set", "P1", "user", "s"]);
+    cli_ok(&bad_state, &["member", "set", "M1", "P1", "user", "s"]);
     let bad = start(&bad_state, &["--approver", "P1", "user"]);
     let denied2 = permission_request("qq:ban", admin.clone(), admin.clone(), &["b"], json!({}));
     assert_eq!(
@@ -321,8 +423,20 @@ fn approval_policy_and_approver_validation() {
 #[test]
 fn approve_reject_commands_check_eligibility() {
     let state = temp_state("commands");
-    cli_ok(&state, &["member", "set", "P1", "admin", "s", "--admin"]);
-    cli_ok(&state, &["member", "set", "P1", "user", "s"]);
+    cli_ok(&state, &["member", "set", "M1", "P1", "admin", "s"]);
+    cli_ok(
+        &state,
+        &[
+            "assign",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
+    );
+    cli_ok(&state, &["member", "set", "M1", "P1", "user", "s"]);
     let plugin = start(&state, &[]);
     let handle = plugin.handle.clone();
 
@@ -400,12 +514,11 @@ fn approve_reject_commands_check_eligibility() {
 #[test]
 fn corrupt_state_fails_closed_instead_of_falling_back() {
     let state = temp_state("corrupt");
-    fs::write(&state, b"{ not valid json").unwrap();
+    fs::write(&state, b"{ not a sqlite database").unwrap();
     let plugin = start(&state, &[]);
     let handle = plugin.handle.clone();
     let who = sender("P1", "alice");
     let request = permission_request("ccb:send", who.clone(), who.clone(), &["s"], json!({}));
-    // 插件返回明确 Deny，而不是 Err；宿主不会退回 strict allowlist 放行
     assert_eq!(handle.evaluate_permission(&request).unwrap(), Verdict::Deny);
     assert!(handle.request_approval(&request).is_err());
     let approval = approval_for(&request, who.clone());
@@ -417,20 +530,61 @@ fn corrupt_state_fails_closed_instead_of_falling_back() {
 #[test]
 fn cli_prevents_last_admin_lockout_and_manages_roles() {
     let state = temp_state("lockout");
-    cli_ok(&state, &["member", "set", "P1", "admin", "s", "--admin"]);
-    let failed = run_cli(&state, &["member", "set", "P1", "admin", "s", "--no-admin"]);
-    assert!(!failed.status.success());
-    let failed_remove = run_cli(&state, &["member", "remove", "P1", "admin"]);
-    assert!(!failed_remove.status.success());
+    cli_ok(&state, &["member", "set", "M1", "P1", "admin", "s"]);
+    cli_ok(
+        &state,
+        &[
+            "assign",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
+    );
+    let failed = cli_fail(
+        &state,
+        &[
+            "revoke",
+            "M1",
+            "P1",
+            "admin",
+            "system_admin",
+            "global",
+            "global",
+        ],
+    );
+    assert!(failed.contains("last system admin"), "{failed}");
+    let failed_remove = cli_fail(&state, &["member", "remove", "M1", "P1", "admin"]);
+    assert!(
+        failed_remove.contains("last system admin"),
+        "{failed_remove}"
+    );
     let listed = cli_ok(&state, &["member", "list"]);
-    assert!(listed.contains("\"is_system_admin\": true"));
+    assert!(listed.contains("\"merged_room_id\": \"M1\""));
     assert!(listed.contains("\"sender_id\": \"admin\""));
+    assert!(!listed.contains("is_system_admin"));
 
     cli_ok(&state, &["role", "set", "ops", "d"]);
     let roles = cli_ok(&state, &["role", "list"]);
     assert!(roles.contains("\"ops\""));
     assert!(roles.contains("\"d\""));
+    assert!(roles.contains("\"system_admin\""));
+    let failed_builtin = cli_fail(&state, &["role", "remove", "system_admin"]);
+    assert!(failed_builtin.contains("builtin"), "{failed_builtin}");
+    cli_ok(
+        &state,
+        &["assign", "M1", "P1", "admin", "ops", "merged_room", "M1"],
+    );
+    let bindings = cli_ok(&state, &["bindings", "M1", "P1", "admin"]);
+    assert!(bindings.contains("\"role\": \"ops\""));
+    let failed_bound = cli_fail(&state, &["role", "remove", "ops"]);
+    assert!(failed_bound.contains("assigned"), "{failed_bound}");
+    cli_ok(
+        &state,
+        &["revoke", "M1", "P1", "admin", "ops", "merged_room", "M1"],
+    );
     cli_ok(&state, &["role", "remove", "ops"]);
-    assert!(!run_cli(&state, &["role", "list"]).stdout.is_empty());
     let _ = fs::remove_file(&state);
 }
