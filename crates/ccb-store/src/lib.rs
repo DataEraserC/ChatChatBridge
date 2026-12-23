@@ -931,7 +931,8 @@ impl Repository for SqliteStore {
     }
 
     fn delivery_by_native_id(&self, room_id: &RoomId, native_id: &str) -> Option<DeliveryKey> {
-        self.lock()
+        let conn = self.lock();
+        let primary = conn
             .query_row(
                 "SELECT message_id FROM deliveries
                  WHERE target_room_id = ?1 AND native_id = ?2
@@ -940,11 +941,38 @@ impl Repository for SqliteStore {
                 |row| row.get::<_, String>(0),
             )
             .optional()
-            .expect("delivery_by_native_id")
-            .map(|message_id| DeliveryKey {
+            .expect("delivery_by_native_id");
+        if let Some(message_id) = primary {
+            return Some(DeliveryKey {
                 message_id: MessageId::new(message_id),
                 target_room_id: room_id.clone(),
+            });
+        }
+        // 归属/附件等附加原生消息 ID 存在 JSON 的 additional_native_ids 中；
+        // 主索引未命中时在同一房间的投递记录里查找。
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id, data FROM deliveries
+                 WHERE target_room_id = ?1
+                 ORDER BY message_id, target_room_id",
+            )
+            .expect("prepare delivery_by_native_id fallback");
+        let rows = stmt
+            .query_map(params![room_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
+            .expect("query delivery_by_native_id fallback");
+        for row in rows {
+            let (message_id, data) = row.expect("read delivery_by_native_id fallback");
+            let delivery = parse_delivery(&data);
+            if delivery.native_ids().iter().any(|id| id == native_id) {
+                return Some(DeliveryKey {
+                    message_id: MessageId::new(message_id),
+                    target_room_id: room_id.clone(),
+                });
+            }
+        }
+        None
     }
 
     fn put_avatar_blob(&mut self, blob: AvatarBlob) -> bool {

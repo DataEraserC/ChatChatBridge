@@ -133,6 +133,7 @@ fn populate<R: Repository>(repo: &mut R) {
         target_room_id: RoomId::new("P2"),
         status: DeliveryStatus::Skipped,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: Some("mention_all_only".into()),
     });
@@ -141,6 +142,7 @@ fn populate<R: Repository>(repo: &mut R) {
         target_room_id: RoomId::new("P1"),
         status: DeliveryStatus::Sent,
         native_id: Some("out-1".into()),
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     });
@@ -149,6 +151,7 @@ fn populate<R: Repository>(repo: &mut R) {
         target_room_id: RoomId::new("P3"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     });
@@ -157,6 +160,7 @@ fn populate<R: Repository>(repo: &mut R) {
         target_room_id: RoomId::new("P2"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     });

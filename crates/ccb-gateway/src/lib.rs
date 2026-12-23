@@ -1269,20 +1269,26 @@ impl Gateway {
                                     }
                                 }
                             };
-                            match &outcome {
-                                DeliverOutcome::Sent { native_id } => {
-                                    self.processing_indicators[index].native_id =
-                                        Some(native_id.clone());
-                                    eprintln!(
-                                        "ccb-gateway: processing indicator sent for {indicator_message_id} room={room_id} ({native_id})"
-                                    );
+                            let sent_native_id = match &outcome {
+                                DeliverOutcome::Sent { native_id } => Some(native_id.clone()),
+                                DeliverOutcome::SentMany { native_ids }
+                                    if native_ids.len() == 1 =>
+                                {
+                                    native_ids.first().cloned()
                                 }
-                                other => {
-                                    eprintln!(
-                                        "ccb-gateway: adapter {adapter_id} ephemeral reply not sent: {other:?}"
-                                    );
-                                    self.processing_indicators.remove(index);
-                                }
+                                _ => None,
+                            };
+                            if let Some(native_id) = sent_native_id {
+                                self.processing_indicators[index].native_id =
+                                    Some(native_id.clone());
+                                eprintln!(
+                                    "ccb-gateway: processing indicator sent for {indicator_message_id} room={room_id} ({native_id})"
+                                );
+                            } else {
+                                eprintln!(
+                                    "ccb-gateway: adapter {adapter_id} ephemeral reply not sent: {outcome:?}"
+                                );
+                                self.processing_indicators.remove(index);
                             }
                             if let Err(error) = self
                                 .runtime
@@ -2529,11 +2535,11 @@ impl Gateway {
         room_id: RoomId,
         native_message_id: String,
     ) {
-        if self
-            .pending_recalls
-            .iter()
-            .any(|recall| recall.message_id == message_id && recall.room_id == room_id)
-        {
+        if self.pending_recalls.iter().any(|recall| {
+            recall.message_id == message_id
+                && recall.room_id == room_id
+                && recall.native_message_id == native_message_id
+        }) {
             return;
         }
         let Some(adapter_id) = self
@@ -2588,7 +2594,10 @@ impl Gateway {
     }
 
     /// 一条消息在某个 native room 被撤回后，级联撤回该消息在其他房间的副本。
-    /// 只对仍为 Sent 且已有 native_id、尚未标记删除且没有待处理 recall 的房间发起请求。
+    /// 只对仍为 Sent 且已有 native 消息 ID、尚未标记删除且没有待处理 recall 的房间发起请求。
+    /// 注意：入站消息的“来源房间原始消息”不属于投递副本；如果只是某个目标房间的转发副本
+    /// 被撤回，不会反向撤回来源房间的人类原始消息。来源房间自身被撤回时，仍会向下游所有副本传播。
+    /// 对于 CCB 生成的消息（origin 房间也是投递目标之一），所有房间都是投递副本，会一并同步。
     fn schedule_message_recalls(&mut self, message_id: &MessageId, kind: MessageRemovalKind) {
         let targets: Vec<(RoomId, String)> = {
             let repo = self.runtime.bridge().repository();
@@ -2600,34 +2609,20 @@ impl Gateway {
                 if &delivery.message_id != message_id || delivery.status != DeliveryStatus::Sent {
                     continue;
                 }
-                let Some(native_id) = delivery.native_id.clone() else {
-                    continue;
-                };
-                if message
-                    .removals
-                    .iter()
-                    .any(|removal| removal.room_id == delivery.target_room_id)
-                    || targets
-                        .iter()
-                        .any(|(room_id, _)| room_id == &delivery.target_room_id)
-                {
-                    continue;
-                }
-                targets.push((delivery.target_room_id, native_id));
-            }
-            if let Some(origin_native_id) = &message.native_message_id {
-                let origin_room_id = message.origin_room_id.clone();
-                if !message
-                    .removals
-                    .iter()
-                    .any(|removal| removal.room_id == origin_room_id)
-                    && !targets
-                        .iter()
-                        .any(|(room_id, _)| room_id == &origin_room_id)
-                {
-                    targets.push((origin_room_id, origin_native_id.clone()));
+                for native_id in delivery.native_ids() {
+                    if message.removals.iter().any(|removal| {
+                        removal.room_id == delivery.target_room_id
+                            && removal.native_message_id == native_id
+                    }) || targets.iter().any(|(room_id, existing)| {
+                        room_id == &delivery.target_room_id && existing == &native_id
+                    }) {
+                        continue;
+                    }
+                    targets.push((delivery.target_room_id.clone(), native_id));
                 }
             }
+            // 不把入站消息的来源房间原始消息加入目标：目标房间副本被撤回只同步其他投递副本，
+            // 来源房间只有在它自己上报撤回时才作为权威来源向下游传播。
             targets
         };
         for (room_id, native_message_id) in targets {

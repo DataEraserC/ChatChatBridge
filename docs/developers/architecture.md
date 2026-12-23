@@ -47,13 +47,13 @@ sequenceDiagram
     A->>B: session/prompt
     B->>G: MCP ccb:send
     G->>P: deliver(DeliverRequest)
-    P-->>G: Sent(native_id)
+    P-->>G: Sent(native_id) / SentMany(native_ids)
 ```
 
 1. 适配器将平台事件标准化为 `InboundEnvelope`（`room_id`、`sender_id`、`native_message_id`、`content`、可选 `reply_to_native_id` 与 `additional_reply_to_native_ids`、`origin_bridge_id`、`sender_profile`），通过 `ingest` 发给网关。
 2. 网关去重并保存消息与投影，返回 `Accepted` / `Duplicate` / `IgnoredEcho`（适配器回显桥自己的投递应得到 `IgnoredEcho`）。
 3. 网关按 MergedRoom 广播生成 outbox `DeliverRequest`，通过 `deliver` 发给目标适配器。
-4. 适配器渲染规范内容并返回 `DeliverOutcome`：`Sent { native_id }`、`Failed { error, retryable }`、`Unknown { error? }` 或 `Skipped { reason }`。
+4. 适配器渲染规范内容并返回 `DeliverOutcome`：`Sent { native_id }`、`SentMany { native_ids }`、`Failed { error, retryable }`、`Unknown { error? }` 或 `Skipped { reason }`。一次投递拆成归属/正文/附件等多条平台消息时用 `SentMany` 返回全部 ID，第一项为主消息 ID；`Delivery` 持久化主 ID 与 `additional_native_ids`，任一 ID 都能反查回 canonical 消息并参与撤回。
 5. 适配器可异步发送 `delivery_update` 纠正已回 `Sent` 的后台失败或跳过状态；网关校验目标房间归属后更新终态，不自动重试。
 6. 确认/重试语义：桥级 at-most-once；`unknown` 不自动重试，仅可通过内置工具 `ccb:retry_delivery`（参数 `message_id` + `target_room_id`）显式重新入队为 `pending`；`skipped` 是终态，对 `retry_delivery` 返回冲突。
 

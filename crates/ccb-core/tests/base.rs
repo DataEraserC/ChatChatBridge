@@ -3,7 +3,7 @@ use ccb_core::memory::MemoryRepository;
 use ccb_core::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
-use ccb_proto::message::{DeliveryStatus, MessageRemovalKind};
+use ccb_proto::message::{DeliveryKey, DeliveryStatus, MessageRemovalKind};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use ccb_proto::profile::{
     AvatarData, AvatarInput, AvatarRef, AvatarRepresentation, AvatarSet, SenderProfile,
@@ -576,6 +576,53 @@ fn sent_outcome_rejects_empty_or_blank_native_id() {
 }
 
 #[test]
+fn sent_many_tracks_primary_and_additional_native_ids() {
+    let mut bridge = bridge_with(&["P0", "P2"]);
+    bridge.register_merged_room(merged("M"));
+    for r in ["P0", "P2"] {
+        bridge
+            .link_room(MergedRoomId::new("M"), RoomId::new(r))
+            .unwrap();
+    }
+    let message_id = accepted_id(bridge.ingest(envelope("P0", "n1", "one")).unwrap());
+    let report = bridge
+        .flush_outbox(|_, _| {
+            Ok(DeliverOutcome::SentMany {
+                native_ids: vec!["body-1".into(), "attr-1".into(), "file-1".into()],
+            })
+        })
+        .unwrap();
+    assert_eq!(report.sent, 1);
+    let delivery = bridge
+        .repository()
+        .get_delivery(&DeliveryKey {
+            message_id: message_id.clone(),
+            target_room_id: RoomId::new("P2"),
+        })
+        .unwrap();
+    assert_eq!(delivery.native_id.as_deref(), Some("body-1"));
+    assert_eq!(
+        delivery.additional_native_ids,
+        vec!["attr-1".to_string(), "file-1".to_string()]
+    );
+    let room = RoomId::new("P2");
+    for native_id in ["body-1", "attr-1", "file-1"] {
+        assert_eq!(
+            bridge.repository().delivery_by_native_id(&room, native_id),
+            Some(delivery.key()),
+            "native id {native_id} should resolve to delivery"
+        );
+    }
+    // 任一附属原生消息被平台撤回，都能定位回同一条 canonical 消息。
+    assert_eq!(
+        bridge
+            .mark_message_removed(&room, "attr-1", MessageRemovalKind::Deleted)
+            .unwrap(),
+        Some(message_id)
+    );
+}
+
+#[test]
 fn sent_outcome_rejects_duplicate_native_id_within_target_room() {
     let mut bridge = bridge_with(&["P0", "P2"]);
     bridge.register_merged_room(merged("M"));
@@ -954,6 +1001,7 @@ fn delivery_dedup_key_holds_at_store_level() {
         target_room_id: RoomId::new("P2"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };

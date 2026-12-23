@@ -250,6 +250,7 @@ impl OneBotClient {
             }
         }
 
+        let mut file_ids = Vec::new();
         for file in &prepared {
             let mut params = upload_base.clone();
             if let Some(object) = params.as_object_mut() {
@@ -257,14 +258,29 @@ impl OneBotClient {
                 object.insert("name".into(), Value::String(file.name.clone()));
             }
             match self.call_outcome(upload_action, &params, timeout)? {
-                DeliverOutcome::Sent { .. } => {}
+                DeliverOutcome::Sent { native_id } => {
+                    if !native_id.trim().is_empty() {
+                        file_ids.push(native_id);
+                    }
+                }
+                DeliverOutcome::SentMany { native_ids } => {
+                    file_ids.extend(
+                        native_ids
+                            .into_iter()
+                            .filter(|native_id| !native_id.trim().is_empty()),
+                    );
+                }
                 other => return Ok(other),
             }
         }
 
-        Ok(DeliverOutcome::Sent {
-            native_id: body_id.unwrap_or(attribution_id),
-        })
+        let mut native_ids = Vec::new();
+        native_ids.push(body_id.unwrap_or_else(|| attribution_id.clone()));
+        if !native_ids.contains(&attribution_id) {
+            native_ids.push(attribution_id);
+        }
+        native_ids.extend(file_ids);
+        Ok(deliver_outcome_from_ids(native_ids))
     }
 
     /// 发送一条不落库的单消息临时回复（不附归属、不拆文件），用于“正在处理”提示。
@@ -417,6 +433,27 @@ fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<Prepare
         source: url.clone(),
         name,
     })
+}
+
+fn deliver_outcome_from_ids(native_ids: Vec<String>) -> DeliverOutcome {
+    let mut deduped = Vec::new();
+    for native_id in native_ids {
+        let trimmed = native_id.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    match deduped.len() {
+        0 => DeliverOutcome::Sent {
+            native_id: String::new(),
+        },
+        1 => DeliverOutcome::Sent {
+            native_id: deduped.remove(0),
+        },
+        _ => DeliverOutcome::SentMany {
+            native_ids: deduped,
+        },
+    }
 }
 
 fn sanitize_upload_name(name: &str) -> String {

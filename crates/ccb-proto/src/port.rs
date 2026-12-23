@@ -140,10 +140,23 @@ pub fn attribution_text(request: &DeliverRequest) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DeliverOutcome {
-    Sent { native_id: String },
-    Failed { error: String, retryable: bool },
-    Unknown { error: Option<String> },
-    Skipped { reason: String },
+    Sent {
+        native_id: String,
+    },
+    /// 一次投递拆成多条平台消息时返回全部 ID；第一项为主消息 ID。
+    SentMany {
+        native_ids: Vec<String>,
+    },
+    Failed {
+        error: String,
+        retryable: bool,
+    },
+    Unknown {
+        error: Option<String>,
+    },
+    Skipped {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

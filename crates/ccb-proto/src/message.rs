@@ -110,6 +110,10 @@ pub struct Delivery {
     pub target_room_id: RoomId,
     pub status: DeliveryStatus,
     pub native_id: Option<String>,
+    /// 同一 canonical 消息在该房间产生的其他平台原生消息 ID（归属、附件等）。
+    /// `native_id` 仍是主消息 ID，用于回复/引用定位；这里保存同一次投递的其余消息。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_native_ids: Vec<String>,
     pub error: Option<String>,
     #[serde(default)]
     pub skip_reason: Option<String>,
@@ -121,5 +125,25 @@ impl Delivery {
             message_id: self.message_id.clone(),
             target_room_id: self.target_room_id.clone(),
         }
+    }
+
+    /// 返回该投递在平台上的全部原生消息 ID（主消息在前，去重、忽略空白）。
+    pub fn native_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for id in self
+            .native_id
+            .iter()
+            .chain(self.additional_native_ids.iter())
+        {
+            if !id.trim().is_empty() && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    pub fn clear_native_ids(&mut self) {
+        self.native_id = None;
+        self.additional_native_ids.clear();
     }
 }

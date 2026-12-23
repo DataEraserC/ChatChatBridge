@@ -254,16 +254,16 @@ fn discord_process_posts_per_message_presentation() {
                     (0, WireResult::Ok { value }) => {
                         assert_eq!(
                             value,
-                            DeliverOutcome::Sent {
-                                native_id: "d-msg-1".into()
+                            DeliverOutcome::SentMany {
+                                native_ids: vec!["d-msg-1".into(), "d-attr-1".into()]
                             }
                         );
                     }
                     (1, WireResult::Ok { value }) => {
                         assert_eq!(
                             value,
-                            DeliverOutcome::Sent {
-                                native_id: "d-msg-2".into()
+                            DeliverOutcome::SentMany {
+                                native_ids: vec!["d-msg-2".into(), "d-attr-2".into()]
                             }
                         );
                     }
@@ -389,8 +389,8 @@ fn discord_process_uses_public_avatar_url_without_fetching_blob() {
     assert_eq!(fetches, 0);
     assert_eq!(
         outcome,
-        DeliverOutcome::Sent {
-            native_id: "d-pub".into()
+        DeliverOutcome::SentMany {
+            native_ids: vec!["d-pub".into(), "d-attr-pub".into()]
         }
     );
 
@@ -535,8 +535,8 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
             result: WireResult::Ok { value },
         } => assert_eq!(
             value,
-            DeliverOutcome::Sent {
-                native_id: "d-1".into()
+            DeliverOutcome::SentMany {
+                native_ids: vec!["d-1".into(), "d-attr-1".into()]
             }
         ),
         other => panic!("expected deliver result, got {other:?}"),
@@ -611,8 +611,8 @@ fn discord_process_reloads_rooms_and_webhooks_from_database() {
             result: WireResult::Ok { value },
         } => assert_eq!(
             value,
-            DeliverOutcome::Sent {
-                native_id: "d-2".into()
+            DeliverOutcome::SentMany {
+                native_ids: vec!["d-2".into(), "d-attr-2".into()]
             }
         ),
         other => panic!("expected deliver result, got {other:?}"),
@@ -758,8 +758,8 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
         assert_eq!(fetches, expected_fetches);
         assert_eq!(
             outcome,
-            DeliverOutcome::Sent {
-                native_id: native_id.into()
+            DeliverOutcome::SentMany {
+                native_ids: vec![native_id.into(), format!("a-{request_id}")]
             }
         );
     }
@@ -926,8 +926,8 @@ fn discord_process_downloads_images_and_uploads_multipart_attachments() {
     assert_eq!(fetches, 0);
     assert_eq!(
         outcome,
-        DeliverOutcome::Sent {
-            native_id: "d-img-1".into()
+        DeliverOutcome::SentMany {
+            native_ids: vec!["d-img-1".into(), "d-attr-img".into()]
         }
     );
     writeln!(
@@ -1040,8 +1040,8 @@ fn discord_process_uploads_local_file_with_text_in_one_message() {
     assert_eq!(fetches, 0);
     assert_eq!(
         outcome,
-        DeliverOutcome::Sent {
-            native_id: "d-file-1".into()
+        DeliverOutcome::SentMany {
+            native_ids: vec!["d-file-1".into(), "d-attr-file".into()]
         }
     );
     writeln!(
@@ -1147,8 +1147,8 @@ fn discord_process_falls_back_to_embed_when_image_download_fails() {
     assert_eq!(fetches, 0);
     assert_eq!(
         outcome,
-        DeliverOutcome::Sent {
-            native_id: "d-img-2".into()
+        DeliverOutcome::SentMany {
+            native_ids: vec!["d-img-2".into(), "d-attr-fallback".into()]
         }
     );
     writeln!(

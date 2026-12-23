@@ -95,6 +95,7 @@ fn deliver_request_carries_canonical_content_and_logical_source_only() {
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -161,6 +162,7 @@ fn delivery_dedup_key_is_message_id_and_target_room_only() {
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -193,6 +195,7 @@ fn delivery_skipped_reason_roundtrips_and_older_rows_load() {
         target_room_id: RoomId::new("qq:2"),
         status: DeliveryStatus::Skipped,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: Some("only @all is broadcast".into()),
     };
@@ -423,6 +426,7 @@ fn all_contract_types_round_trip() {
         target_room_id: RoomId::new("discord:1"),
         status: DeliveryStatus::Unknown,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: Some("ack lost".into()),
         skip_reason: None,
     };

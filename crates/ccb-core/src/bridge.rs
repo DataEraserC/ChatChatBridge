@@ -43,6 +43,52 @@ enum DeliveryEffect {
     Skipped,
 }
 
+fn apply_sent_native_ids<R: Repository>(
+    repo: &R,
+    delivery: &mut Delivery,
+    native_ids: Vec<String>,
+) {
+    let mut ids: Vec<String> = Vec::new();
+    let mut error: Option<String> = None;
+    if native_ids.is_empty() {
+        error = Some("adapter returned Sent with no native_id".to_string());
+    }
+    for raw in native_ids {
+        let native_id = raw.trim();
+        if native_id.is_empty() {
+            error = Some("adapter returned Sent with empty native_id".to_string());
+            break;
+        }
+        if ids.iter().any(|existing| existing == native_id) {
+            continue;
+        }
+        if let Some(existing) = repo
+            .delivery_by_native_id(&delivery.target_room_id, native_id)
+            .filter(|existing| existing != &delivery.key())
+        {
+            error = Some(format!(
+                "adapter returned duplicate native_id {native_id} in {} (already used by {})",
+                delivery.target_room_id, existing.message_id
+            ));
+            break;
+        }
+        ids.push(native_id.to_string());
+    }
+    if let Some(error) = error {
+        delivery.status = DeliveryStatus::Failed;
+        delivery.clear_native_ids();
+        delivery.error = Some(error);
+        delivery.skip_reason = None;
+    } else {
+        let mut ids = ids.into_iter();
+        delivery.native_id = ids.next();
+        delivery.additional_native_ids = ids.collect();
+        delivery.status = DeliveryStatus::Sent;
+        delivery.error = None;
+        delivery.skip_reason = None;
+    }
+}
+
 fn apply_delivery_outcome<R: Repository>(
     repo: &R,
     delivery: &mut Delivery,
@@ -50,34 +96,23 @@ fn apply_delivery_outcome<R: Repository>(
 ) -> DeliveryEffect {
     match outcome {
         DeliverOutcome::Sent { native_id } => {
-            let error = if native_id.trim().is_empty() {
-                Some("adapter returned Sent with empty native_id".to_string())
-            } else {
-                repo.delivery_by_native_id(&delivery.target_room_id, &native_id)
-                    .filter(|existing| existing != &delivery.key())
-                    .map(|existing| {
-                        format!(
-                            "adapter returned duplicate native_id {native_id} in {} (already used by {})",
-                            delivery.target_room_id, existing.message_id
-                        )
-                    })
-            };
-            if let Some(error) = error {
-                delivery.status = DeliveryStatus::Failed;
-                delivery.native_id = None;
-                delivery.error = Some(error);
-                delivery.skip_reason = None;
-                DeliveryEffect::Failed
-            } else {
-                delivery.status = DeliveryStatus::Sent;
-                delivery.native_id = Some(native_id);
-                delivery.error = None;
-                delivery.skip_reason = None;
+            apply_sent_native_ids(repo, delivery, vec![native_id]);
+            if delivery.status == DeliveryStatus::Sent {
                 DeliveryEffect::Sent
+            } else {
+                DeliveryEffect::Failed
+            }
+        }
+        DeliverOutcome::SentMany { native_ids } => {
+            apply_sent_native_ids(repo, delivery, native_ids);
+            if delivery.status == DeliveryStatus::Sent {
+                DeliveryEffect::Sent
+            } else {
+                DeliveryEffect::Failed
             }
         }
         DeliverOutcome::Failed { error, retryable } => {
-            delivery.native_id = None;
+            delivery.clear_native_ids();
             delivery.error = Some(error);
             delivery.skip_reason = None;
             if retryable {
@@ -90,14 +125,14 @@ fn apply_delivery_outcome<R: Repository>(
         }
         DeliverOutcome::Unknown { error } => {
             delivery.status = DeliveryStatus::Unknown;
-            delivery.native_id = None;
+            delivery.clear_native_ids();
             delivery.error = error;
             delivery.skip_reason = None;
             DeliveryEffect::Unknown
         }
         DeliverOutcome::Skipped { reason } => {
             delivery.status = DeliveryStatus::Skipped;
-            delivery.native_id = None;
+            delivery.clear_native_ids();
             delivery.error = None;
             delivery.skip_reason = Some(reason);
             DeliveryEffect::Skipped
@@ -856,6 +891,7 @@ impl<R: Repository> Bridge<R> {
                 target_room_id: target_room.id,
                 status: DeliveryStatus::Pending,
                 native_id: None,
+                additional_native_ids: Vec::new(),
                 error: None,
                 skip_reason: None,
             });
@@ -997,7 +1033,7 @@ impl<R: Repository> Bridge<R> {
             ));
         };
         delivery.status = DeliveryStatus::Sending;
-        delivery.native_id = None;
+        delivery.clear_native_ids();
         delivery.error = None;
         delivery.skip_reason = None;
         self.repo.put_delivery(delivery);
@@ -1156,7 +1192,7 @@ impl<R: Repository> Bridge<R> {
                     DeliveryEffect::Skipped => report.skipped += 1,
                 },
                 Err(port_error) => {
-                    delivery.native_id = None;
+                    delivery.clear_native_ids();
                     delivery.error = Some(port_error.message);
                     delivery.skip_reason = None;
                     if port_error.retryable {
@@ -1223,7 +1259,7 @@ impl<R: Repository> Bridge<R> {
             ));
         }
         delivery.status = DeliveryStatus::Pending;
-        delivery.native_id = None;
+        delivery.clear_native_ids();
         delivery.error = None;
         delivery.skip_reason = None;
         self.repo.put_delivery(delivery.clone());

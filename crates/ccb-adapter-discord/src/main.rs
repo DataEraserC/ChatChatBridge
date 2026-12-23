@@ -1704,8 +1704,9 @@ fn deliver(
         });
     }
     // 2) 正文消息独立承载文字与附件；Discord 支持文字+附件混发，合成一条请求。
+    // 返回 [主正文, 归属] 两条原生消息 ID，供撤回时一并处理。
     match post_webhook(agent, &url, &body, &prepared.attachments) {
-        Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+        Ok(id) => Ok(deliver_outcome_with_ids(vec![id, attribution_id])),
         Err(DeliverOutcome::Failed { error, .. }) if !rendered.card_fallback_text.is_empty() => {
             eprintln!(
                 "ccb-adapter-discord: card image delivery failed, falling back to text: {error}"
@@ -1723,11 +1724,32 @@ fn deliver(
                 &[],
             );
             match post_webhook(agent, &url, &fallback_body, &[]) {
-                Ok(id) => Ok(DeliverOutcome::Sent { native_id: id }),
+                Ok(id) => Ok(deliver_outcome_with_ids(vec![id, attribution_id])),
                 Err(fallback_outcome) => Ok(fallback_outcome),
             }
         }
         Err(outcome) => Ok(outcome),
+    }
+}
+
+fn deliver_outcome_with_ids(native_ids: Vec<String>) -> DeliverOutcome {
+    let mut deduped = Vec::new();
+    for native_id in native_ids {
+        let trimmed = native_id.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    match deduped.len() {
+        0 => DeliverOutcome::Sent {
+            native_id: String::new(),
+        },
+        1 => DeliverOutcome::Sent {
+            native_id: deduped.remove(0),
+        },
+        _ => DeliverOutcome::SentMany {
+            native_ids: deduped,
+        },
     }
 }
 

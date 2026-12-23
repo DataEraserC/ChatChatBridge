@@ -61,6 +61,7 @@ fn commit_new_message_persists_reply_relation_projection_and_deliveries_atomical
             target_room_id: target_room_id.clone(),
             status: DeliveryStatus::Pending,
             native_id: None,
+            additional_native_ids: Vec::new(),
             error: None,
             skip_reason: None,
         };
@@ -85,6 +86,7 @@ fn commit_new_message_persists_reply_relation_projection_and_deliveries_atomical
             target_room_id: RoomId::new("discord:channel/1"),
             status: DeliveryStatus::Pending,
             native_id: None,
+            additional_native_ids: Vec::new(),
             error: None,
             skip_reason: None,
         };
@@ -150,6 +152,7 @@ fn repository_roundtrip_survives_reopen() {
             target_room_id: RoomId::new("agent:doubao/room-1"),
             status: DeliveryStatus::Pending,
             native_id: None,
+            additional_native_ids: Vec::new(),
             error: None,
             skip_reason: None,
         };
@@ -251,6 +254,7 @@ fn repository_rejects_unknown_memberships_and_duplicates() {
         target_room_id: RoomId::new("qq:group/1"),
         status: DeliveryStatus::Pending,
         native_id: None,
+        additional_native_ids: Vec::new(),
         error: None,
         skip_reason: None,
     };
@@ -339,6 +343,7 @@ fn skipped_delivery_status_and_reason_survive_reopen() {
             target_room_id: RoomId::new("qq:group/2"),
             status: DeliveryStatus::Skipped,
             native_id: None,
+            additional_native_ids: Vec::new(),
             error: None,
             skip_reason: Some("room policy mention_all_only".into()),
         };
