@@ -78,6 +78,8 @@ fn populate<R: Repository>(repo: &mut R) {
         native_message_id: None,
         origin_room_snapshot_id: None,
         sender_snapshot_id: None,
+        ephemeral: false,
+        removals: Vec::new(),
     };
     repo.insert_message(m3).unwrap();
     assert_eq!(
@@ -96,6 +98,8 @@ fn populate<R: Repository>(repo: &mut R) {
         native_message_id: None,
         origin_room_snapshot_id: None,
         sender_snapshot_id: None,
+        ephemeral: false,
+        removals: Vec::new(),
     };
     repo.insert_message(m4).unwrap();
     assert_eq!(
@@ -115,6 +119,8 @@ fn populate<R: Repository>(repo: &mut R) {
         native_message_id: None,
         origin_room_snapshot_id: None,
         sender_snapshot_id: None,
+        ephemeral: false,
+        removals: Vec::new(),
     };
     repo.insert_message(m5).unwrap();
     assert_eq!(

@@ -31,6 +31,7 @@ pub trait Repository {
 
     fn message_by_native(&self, room_id: &RoomId, native_message_id: &str) -> Option<MessageId>;
     fn insert_message(&mut self, message: Message) -> Result<(), StoreError>;
+    fn update_message(&mut self, message: Message) -> Result<(), StoreError>;
     fn get_message(&self, id: &MessageId) -> Option<Message>;
 
     /// 原子写入一条新消息及其 MergedRoom 投影和初始投递记录。

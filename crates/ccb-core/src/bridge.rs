@@ -7,7 +7,9 @@ use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{
     AdapterId, MergedRoomId, MessageId, RoomId, RoomSnapshotId, SenderId, SenderSnapshotId,
 };
-use ccb_proto::message::{Delivery, DeliveryKey, DeliveryStatus, Message};
+use ccb_proto::message::{
+    Delivery, DeliveryKey, DeliveryStatus, Message, MessageRemoval, MessageRemovalKind,
+};
 use ccb_proto::port::{
     DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError, ReplyTarget,
 };
@@ -698,6 +700,8 @@ impl<R: Repository> Bridge<R> {
             native_message_id: Some(envelope.native_message_id),
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
+            ephemeral: false,
+            removals: Vec::new(),
         };
 
         let origin_memberships = self.repo.memberships_for_room(&room.id);
@@ -757,6 +761,8 @@ impl<R: Repository> Bridge<R> {
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
+            ephemeral: false,
+            removals: Vec::new(),
         };
 
         let origin_memberships = self.repo.memberships_for_room(&room.id);
@@ -827,6 +833,8 @@ impl<R: Repository> Bridge<R> {
             native_message_id: None,
             origin_room_snapshot_id: Some(room_snapshot.id),
             sender_snapshot_id: Some(sender_snapshot.id),
+            ephemeral: false,
+            removals: Vec::new(),
         })
     }
 
@@ -895,61 +903,105 @@ impl<R: Repository> Bridge<R> {
         Ok(message_id)
     }
 
-    /// 构造一条不落消息/投递表的临时广播（如“正在处理”），沿用回复类消息的
-    /// 广播域，投影到来源房间所在的所有 MergedRoom，并逐个房间生成投递请求，
-    /// 供适配器发送后由宿主按需撤回。
-    pub fn prepare_ephemeral_broadcast(
-        &self,
+    /// 发布一条可撤回的临时广播（如“正在处理”）：像普通回复一样落库、投影并
+    /// 生成投递记录，标记 `ephemeral`；返回按房间准备好的投递请求，由网关直接
+    /// 交给支持临时消息能力的适配器发送，完成后再回写撤回状态。
+    pub fn publish_ephemeral_broadcast(
+        &mut self,
         reply_to: &MessageId,
         command: &str,
-    ) -> Result<Vec<(AdapterId, DeliverRequest)>, CoreError> {
+    ) -> Result<(MessageId, Vec<(AdapterId, DeliveryKey, DeliverRequest)>), CoreError> {
         let referenced = self.repo.get_message(reply_to).ok_or_else(|| {
             CoreError::new(
                 ErrorCode::TargetNotFound,
                 format!("unknown message {reply_to}"),
             )
         })?;
+        let text = format!("正在处理 /{command}，请稍候…");
+        let content = json!({
+            "text": text,
+            "segments": [
+                {"type": "quote", "message_id": reply_to.as_str()},
+                {"type": "text", "text": text}
+            ]
+        });
+        let mut message =
+            self.build_generated_message(&referenced.origin_room_id, "content".into(), content)?;
+        message.ephemeral = true;
+        let message_id = message.id.clone();
         let origin_memberships = self.repo.memberships_for_room(&referenced.origin_room_id);
         let plan =
             plan_reply_broadcast(&referenced.origin_room_id, &origin_memberships, |merged| {
                 self.repo.rooms_in_merged_room(merged)
             });
-        let room_snapshot = referenced
-            .origin_room_snapshot_id
-            .as_ref()
-            .and_then(|id| self.repo.get_room_snapshot(id));
-        let text = format!("正在处理 /{command}，请稍候…");
+        let deliveries = self.build_deliveries(&message_id, plan.target_rooms)?;
+        let keys: Vec<DeliveryKey> = deliveries.iter().map(Delivery::key).collect();
+        self.repo
+            .commit_new_message(message, &plan.projection_merged_rooms, deliveries)
+            .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
         let mut prepared = Vec::new();
-        for target_room_id in plan.target_rooms {
-            let Some(room) = self.repo.get_room(&target_room_id) else {
-                continue;
-            };
-            let mut segments = Vec::new();
-            if let Some(quote) = self.quote_segment_for(&referenced, &room.id) {
-                segments.push(quote);
-            }
-            segments.push(json!({"type": "text", "text": text}));
-            let target_memberships = self.repo.memberships_for_room(&room.id);
-            let merged_room_ids: Vec<MergedRoomId> = origin_memberships
-                .intersection(&target_memberships)
-                .cloned()
-                .collect();
-            let request = DeliverRequest {
-                message_id: MessageId::new(format!("pending-{}", reply_to.as_str())),
-                target_room_id: room.id.clone(),
-                origin_room_id: referenced.origin_room_id.clone(),
-                speaker: "content".into(),
-                content: json!({"text": text, "segments": segments}),
-                origin_room_name: room_snapshot.as_ref().and_then(|s| s.name.clone()),
-                origin_room_avatar: None,
-                sender_name: Some("content".into()),
-                sender_avatar: None,
-                merged_room_ids,
-                reply_targets: Vec::new(),
-            };
-            prepared.push((room.adapter_id, request));
+        for key in keys {
+            let (adapter_id, request) = self.prepare_delivery_request(&key)?;
+            prepared.push((adapter_id, key, request));
         }
-        Ok(prepared)
+        Ok((message_id, prepared))
+    }
+
+    /// 标记某房间的原生消息已被删除/撤回，更新 canonical Message 的
+    /// `removals`（同一房间同一条原生消息幂等）。
+    pub fn mark_message_removed(
+        &mut self,
+        room_id: &RoomId,
+        native_message_id: &str,
+        kind: MessageRemovalKind,
+    ) -> Result<Option<MessageId>, CoreError> {
+        let message_id = self
+            .repo
+            .message_by_native(room_id, native_message_id)
+            .or_else(|| {
+                self.repo
+                    .delivery_by_native_id(room_id, native_message_id)
+                    .map(|key| key.message_id)
+            });
+        let Some(message_id) = message_id else {
+            return Ok(None);
+        };
+        let Some(mut message) = self.repo.get_message(&message_id) else {
+            return Ok(None);
+        };
+        let already_recorded = message.removals.iter().any(|removal| {
+            &removal.room_id == room_id && removal.native_message_id == native_message_id
+        });
+        if !already_recorded {
+            message.removals.push(MessageRemoval {
+                room_id: room_id.clone(),
+                native_message_id: native_message_id.to_string(),
+                kind,
+            });
+            self.repo
+                .update_message(message)
+                .map_err(|e| CoreError::new(ErrorCode::Conflict, e.to_string()))?;
+        }
+        Ok(Some(message_id))
+    }
+
+    /// 把一条 delivery 置为异步直发中，阻止 outbox 将其当作普通 Pending 重投。
+    pub fn set_delivery_sending(&mut self, key: &DeliveryKey) -> Result<(), CoreError> {
+        let Some(mut delivery) = self.repo.get_delivery(key) else {
+            return Err(CoreError::new(
+                ErrorCode::TargetNotFound,
+                format!(
+                    "unknown delivery {} -> {}",
+                    key.message_id, key.target_room_id
+                ),
+            ));
+        };
+        delivery.status = DeliveryStatus::Sending;
+        delivery.native_id = None;
+        delivery.error = None;
+        delivery.skip_reason = None;
+        self.repo.put_delivery(delivery);
+        Ok(())
     }
 
     pub fn prepare_delivery_request(

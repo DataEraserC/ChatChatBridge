@@ -89,6 +89,12 @@ pub enum AdapterToHost {
         target_room_id: RoomId,
         outcome: DeliverOutcome,
     },
+    /// 平台侧消息删除/撤回事件；由适配器按房间原生消息 ID 上报。
+    MessageRemoved {
+        room_id: RoomId,
+        native_message_id: String,
+        kind: crate::message::MessageRemovalKind,
+    },
     Reloaded {
         request_id: u64,
         result: WireResult<AdapterReloadOutcome>,

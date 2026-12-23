@@ -1,6 +1,7 @@
 //! OneBot 11 事件 → CCB 入站形状，以及 CCB 投递 → OneBot 消息段。
 
 use ccb_proto::ids::{RoomId, SenderId};
+use ccb_proto::message::MessageRemovalKind;
 use ccb_proto::port::{DeliverRequest, InboundEnvelope};
 use ccb_proto::profile::SenderProfile;
 use serde_json::{Value, json};
@@ -8,6 +9,50 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedMessage {
     pub envelope: InboundEnvelope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRemoval {
+    pub room_id: RoomId,
+    pub native_message_id: String,
+    pub kind: MessageRemovalKind,
+}
+
+/// 解析 OneBot 11 的群/私聊撤回通知。其他通知返回 `None`。
+pub fn parse_removal_event(event: &Value, account: &str) -> Result<Option<ParsedRemoval>, String> {
+    if event.get("post_type").and_then(Value::as_str) != Some("notice") {
+        return Ok(None);
+    }
+    let notice_type = event
+        .get("notice_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let target = match notice_type {
+        "group_recall" => {
+            let target = id_string(event.get("group_id"));
+            if target.is_empty() {
+                return Err("group_recall missing group_id".into());
+            }
+            format!("group/{target}")
+        }
+        "friend_recall" => {
+            let target = id_string(event.get("user_id"));
+            if target.is_empty() {
+                return Err("friend_recall missing user_id".into());
+            }
+            format!("private/{target}")
+        }
+        _ => return Ok(None),
+    };
+    let native_message_id = id_string(event.get("message_id"));
+    if native_message_id.is_empty() {
+        return Err(format!("{notice_type} missing message_id"));
+    }
+    Ok(Some(ParsedRemoval {
+        room_id: RoomId::new(format!("{account}:{target}")),
+        native_message_id,
+        kind: MessageRemovalKind::Recalled,
+    }))
 }
 
 /// 解析 OneBot 11 上报事件。非房间消息（心跳、自己消息、通知）返回 `None`。

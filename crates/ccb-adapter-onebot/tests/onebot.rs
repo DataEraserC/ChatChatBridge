@@ -1,7 +1,7 @@
 use ccb_adapter_onebot::client::{OneBotClient, parse_deliver_response};
 use ccb_adapter_onebot::event::{
     attribution_text, content_from_onebot, content_to_onebot, content_to_onebot_with_card_mode,
-    parse_event, send_action_for_room, upload_action_for_room,
+    parse_event, parse_removal_event, send_action_for_room, upload_action_for_room,
 };
 use ccb_adapter_onebot::relay::{FileRelay, spawn_server};
 use ccb_adapter_onebot::ws::{base64_encode, sha1};
@@ -191,6 +191,38 @@ fn fake_server(respond: impl Fn(&Value) -> Value + Send + 'static) -> FakeServer
         headers: header_rx,
         actions: action_rx,
     }
+}
+
+#[test]
+fn parse_group_and_private_recall_notices() {
+    let group = json!({
+        "post_type": "notice",
+        "notice_type": "group_recall",
+        "group_id": 12345,
+        "user_id": 42,
+        "operator_id": 42,
+        "message_id": 1001
+    });
+    let parsed = parse_removal_event(&group, "qq").unwrap().unwrap();
+    assert_eq!(parsed.room_id.as_str(), "qq:group/12345");
+    assert_eq!(parsed.native_message_id, "1001");
+    assert_eq!(
+        parsed.kind,
+        ccb_proto::message::MessageRemovalKind::Recalled
+    );
+
+    let private = json!({
+        "post_type": "notice",
+        "notice_type": "friend_recall",
+        "user_id": 42,
+        "message_id": "1002"
+    });
+    let parsed = parse_removal_event(&private, "qq").unwrap().unwrap();
+    assert_eq!(parsed.room_id.as_str(), "qq:private/42");
+    assert_eq!(parsed.native_message_id, "1002");
+
+    let heartbeat = json!({"post_type": "meta_event", "meta_event_type": "heartbeat"});
+    assert!(parse_removal_event(&heartbeat, "qq").unwrap().is_none());
 }
 
 #[test]

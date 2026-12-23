@@ -16,6 +16,7 @@ use ccb_proto::adapter_wire::{
 };
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{AdapterId, RoomId};
+use ccb_proto::message::MessageRemovalKind;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, PortError};
 use ccb_proto::profile::{AvatarData, AvatarInput, AvatarRepresentation, AvatarSet, SenderProfile};
 use ccb_proto::room::Room;
@@ -584,6 +585,35 @@ fn run() -> Result<(), String> {
                         )?;
                     }
                 }
+                Ok(GatewayEvent::MessageDelete(data)) => {
+                    if let Some((room_id, native_message_id)) = inbound
+                        .as_ref()
+                        .and_then(|state| state.removed_message(&data))
+                    {
+                        send(
+                            &mut writer,
+                            &AdapterToHost::MessageRemoved {
+                                room_id,
+                                native_message_id,
+                                kind: MessageRemovalKind::Deleted,
+                            },
+                        )?;
+                    }
+                }
+                Ok(GatewayEvent::MessageDeleteBulk(data)) => {
+                    if let Some(state) = inbound.as_ref() {
+                        for (room_id, native_message_id) in state.removed_messages_bulk(&data) {
+                            send(
+                                &mut writer,
+                                &AdapterToHost::MessageRemoved {
+                                    room_id,
+                                    native_message_id,
+                                    kind: MessageRemovalKind::Deleted,
+                                },
+                            )?;
+                        }
+                    }
+                }
                 Ok(GatewayEvent::Log(message)) => {
                     send(&mut writer, &AdapterToHost::Log { message })?;
                 }
@@ -717,6 +747,36 @@ impl Inbound {
         let avatar = self.fetch_avatar(&url);
         self.avatars.insert(key, avatar.clone());
         avatar
+    }
+
+    fn removed_message(&self, data: &Value) -> Option<(RoomId, String)> {
+        let channel_id = data.get("channel_id")?.as_str()?;
+        let native_message_id = data.get("id")?.as_str()?.trim();
+        if native_message_id.is_empty() {
+            return None;
+        }
+        let room_id = format!("discord:channel/{channel_id}");
+        self.rooms
+            .contains(&room_id)
+            .then(|| (RoomId::new(room_id), native_message_id.to_string()))
+    }
+
+    fn removed_messages_bulk(&self, data: &Value) -> Vec<(RoomId, String)> {
+        let Some(channel_id) = data.get("channel_id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let room_id = format!("discord:channel/{channel_id}");
+        if !self.rooms.contains(&room_id) {
+            return Vec::new();
+        }
+        let Some(ids) = data.get("ids").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| id.as_str().map(str::trim))
+            .filter(|id| !id.is_empty())
+            .map(|id| (RoomId::new(room_id.clone()), id.to_string()))
+            .collect()
     }
 
     fn message(&mut self, data: &Value) -> Option<InboundEnvelope> {
@@ -2439,6 +2499,23 @@ mod tests {
             json!({"type": "text", "text": "look"})
         );
         assert_eq!(envelope.content["segments"][1]["type"], "image");
+
+        let deleted = inbound
+            .removed_message(&json!({"id": "m1", "channel_id": "1"}))
+            .unwrap();
+        assert_eq!(deleted.0.as_str(), "discord:channel/1");
+        assert_eq!(deleted.1, "m1");
+        assert!(
+            inbound
+                .removed_message(&json!({"id": "m1", "channel_id": "2"}))
+                .is_none()
+        );
+        let bulk = inbound.removed_messages_bulk(&json!({
+            "channel_id": "1",
+            "ids": ["m1", "m2"]
+        }));
+        assert_eq!(bulk.len(), 2);
+        assert_eq!(bulk[1].1, "m2");
     }
 
     #[test]

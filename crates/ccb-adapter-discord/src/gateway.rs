@@ -16,6 +16,8 @@ const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 pub enum GatewayEvent {
     Message(Value),
+    MessageDelete(Value),
+    MessageDeleteBulk(Value),
     Log(String),
 }
 
@@ -158,6 +160,20 @@ async fn run_connection(
                 if event == "MESSAGE_CREATE"
                     && let Some(data) = payload.get("d")
                     && tx.send(GatewayEvent::Message(data.clone())).is_err()
+                {
+                    return Ok(());
+                }
+                if event == "MESSAGE_DELETE"
+                    && let Some(data) = payload.get("d")
+                    && tx.send(GatewayEvent::MessageDelete(data.clone())).is_err()
+                {
+                    return Ok(());
+                }
+                if event == "MESSAGE_DELETE_BULK"
+                    && let Some(data) = payload.get("d")
+                    && tx
+                        .send(GatewayEvent::MessageDeleteBulk(data.clone()))
+                        .is_err()
                 {
                     return Ok(());
                 }

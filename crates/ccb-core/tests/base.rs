@@ -3,7 +3,7 @@ use ccb_core::memory::MemoryRepository;
 use ccb_core::repository::Repository;
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::*;
-use ccb_proto::message::DeliveryStatus;
+use ccb_proto::message::{DeliveryStatus, MessageRemovalKind};
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, InboundEnvelope, IngestOutcome, PortError};
 use ccb_proto::profile::{
     AvatarData, AvatarInput, AvatarRef, AvatarRepresentation, AvatarSet, SenderProfile,
@@ -1706,11 +1706,18 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
         .unwrap();
     let deliveries_before = bridge.repository().all_deliveries().len();
 
-    let prepared = bridge.prepare_ephemeral_broadcast(&msg, "content").unwrap();
+    let (indicator_id, prepared) = bridge.publish_ephemeral_broadcast(&msg, "content").unwrap();
     assert_eq!(prepared.len(), 3);
+    let indicator = bridge.repository().get_message(&indicator_id).unwrap();
+    assert!(indicator.ephemeral);
+    assert_eq!(indicator.reply_to, Some(msg.clone()));
+    assert_eq!(
+        indicator.content["text"],
+        json!("正在处理 /content，请稍候…")
+    );
     let mut targets: Vec<(String, String, Vec<String>)> = prepared
         .iter()
-        .map(|(adapter, request)| {
+        .map(|(adapter, _, request)| {
             (
                 request.target_room_id.as_str().to_string(),
                 adapter.as_str().to_string(),
@@ -1743,7 +1750,7 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
             ),
         ]
     );
-    for (_, request) in &prepared {
+    for (_, _, request) in &prepared {
         assert_eq!(request.content["text"], json!("正在处理 /content，请稍候…"));
         let quote = request.content["segments"]
             .as_array()
@@ -1761,15 +1768,22 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
     }
     assert_eq!(
         bridge.repository().all_deliveries().len(),
-        deliveries_before
+        deliveries_before + 3
     );
 
     let solo = accepted_id(bridge.ingest(envelope("L", "native-l", "solo")).unwrap());
-    let prepared_solo = bridge
-        .prepare_ephemeral_broadcast(&solo, "content")
+    let (solo_indicator_id, prepared_solo) = bridge
+        .publish_ephemeral_broadcast(&solo, "content")
         .unwrap();
+    assert!(
+        bridge
+            .repository()
+            .get_message(&solo_indicator_id)
+            .unwrap()
+            .ephemeral
+    );
     assert_eq!(prepared_solo.len(), 1);
-    let (adapter, request) = &prepared_solo[0];
+    let (adapter, _, request) = &prepared_solo[0];
     assert_eq!(adapter.as_str(), "adapter-3");
     assert_eq!(request.target_room_id, RoomId::new("L"));
     assert!(request.merged_room_ids.is_empty());
@@ -1780,4 +1794,52 @@ fn ephemeral_broadcast_uses_reply_broadcast_domain_and_rewrites_quotes() {
         .find(|segment| segment["type"] == "quote")
         .unwrap();
     assert_eq!(quote["message_id"], json!("native-l"));
+}
+
+#[test]
+fn mark_message_removed_records_room_removal_and_delivery() {
+    let mut bridge = bridge_with(&["P1", "P2"]);
+    bridge.register_merged_room(merged("M1"));
+    bridge
+        .link_room(MergedRoomId::new("M1"), RoomId::new("P1"))
+        .unwrap();
+    bridge
+        .link_room(MergedRoomId::new("M1"), RoomId::new("P2"))
+        .unwrap();
+    let msg = accepted_id(bridge.ingest(envelope("P1", "native-p1", "hi")).unwrap());
+    bridge
+        .flush_outbox(|_, request| {
+            let native_id = match request.target_room_id.as_str() {
+                "P2" => "native-p2",
+                other => panic!("unexpected target {other}"),
+            };
+            Ok(DeliverOutcome::Sent {
+                native_id: native_id.into(),
+            })
+        })
+        .unwrap();
+
+    let marked = bridge
+        .mark_message_removed(&RoomId::new("P2"), "native-p2", MessageRemovalKind::Deleted)
+        .unwrap();
+    assert_eq!(marked, Some(msg.clone()));
+    let message = bridge.repository().get_message(&msg).unwrap();
+    assert_eq!(message.removals.len(), 1);
+    assert_eq!(message.removals[0].room_id, RoomId::new("P2"));
+    assert_eq!(message.removals[0].kind, MessageRemovalKind::Deleted);
+
+    bridge
+        .mark_message_removed(&RoomId::new("P2"), "native-p2", MessageRemovalKind::Deleted)
+        .unwrap();
+    bridge
+        .mark_message_removed(
+            &RoomId::new("P1"),
+            "native-p1",
+            MessageRemovalKind::Recalled,
+        )
+        .unwrap();
+    let message = bridge.repository().get_message(&msg).unwrap();
+    assert_eq!(message.removals.len(), 2);
+    assert_eq!(message.removals[1].room_id, RoomId::new("P1"));
+    assert_eq!(message.removals[1].kind, MessageRemovalKind::Recalled);
 }

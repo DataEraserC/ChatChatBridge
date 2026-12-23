@@ -825,6 +825,22 @@ impl Repository for SqliteStore {
         data.map(|text| serde_json::from_str(&text).expect("decode message"))
     }
 
+    fn update_message(&mut self, message: Message) -> Result<(), StoreError> {
+        let data = serde_json::to_string(&message)
+            .map_err(|error| StoreError(format!("encode message {}: {error}", message.id)))?;
+        let updated = self
+            .lock()
+            .execute(
+                "UPDATE messages SET data = ?1 WHERE id = ?2",
+                params![data, message.id.as_str()],
+            )
+            .map_err(|error| db_error("update message", error))?;
+        if updated == 0 {
+            return Err(StoreError(format!("unknown message id {}", message.id)));
+        }
+        Ok(())
+    }
+
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64 {
         let mut conn = self.lock();
         let tx = conn.transaction().expect("begin projection transaction");

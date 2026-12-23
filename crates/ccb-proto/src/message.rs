@@ -21,6 +21,27 @@ pub struct Message {
     pub origin_room_snapshot_id: Option<RoomSnapshotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_snapshot_id: Option<SenderSnapshotId>,
+    /// 由宿主生成的临时状态消息（如“正在处理”）；不是人类对话内容。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
+    /// 平台侧删除/撤回记录，按房间记录原生消息 ID 与类型。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<MessageRemoval>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRemovalKind {
+    Recalled,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRemoval {
+    pub room_id: RoomId,
+    pub native_message_id: String,
+    pub kind: MessageRemovalKind,
 }
 
 impl Message {
@@ -36,6 +57,8 @@ impl Message {
             native_message_id: None,
             origin_room_snapshot_id: None,
             sender_snapshot_id: None,
+            ephemeral: false,
+            removals: Vec::new(),
         }
     }
 
@@ -62,6 +85,8 @@ pub struct MessageProjection {
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     Pending,
+    /// 已交给适配器直接发送（如临时状态消息），不参与 outbox 重试。
+    Sending,
     Sent,
     Failed,
     /// 丢失确认（at-most-once 下的不确定态）。

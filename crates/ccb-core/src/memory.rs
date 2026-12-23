@@ -107,6 +107,14 @@ impl Repository for MemoryRepository {
         self.messages.get(id).cloned()
     }
 
+    fn update_message(&mut self, message: Message) -> Result<(), StoreError> {
+        if !self.messages.contains_key(&message.id) {
+            return Err(StoreError(format!("unknown message id {}", message.id)));
+        }
+        self.messages.insert(message.id.clone(), message);
+        Ok(())
+    }
+
     fn append_projection(&mut self, merged_room_id: MergedRoomId, message_id: MessageId) -> i64 {
         let seq = self
             .projection_seq

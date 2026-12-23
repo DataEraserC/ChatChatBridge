@@ -26,10 +26,12 @@ use ccb_extension::registry::ToolRegistry;
 use ccb_extension::runtime::Runtime;
 use ccb_extension::send::{CCB_DISPATCH, register_builtin_descriptors};
 use ccb_proto::action::{Action, ActionStatus, TargetKind};
-use ccb_proto::adapter_wire::{ADAPTER_WIRE_VERSION, AdapterToHost, SenderBinding, WireResult};
+use ccb_proto::adapter_wire::{
+    ADAPTER_WIRE_VERSION, AdapterToHost, RecallOutcome, SenderBinding, WireResult,
+};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::ids::{ActionId, AdapterId, MergedRoomId, MessageId, RoomId, SenderId};
-use ccb_proto::message::{DeliveryKey, DeliveryStatus};
+use ccb_proto::message::{DeliveryKey, DeliveryStatus, MessageRemovalKind};
 use ccb_proto::permission::Approval;
 use ccb_proto::plugin::{PluginCapability, PluginManifest};
 use ccb_proto::port::{DeliverOutcome, PortError};
@@ -224,13 +226,25 @@ struct InflightDelivery {
 }
 
 struct ProcessingIndicator {
+    /// 触发本次处理的用户指令消息 ID，用于匹配处理完成信号。
+    source_message_id: MessageId,
+    /// “正在处理”临时消息在 CCB 消息库中的 canonical ID。
     message_id: MessageId,
     adapter_id: String,
     request_id: u64,
     room_id: RoomId,
+    delivery_key: DeliveryKey,
     native_id: Option<String>,
     completed: bool,
     started_at: Instant,
+}
+
+struct PendingRecall {
+    adapter_id: String,
+    request_id: u64,
+    room_id: RoomId,
+    native_message_id: String,
+    indicator_message_id: MessageId,
 }
 
 pub struct Gateway {
@@ -252,6 +266,7 @@ pub struct Gateway {
     last_reload_error: Option<String>,
     inflight_deliveries: Vec<InflightDelivery>,
     processing_indicators: Vec<ProcessingIndicator>,
+    pending_recalls: Vec<PendingRecall>,
     processing_done: Arc<Mutex<HashSet<MessageId>>>,
 }
 
@@ -912,6 +927,7 @@ impl Gateway {
             last_reload_error: None,
             inflight_deliveries: Vec::new(),
             processing_indicators: Vec::new(),
+            pending_recalls: Vec::new(),
             processing_done: Arc::new(Mutex::new(HashSet::new())),
         })
     }
@@ -1234,32 +1250,48 @@ impl Gateway {
                             indicator.adapter_id == adapter_id && indicator.request_id == request_id
                         });
                         if let Some(index) = index {
-                            match result {
-                                WireResult::Ok {
-                                    value: DeliverOutcome::Sent { native_id },
-                                } => {
-                                    let message_id =
-                                        self.processing_indicators[index].message_id.clone();
-                                    self.processing_indicators[index].native_id =
-                                        Some(native_id.clone());
-                                    let room_id = self.processing_indicators[index].room_id.clone();
-                                    eprintln!(
-                                        "ccb-gateway: processing indicator sent for {message_id} room={room_id} ({native_id})"
-                                    );
-                                }
-                                WireResult::Ok { value } => {
-                                    eprintln!(
-                                        "ccb-gateway: adapter {adapter_id} ephemeral reply not sent: {value:?}"
-                                    );
-                                    self.processing_indicators.remove(index);
-                                }
+                            let indicator_message_id =
+                                self.processing_indicators[index].message_id.clone();
+                            let room_id = self.processing_indicators[index].room_id.clone();
+                            let delivery_key =
+                                self.processing_indicators[index].delivery_key.clone();
+                            let outcome = match result {
+                                WireResult::Ok { value } => value,
                                 WireResult::Err { error } => {
                                     eprintln!(
                                         "ccb-gateway: adapter {adapter_id} ephemeral reply failed: {:?} {}",
                                         error.code, error.message
                                     );
+                                    DeliverOutcome::Failed {
+                                        error: error.message,
+                                        retryable: false,
+                                    }
+                                }
+                            };
+                            match &outcome {
+                                DeliverOutcome::Sent { native_id } => {
+                                    self.processing_indicators[index].native_id =
+                                        Some(native_id.clone());
+                                    eprintln!(
+                                        "ccb-gateway: processing indicator sent for {indicator_message_id} room={room_id} ({native_id})"
+                                    );
+                                }
+                                other => {
+                                    eprintln!(
+                                        "ccb-gateway: adapter {adapter_id} ephemeral reply not sent: {other:?}"
+                                    );
                                     self.processing_indicators.remove(index);
                                 }
+                            }
+                            if let Err(error) = self
+                                .runtime
+                                .bridge_mut()
+                                .apply_delivery_update(delivery_key, outcome)
+                            {
+                                eprintln!(
+                                    "ccb-gateway: cannot update ephemeral delivery: {:?} {}",
+                                    error.code, error.message
+                                );
                             }
                         } else {
                             eprintln!(
@@ -1271,11 +1303,41 @@ impl Gateway {
                         request_id,
                         result,
                     }) => {
-                        if let WireResult::Err { error } = result {
+                        let index = self.pending_recalls.iter().position(|recall| {
+                            recall.adapter_id == adapter_id && recall.request_id == request_id
+                        });
+                        let Some(index) = index else {
                             eprintln!(
-                                "ccb-gateway: adapter {adapter_id} recall {request_id} failed: {:?} {}",
-                                error.code, error.message
+                                "ccb-gateway: adapter {adapter_id} sent unexpected recall result {request_id}"
                             );
+                            continue;
+                        };
+                        let recall = self.pending_recalls.remove(index);
+                        match result {
+                            WireResult::Ok {
+                                value: RecallOutcome::Recalled,
+                            } => match self.runtime.bridge_mut().mark_message_removed(
+                                &recall.room_id,
+                                &recall.native_message_id,
+                                MessageRemovalKind::Recalled,
+                            ) {
+                                Ok(_) => eprintln!(
+                                    "ccb-gateway: recalled processing indicator {} room={} ({})",
+                                    recall.indicator_message_id,
+                                    recall.room_id,
+                                    recall.native_message_id
+                                ),
+                                Err(error) => eprintln!(
+                                    "ccb-gateway: cannot mark recalled indicator {}: {:?} {}",
+                                    recall.indicator_message_id, error.code, error.message
+                                ),
+                            },
+                            WireResult::Err { error } => {
+                                eprintln!(
+                                    "ccb-gateway: adapter {adapter_id} recall {request_id} failed: {:?} {}",
+                                    error.code, error.message
+                                );
+                            }
                         }
                     }
                     AdapterEvent::Message(AdapterToHost::DeliveryUpdate {
@@ -1325,6 +1387,40 @@ impl Gateway {
                             }
                             Err(error) => eprintln!(
                                 "ccb-gateway: delivery update failed: {:?} {}",
+                                error.code, error.message
+                            ),
+                        }
+                    }
+                    AdapterEvent::Message(AdapterToHost::MessageRemoved {
+                        room_id,
+                        native_message_id,
+                        kind,
+                    }) => {
+                        let owned = self
+                            .runtime
+                            .bridge()
+                            .repository()
+                            .get_room(&room_id)
+                            .is_some_and(|room| room.adapter_id.as_str() == adapter_id.as_str());
+                        if !owned {
+                            eprintln!(
+                                "ccb-gateway: adapter {adapter_id} reported removal for room {room_id} it does not own"
+                            );
+                            continue;
+                        }
+                        match self.runtime.bridge_mut().mark_message_removed(
+                            &room_id,
+                            &native_message_id,
+                            kind,
+                        ) {
+                            Ok(Some(message_id)) => eprintln!(
+                                "ccb-gateway: marked message {message_id} room={room_id} native={native_message_id} as {kind:?}"
+                            ),
+                            Ok(None) => eprintln!(
+                                "ccb-gateway: removal event for unknown message room={room_id} native={native_message_id}"
+                            ),
+                            Err(error) => eprintln!(
+                                "ccb-gateway: cannot mark message removed: {:?} {}",
                                 error.code, error.message
                             ),
                         }
@@ -2260,46 +2356,87 @@ impl Gateway {
 
     fn start_processing_indicators(
         &mut self,
-        message_id: &MessageId,
+        source_message_id: &MessageId,
         command: &str,
     ) -> Result<(), String> {
-        let prepared = match self
+        let published = self
             .runtime
-            .bridge()
-            .prepare_ephemeral_broadcast(message_id, command)
-        {
-            Ok(prepared) => prepared,
-            Err(_) => return Ok(()),
+            .bridge_mut()
+            .publish_ephemeral_broadcast(source_message_id, command);
+        let (indicator_message_id, prepared) = match published {
+            Ok(published) => published,
+            Err(error) => {
+                eprintln!(
+                    "ccb-gateway: cannot persist processing indicator: {:?} {}",
+                    error.code, error.message
+                );
+                return Ok(());
+            }
         };
         let mut first_error = None;
-        for (adapter_id, request) in prepared {
+        for (adapter_id, delivery_key, request) in prepared {
             let adapter_key = adapter_id.as_str().to_string();
             let room_id = request.target_room_id.clone();
-            let request_id = {
-                let Some(slot) = self.external_adapters.get_mut(adapter_key.as_str()) else {
-                    continue;
-                };
-                let Some(adapter) = slot.adapter.as_mut() else {
-                    continue;
-                };
-                if !adapter.supports("ephemeral_reply") || !adapter.supports("recall") {
-                    continue;
-                }
-                match adapter.start_ephemeral_reply(request) {
-                    Ok(request_id) => request_id,
-                    Err(error) => {
-                        if first_error.is_none() {
-                            first_error = Some(error.message);
-                        }
-                        continue;
+            let supported = self
+                .external_adapters
+                .get(&adapter_key)
+                .and_then(|slot| slot.adapter.as_ref())
+                .is_some_and(|adapter| {
+                    adapter.supports("ephemeral_reply") && adapter.supports("recall")
+                });
+            if !supported {
+                let _ = self.runtime.bridge_mut().apply_delivery_update(
+                    delivery_key,
+                    DeliverOutcome::Skipped {
+                        reason: "adapter does not support ephemeral_reply/recall".into(),
+                    },
+                );
+                continue;
+            }
+            if let Err(error) = self
+                .runtime
+                .bridge_mut()
+                .set_delivery_sending(&delivery_key)
+            {
+                eprintln!(
+                    "ccb-gateway: cannot mark indicator delivery sending: {:?} {}",
+                    error.code, error.message
+                );
+                continue;
+            }
+            let start_result = self
+                .external_adapters
+                .get_mut(adapter_key.as_str())
+                .and_then(|slot| slot.adapter.as_mut())
+                .ok_or_else(|| "adapter is not running".to_string())
+                .and_then(|adapter| {
+                    adapter
+                        .start_ephemeral_reply(request)
+                        .map_err(|error| error.message)
+                });
+            let request_id = match start_result {
+                Ok(request_id) => request_id,
+                Err(error) => {
+                    let _ = self.runtime.bridge_mut().apply_delivery_update(
+                        delivery_key.clone(),
+                        DeliverOutcome::Failed {
+                            error: error.clone(),
+                            retryable: false,
+                        },
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(error);
                     }
+                    continue;
                 }
             };
             self.processing_indicators.push(ProcessingIndicator {
-                message_id: message_id.clone(),
+                source_message_id: source_message_id.clone(),
+                message_id: indicator_message_id.clone(),
                 adapter_id: adapter_key,
                 request_id,
                 room_id,
+                delivery_key,
                 native_id: None,
                 completed: false,
                 started_at: Instant::now(),
@@ -2312,13 +2449,15 @@ impl Gateway {
     }
 
     fn drive_processing_indicators(&mut self) {
+        const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+        const MAX_AGE: Duration = Duration::from_secs(30 * 60);
         let completed: HashSet<MessageId> = match self.processing_done.lock() {
             Ok(mut done) => done.drain().collect(),
             Err(_) => HashSet::new(),
         };
         if !completed.is_empty() {
             for indicator in &mut self.processing_indicators {
-                if completed.contains(&indicator.message_id) {
+                if completed.contains(&indicator.source_message_id) {
                     indicator.completed = true;
                 }
             }
@@ -2326,37 +2465,74 @@ impl Gateway {
         let now = Instant::now();
         let mut index = 0;
         while index < self.processing_indicators.len() {
-            let ready = {
+            let (ready, elapsed) = {
                 let indicator = &self.processing_indicators[index];
-                (indicator.completed && indicator.native_id.is_some())
-                    || now.duration_since(indicator.started_at) >= Duration::from_secs(120)
+                let elapsed = now.duration_since(indicator.started_at);
+                let ready = (indicator.completed
+                    && (indicator.native_id.is_some() || elapsed >= ACK_TIMEOUT))
+                    || (!indicator.completed && elapsed >= MAX_AGE);
+                (ready, elapsed)
             };
-            if ready {
-                let indicator = self.processing_indicators.remove(index);
-                if indicator.completed {
-                    if let Some(native_id) = indicator.native_id {
-                        if let Some(adapter) = self
-                            .external_adapters
-                            .get_mut(indicator.adapter_id.as_str())
-                            .and_then(|slot| slot.adapter.as_mut())
-                        {
-                            match adapter.start_recall(indicator.room_id.clone(), native_id.clone())
-                            {
-                                Ok(_) => eprintln!(
-                                    "ccb-gateway: recalling processing indicator for {} ({native_id})",
-                                    indicator.message_id
-                                ),
-                                Err(error) => eprintln!(
-                                    "ccb-gateway: cannot recall processing indicator for {}: {}",
-                                    indicator.message_id, error.message
-                                ),
-                            }
-                        }
-                    }
-                }
+            if !ready {
+                index += 1;
                 continue;
             }
-            index += 1;
+            let indicator = self.processing_indicators.remove(index);
+            if indicator.completed && indicator.native_id.is_none() && elapsed >= ACK_TIMEOUT {
+                eprintln!(
+                    "ccb-gateway: processing indicator send timed out for {} room={}",
+                    indicator.message_id, indicator.room_id
+                );
+                let _ = self.runtime.bridge_mut().apply_delivery_update(
+                    indicator.delivery_key,
+                    DeliverOutcome::Unknown {
+                        error: Some("ephemeral reply result timed out".into()),
+                    },
+                );
+                continue;
+            }
+            let Some(native_id) = indicator.native_id.clone() else {
+                eprintln!(
+                    "ccb-gateway: processing indicator expired without delivery for {} room={}",
+                    indicator.message_id, indicator.room_id
+                );
+                let _ = self.runtime.bridge_mut().apply_delivery_update(
+                    indicator.delivery_key,
+                    DeliverOutcome::Unknown {
+                        error: Some("processing indicator expired before delivery ack".into()),
+                    },
+                );
+                continue;
+            };
+            let recall_result = self
+                .external_adapters
+                .get_mut(indicator.adapter_id.as_str())
+                .and_then(|slot| slot.adapter.as_mut())
+                .ok_or_else(|| "adapter is not running".to_string())
+                .and_then(|adapter| {
+                    adapter
+                        .start_recall(indicator.room_id.clone(), native_id.clone())
+                        .map_err(|error| error.message)
+                });
+            match recall_result {
+                Ok(request_id) => {
+                    eprintln!(
+                        "ccb-gateway: recalling processing indicator {} room={} ({native_id})",
+                        indicator.message_id, indicator.room_id
+                    );
+                    self.pending_recalls.push(PendingRecall {
+                        adapter_id: indicator.adapter_id,
+                        request_id,
+                        room_id: indicator.room_id,
+                        native_message_id: native_id,
+                        indicator_message_id: indicator.message_id,
+                    });
+                }
+                Err(error) => eprintln!(
+                    "ccb-gateway: cannot recall processing indicator {} room={}: {error}",
+                    indicator.message_id, indicator.room_id
+                ),
+            }
         }
     }
 

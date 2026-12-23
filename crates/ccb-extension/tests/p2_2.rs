@@ -394,6 +394,8 @@ fn command_engine_registration_and_failure() {
         native_message_id: None,
         origin_room_snapshot_id: None,
         sender_snapshot_id: None,
+        ephemeral: false,
+        removals: Vec::new(),
     };
     match engine.execute(&message) {
         Some(ccb_extension::commands::CommandExecution::Failed { command, error }) => {

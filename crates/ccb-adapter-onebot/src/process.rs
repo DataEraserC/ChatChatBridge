@@ -3,7 +3,7 @@
 
 use crate::avatar::{AvatarCache, AvatarConfig, AvatarMode, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
-use crate::event::{ParsedMessage, parse_event, send_action_for_room};
+use crate::event::{ParsedMessage, parse_event, parse_removal_event, send_action_for_room};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
 use ccb_card_render::{CardRenderMode, render_mode_from_settings};
@@ -880,6 +880,36 @@ pub fn run(config: Config) -> Result<(), String> {
                 continue;
             }
             for event in events {
+                match parse_removal_event(&event, &connection.account) {
+                    Ok(Some(removal)) => {
+                        if connection
+                            .registered_rooms
+                            .contains(removal.room_id.as_str())
+                        {
+                            send(
+                                &mut writer,
+                                &AdapterToHost::MessageRemoved {
+                                    room_id: removal.room_id,
+                                    native_message_id: removal.native_message_id,
+                                    kind: removal.kind,
+                                },
+                            )
+                            .map_err(|error| format!("send removal: {error}"))?;
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        send(
+                            &mut writer,
+                            &AdapterToHost::Log {
+                                message: format!("bad onebot removal event: {error}"),
+                            },
+                        )
+                        .map_err(|error| format!("send log: {error}"))?;
+                        continue;
+                    }
+                }
                 match parse_event(&event, &connection.account) {
                     Ok(Some(parsed)) => {
                         if ingest_event_if_registered(
