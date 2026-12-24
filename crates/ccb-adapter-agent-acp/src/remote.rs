@@ -1,6 +1,7 @@
 //! MCP 子进程回连桥进程的本地 IPC 客户端（每请求一条 TCP 连接，一行 JSON）。
 
 use crate::mcp::McpBackend;
+use crate::media::AgentMediaStager;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -63,6 +64,7 @@ pub struct RemoteMcpBackend {
     pub room_id: String,
     pub sender_id: String,
     pub attachment_staging_dir: Option<PathBuf>,
+    media_stager: Option<AgentMediaStager>,
 }
 
 impl RemoteMcpBackend {
@@ -86,12 +88,17 @@ impl RemoteMcpBackend {
                     .filter(|value| !value.trim().is_empty())
                     .map(|value| PathBuf::from(value).join("attachments"))
             });
+        let media_stager = std::env::var("CCB_AGENT_MEDIA_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| AgentMediaStager::new(Some(PathBuf::from(value))));
         Ok(Self {
             endpoint,
             token,
             room_id,
             sender_id,
             attachment_staging_dir,
+            media_stager,
         })
     }
 }
@@ -128,7 +135,15 @@ impl McpBackend for RemoteMcpBackend {
             }),
         )?;
         match result.get("ok").and_then(Value::as_bool) {
-            Some(true) => Ok(result.get("value").cloned().unwrap_or(Value::Null)),
+            Some(true) => {
+                let mut value = result.get("value").cloned().unwrap_or(Value::Null);
+                if name == "ccb:query_messages"
+                    && let Some(stager) = self.media_stager.as_mut()
+                {
+                    stager.localize_query_result(&mut value);
+                }
+                Ok(value)
+            }
             Some(false) => {
                 let code = result
                     .get("code")

@@ -83,6 +83,147 @@ impl AgentMediaStager {
         out
     }
 
+    /// Agent 主动拉取历史消息时，把查询结果里的图片/文件 URL 替换为本地副本路径。
+    pub fn localize_query_result(&mut self, result: &mut Value) {
+        let Some(messages) = result.get_mut("messages").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for item in messages {
+            if let Some(content) = item
+                .get_mut("message")
+                .and_then(|message| message.get_mut("content"))
+            {
+                self.localize_content(content);
+            }
+        }
+    }
+
+    fn localize_content(&mut self, content: &mut Value) {
+        let Some(segments) = content.get_mut("segments").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for segment in segments {
+            self.localize_segment(segment);
+        }
+    }
+
+    fn localize_segment(&mut self, segment: &mut Value) {
+        let Some(object) = segment.as_object_mut() else {
+            return;
+        };
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match kind.as_deref() {
+            Some("image") => {
+                let Some(url) = object
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return;
+                };
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| filename_from_url(&url, "image"));
+                match self.stage_url(&url, &name, MAX_IMAGE_BYTES) {
+                    Some(path) => {
+                        object.remove("url");
+                        object.insert(
+                            "path".into(),
+                            Value::String(path.to_string_lossy().into_owned()),
+                        );
+                        object
+                            .entry("name".to_string())
+                            .or_insert_with(|| Value::String(name));
+                    }
+                    None => {
+                        object.remove("url");
+                        object.insert("unavailable".into(), Value::Bool(true));
+                    }
+                }
+            }
+            Some("file") => {
+                let url = object
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let local_path = object
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if url.is_none()
+                    && local_path
+                        .as_ref()
+                        .is_none_or(|path| self.is_local_media(path))
+                {
+                    return;
+                }
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| url.as_deref().map(|url| filename_from_url(url, "file")))
+                    .or_else(|| {
+                        local_path
+                            .as_deref()
+                            .and_then(|path| Path::new(path).file_name())
+                            .and_then(|name| name.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "file".into());
+                let staged = if let Some(url) = &url {
+                    self.stage_url(url, &name, MAX_FILE_BYTES)
+                } else if let Some(path) = &local_path {
+                    self.stage_local_path(path, &name)
+                } else {
+                    None
+                };
+                match staged {
+                    Some(path) => {
+                        object.remove("url");
+                        object.insert(
+                            "path".into(),
+                            Value::String(path.to_string_lossy().into_owned()),
+                        );
+                    }
+                    None => {
+                        object.remove("url");
+                        object.remove("path");
+                        object.insert("unavailable".into(), Value::Bool(true));
+                    }
+                }
+            }
+            Some("forward") => {
+                if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+                    for message in messages {
+                        if let Some(content) = message.get_mut("content") {
+                            self.localize_content(content);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_local_media(&self, path: &str) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let Ok(root) = fs::canonicalize(root) else {
+            return false;
+        };
+        fs::canonicalize(path).is_ok_and(|path| path.starts_with(root))
+    }
+
     fn render_image(&mut self, image: &ImageSegment) -> String {
         let name = image
             .name
@@ -376,6 +517,61 @@ mod tests {
         let image_path = Path::new(image_path);
         assert!(image_path.starts_with(fs::canonicalize(&root).unwrap()));
         assert_eq!(fs::read(image_path).unwrap(), b"\x89PNG\r\n\x1a\nfake-png");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn localizes_query_result_media_to_local_paths() {
+        let base = temp_dir("query");
+        let root = base.join("attachments");
+        let server = serve_once(b"local-media-bytes", "application/octet-stream");
+        let mut stager = AgentMediaStager::new(Some(root.clone()));
+        let mut result = json!({
+            "messages": [{
+                "seq": 1,
+                "message": {
+                    "id": "m1",
+                    "content": {
+                        "text": "",
+                        "segments": [
+                            {"type": "image", "url": format!("{server}/card.png"), "name": "card.png"},
+                            {"type": "file", "url": format!("{server}/video.mp4"), "name": "video.mp4"},
+                            {
+                                "type": "forward",
+                                "messages": [{
+                                    "sender_name": "豆包",
+                                    "content": {
+                                        "text": "",
+                                        "segments": [{
+                                            "type": "file",
+                                            "url": format!("{server}/meta.json"),
+                                            "name": "meta.json"
+                                        }]
+                                    }
+                                }]
+                            }
+                        ]
+                    }
+                }
+            }],
+            "has_more": false
+        });
+        stager.localize_query_result(&mut result);
+        let segments = result["messages"][0]["message"]["content"]["segments"]
+            .as_array()
+            .unwrap();
+        assert!(segments[0].get("url").is_none());
+        assert!(segments[0]["path"].as_str().unwrap().contains("card.png"));
+        assert_eq!(
+            fs::read(segments[0]["path"].as_str().unwrap()).unwrap(),
+            b"local-media-bytes"
+        );
+        assert!(segments[1].get("url").is_none());
+        assert!(segments[1]["path"].as_str().unwrap().contains("video.mp4"));
+        let nested = &segments[2]["messages"][0]["content"]["segments"][0];
+        assert!(nested.get("url").is_none());
+        assert!(nested["path"].as_str().unwrap().contains("meta.json"));
+        assert!(!result.to_string().contains(&server));
         let _ = fs::remove_dir_all(base);
     }
 

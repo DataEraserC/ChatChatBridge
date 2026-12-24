@@ -579,15 +579,15 @@ pub fn forward_to_onebot_nodes(
             .map(str::trim)
             .filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()))
             .unwrap_or(default_uin);
-        // QQ 私聊合并转发限制：一个 node 最多包含一个 file 段；群聊也按同样粒度拆分，
-        // 避免一个 node 里多个文件在不同客户端上只剩其中一项。
+        // QQ 合并转发限制：一个 node 只能承载一个媒体元素（私聊还限制 file 数量）；
+        // 因此图片、视频、meta 文件分别拆成独立的同发送者 node，避免客户端只显示其中一项。
         let mut chunks: Vec<Vec<Value>> = vec![Vec::new()];
-        let mut chunk_has_file = false;
+        let mut chunk_has_media = false;
         for segment in &message.content.segments {
-            let is_file = matches!(segment, ContentSegment::File(_));
-            if is_file && chunk_has_file {
+            let is_media = matches!(segment, ContentSegment::Image(_) | ContentSegment::File(_));
+            if is_media && chunk_has_media {
                 chunks.push(Vec::new());
-                chunk_has_file = false;
+                chunk_has_media = false;
             }
             let value = match segment {
                 ContentSegment::Text { .. }
@@ -609,8 +609,8 @@ pub fn forward_to_onebot_nodes(
                     "data": {"text": other.placeholder_text()}
                 }),
             };
-            if is_file {
-                chunk_has_file = true;
+            if is_media {
+                chunk_has_media = true;
             }
             if let Some(chunk) = chunks.last_mut() {
                 chunk.push(value);
@@ -790,15 +790,18 @@ mod tests {
             panic!("expected forward");
         };
         let nodes = forward_to_onebot_nodes(forward, "CCB", "10000");
-        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes.len(), 3);
         let first = nodes[0]["data"]["content"].as_array().unwrap();
-        assert_eq!(first.len(), 3);
+        assert_eq!(first.len(), 2);
         assert_eq!(first[1]["type"], "image");
-        assert_eq!(first[2]["data"]["name"], "video.mp4");
         let second = nodes[1]["data"]["content"].as_array().unwrap();
-        assert_eq!(second[0]["data"]["name"], "meta.json");
-        assert_eq!(second[1]["data"]["text"], "（尾注）");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["data"]["name"], "video.mp4");
+        let third = nodes[2]["data"]["content"].as_array().unwrap();
+        assert_eq!(third[0]["data"]["name"], "meta.json");
+        assert_eq!(third[1]["data"]["text"], "（尾注）");
         assert_eq!(nodes[0]["data"]["name"], nodes[1]["data"]["name"]);
+        assert_eq!(nodes[1]["data"]["name"], nodes[2]["data"]["name"]);
     }
 
     #[test]

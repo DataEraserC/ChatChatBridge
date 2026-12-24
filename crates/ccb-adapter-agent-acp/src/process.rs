@@ -437,6 +437,12 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     mcp_env.push(("CCB_MCP_TOKEN".into(), token));
     mcp_env.push(("CCB_AGENT_ROOM_ID".into(), config.room_id.clone()));
     mcp_env.push(("CCB_AGENT_SENDER_ID".into(), config.sender_id.clone()));
+    if let Some(cwd) = adapter_config.cwd.as_ref() {
+        mcp_env.push((
+            "CCB_AGENT_MEDIA_DIR".into(),
+            cwd.join(".ccb-attachments").to_string_lossy().into_owned(),
+        ));
+    }
     if let Ok(staging_dir) = std::env::var("CCB_ATTACHMENT_STAGING_DIR")
         && !staging_dir.trim().is_empty()
     {
