@@ -13,6 +13,11 @@ poll_interval_ms = 50
 flush_interval_ms = 1000
 database_path = "state/ccb.sqlite3"
 
+[media]
+# 共享附件缓存：所有官方适配器共用，同一 URL 并发请求只下载一次。
+retention_days = 3
+max_bytes = 3221225472
+
 [[rooms]]
 id = "qq:group/<group-id>"
 adapter_id = "qq"

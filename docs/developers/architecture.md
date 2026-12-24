@@ -1,4 +1,4 @@
-# 架构与消息模型
+| ACP Agent | — | prompt 正文由 ACP 适配器渲染；配置 `cwd` 时先把 `image`/`file`（含 `forward` 内层媒体）通过共享 `ccb-media` 缓存物化，再硬链接/复制到 `cwd/.ccb-attachments/`，prompt 只展示本地路径，避免超长签名 URL 占用 token 及 Agent 反复 curl；下载失败使用简短占位；未配置 `cwd` 时回退 `render_text` 的 URL 展示 |# 架构与消息模型
 
 ## 1. 进程与链路
 
@@ -116,3 +116,11 @@ sequenceDiagram
 - `strict` 要求审批人来自 `admins`，并可用 `strict.allowlist` 限定权限字符子集；admin rescue 与 `plugin` 插件判定都以 `effective_sender` 为主体。`plugin` 模式委托给声明 `permission` 能力的外部插件（官方实现 `ccb-plugin-official-permission`，使用 SQLite 按 mergedroom 成员 + 角色 + target 绑定做 RBAC），不可用时回落 `strict` 并使 pending 审批失效。`PermissionRequest` 携带宿主解析的 `actor_merged_room_id`、`targets` 与只读 `bootstrap_admin` 事实；`ccb:su` 在外层权限通过后仍强制创建 target 异步同意审批：`plugin` 模式由权限插件提供审批策略和 /approve、/reject；`wide`/`strict` 模式由核心使用目标同意策略并注册内置 /approve、/reject（仅 target 本人可操作）；批准动作进入待执行队列后由 live gateway 的 `ccb-approved-executor` 后台线程执行（fork Runtime 共享存储、权限插件、审批、dispatch 与原子 ID 状态），主循环不等待内层动作；无后台执行器的独立 Runtime 直接执行队列。
 - 工具目录统一在 `ccb_extension::registry`；Tool Registry 支持中立 `ccb:*`、中立高危 `ccb:su`、改良 `<adapter>:<verb>`、raw `<adapter>:raw`。内置工具包含 `ccb:send`、`ccb:query_messages`、`ccb:retry_delivery`、审批相关工具等。
 - `ccb:query_messages` 只读查询 MergedRoom 历史，权限字符 `r`；过滤为递归 AST（`and`/`or`/`not`/比较/`in`/`contains`），深度 ≤ 8、节点 ≤ 64、`in` 值 ≤ 32、`contains` 长度 ≤ 256；由核心编译为固定字段参数化 SQLite 查询，不接受原始 SQL/OData。游标 `before_seq`/`after_seq` 为 `seq` 开区间；`deliveries` 仅在 `include_deliveries=true` 时出现。`reply_to` 过滤字段匹配消息 `content.segments` 中任一 canonical `quote` 目标：`eq`/`in`/`contains` 为存在任一目标匹配，`ne` 为没有任何目标匹配；无引用消息逻辑值为空字符串（`eq ""` 命中无引用消息，`ne ""` 仅命中带引用的消息）；排序比较仅支持 `seq`。
+
+## 共享附件缓存（`ccb-media`）
+
+所有官方适配器共用同一份磁盘媒体缓存（由网关注入 `CCB_MEDIA_CACHE_DIR`、`CCB_MEDIA_RETENTION_SECS`、`CCB_MEDIA_MAX_BYTES`）：
+
+- `ccb-media` 是平台无关的可选库（与 `ccb-card-render` 同级），负责 URL → 本地文件物化、下载大小限制、临时文件原子 rename、跨进程 per-URL 文件锁合并并发请求，以及 3 天 / 3 GiB 的过期与容量清理；默认配置来自 `gateway.toml` 的 `[media]`。
+- 缓存键为 URL 的 SHA-256，文件不可变；命中时刷新最近使用时间。同一 URL 同时被多个适配器进程请求时只下载一次，其余等待者复用同一缓存文件。
+- OneBot 出站图片/文件和原生合并转发节点先查共享缓存，再经现有 `FileRelay` 提供给 OneBot；缓存/中继不可用时回退原始 URL。Discord 出站附件从共享缓存读取；ACP 的被动 prompt 与 `ccb:query_messages` 从共享缓存取文件后在工作区建立确定性的硬链接/副本，不再重复下载。

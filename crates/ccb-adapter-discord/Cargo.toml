@@ -8,6 +8,7 @@ license.workspace = true
 ccb-proto = { path = "../ccb-proto" }
 ccb-store = { path = "../ccb-store" }
 ccb-card-render = { path = "../ccb-card-render" }
+ccb-media = { path = "../ccb-media" }
 serde_json.workspace = true
 ureq = { version = "3.5", features = ["multipart"] }
 base64 = "0.22"

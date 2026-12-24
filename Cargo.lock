@@ -55,13 +55,13 @@ dependencies = [
 name = "ccb-adapter-agent-acp"
 version = "0.1.0"
 dependencies = [
+ "ccb-media",
  "ccb-proto",
  "ccb-store",
  "rusqlite",
  "serde",
  "serde_json",
  "toml",
- "ureq",
 ]
 
 [[package]]
@@ -70,6 +70,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ccb-card-render",
+ "ccb-media",
  "ccb-proto",
  "ccb-store",
  "futures-util",
@@ -94,6 +95,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ccb-card-render",
+ "ccb-media",
  "ccb-proto",
  "ccb-store",
  "rusqlite",
@@ -144,6 +146,14 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "ccb-media"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "ureq",
 ]
 
 [[package]]

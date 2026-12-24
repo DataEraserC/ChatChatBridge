@@ -82,6 +82,8 @@ pub struct GatewayConfig {
     pub flush_interval_ms: u64,
     #[serde(default = "default_database_path")]
     pub database_path: String,
+    #[serde(default)]
+    pub media: MediaConfig,
 }
 
 fn default_bridge_id() -> String {
@@ -90,6 +92,32 @@ fn default_bridge_id() -> String {
 
 fn default_database_path() -> String {
     "state/ccb.sqlite3".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaConfig {
+    #[serde(default = "default_media_retention_days")]
+    pub retention_days: u64,
+    #[serde(default = "default_media_max_bytes")]
+    pub max_bytes: u64,
+}
+
+fn default_media_retention_days() -> u64 {
+    3
+}
+
+fn default_media_max_bytes() -> u64 {
+    3 * 1024 * 1024 * 1024
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: default_media_retention_days(),
+            max_bytes: default_media_max_bytes(),
+        }
+    }
 }
 
 fn default_poll_ms() -> u64 {
@@ -115,6 +143,7 @@ impl Default for GatewayConfig {
             poll_interval_ms: default_poll_ms(),
             flush_interval_ms: default_flush_ms(),
             database_path: default_database_path(),
+            media: MediaConfig::default(),
         }
     }
 }
@@ -476,6 +505,12 @@ fn resolve_runtime_configs(
 }
 
 fn validate_adapter_config(config: &GatewayConfig) -> Result<(), String> {
+    if config.media.retention_days == 0 {
+        return Err("media.retention_days must be greater than 0".into());
+    }
+    if config.media.max_bytes == 0 {
+        return Err("media.max_bytes must be greater than 0".into());
+    }
     let mut connections = BTreeMap::new();
     for connection in &config.adapter_connections {
         if connection.id.trim().is_empty() || connection.adapter_id.trim().is_empty() {
@@ -544,19 +579,30 @@ fn adapter_env(
     database_path: &str,
     adapter_id: &str,
     uses_db_config: bool,
+    media: &MediaConfig,
 ) -> Vec<(String, String)> {
+    let state_dir = std::path::Path::new(database_path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let mut env = vec![
         ("CCB_GATEWAY_MCP_ENDPOINT".into(), mcp_endpoint.to_string()),
         ("CCB_GATEWAY_MCP_TOKEN".into(), mcp_token.to_string()),
         (
             "CCB_ATTACHMENT_STAGING_DIR".into(),
-            std::path::Path::new(database_path)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("attachments")
-                .to_string_lossy()
-                .into_owned(),
+            state_dir.join("attachments").to_string_lossy().into_owned(),
         ),
+        (
+            "CCB_MEDIA_CACHE_DIR".into(),
+            state_dir.join("media-cache").to_string_lossy().into_owned(),
+        ),
+        (
+            "CCB_MEDIA_RETENTION_SECS".into(),
+            media
+                .retention_days
+                .saturating_mul(24 * 60 * 60)
+                .to_string(),
+        ),
+        ("CCB_MEDIA_MAX_BYTES".into(), media.max_bytes.to_string()),
     ];
     if uses_db_config {
         env.push(("CCB_ADAPTER_CONFIG_DB".into(), database_path.to_string()));
@@ -682,6 +728,7 @@ impl Gateway {
                 &config.database_path,
                 &adapter_config.adapter_id,
                 uses_db_config,
+                &config.media,
             );
             let mut started = ExternalAdapter::start(
                 adapter_config,
@@ -1496,6 +1543,7 @@ impl Gateway {
             &self.database_path,
             &config.adapter_id,
             uses_db_config,
+            &self.config.media,
         );
         ExternalAdapter::start(config, &env, startup_timeout, deliver_timeout)
     }
@@ -1628,6 +1676,7 @@ impl Gateway {
         permission: PermissionConfig,
     ) -> Result<(), String> {
         validate_adapter_config(&config)?;
+        self.config.media = config.media.clone();
         let mut desired_adapters: BTreeMap<String, AdapterProcessConfig> = BTreeMap::new();
         for adapter in &config.adapters {
             if adapter.adapter_id.trim().is_empty() {
@@ -2886,6 +2935,40 @@ fn generate_token() -> String {
 mod tests {
     use super::*;
     use ccb_extension::send::CCB_SEND;
+
+    #[test]
+    fn media_config_defaults_to_three_days_and_three_gib_and_validates() {
+        let defaults = GatewayConfig::default();
+        assert_eq!(defaults.media.retention_days, 3);
+        assert_eq!(defaults.media.max_bytes, 3 * 1024 * 1024 * 1024);
+        let mut invalid = GatewayConfig::default();
+        invalid.media.retention_days = 0;
+        assert!(validate_adapter_config(&invalid).is_err());
+        let mut invalid = GatewayConfig::default();
+        invalid.media.max_bytes = 0;
+        assert!(validate_adapter_config(&invalid).is_err());
+        let env = adapter_env(
+            "http://mcp",
+            "token",
+            "/tmp/state/ccb.sqlite3",
+            "qq",
+            false,
+            &defaults.media,
+        );
+        let map: BTreeMap<_, _> = env.into_iter().collect();
+        assert_eq!(
+            map.get("CCB_MEDIA_CACHE_DIR").map(String::as_str),
+            Some("/tmp/state/media-cache")
+        );
+        assert_eq!(
+            map.get("CCB_MEDIA_RETENTION_SECS").map(String::as_str),
+            Some("259200")
+        );
+        assert_eq!(
+            map.get("CCB_MEDIA_MAX_BYTES").map(String::as_str),
+            Some("3221225472")
+        );
+    }
 
     #[test]
     fn config_parses_rooms_and_external_adapters() {

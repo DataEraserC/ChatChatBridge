@@ -474,6 +474,7 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
             },
             Duration::from_secs(2),
             None,
+            None,
             ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
@@ -541,6 +542,7 @@ fn deliver_quote_sends_attribution_then_quoted_body_message() {
                 reply_targets: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
             None,
             ccb_card_render::CardRenderMode::Text,
         )
@@ -616,6 +618,7 @@ fn deliver_sends_text_body_and_file_upload_as_separate_actions() {
                 reply_targets: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
             None,
             ccb_card_render::CardRenderMode::Text,
         )
@@ -709,6 +712,7 @@ fn deliver_file_path_with_relay_uploads_accessible_http_url() {
             },
             Duration::from_secs(2),
             Some(relay.as_ref()),
+            None,
             ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
@@ -772,6 +776,7 @@ fn deliver_file_only_sends_attribution_and_upload() {
             },
             Duration::from_secs(2),
             None,
+            None,
             ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
@@ -829,6 +834,7 @@ fn deliver_private_downgrades_at_to_text() {
                 reply_targets: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
             None,
             ccb_card_render::CardRenderMode::Text,
         )
@@ -907,6 +913,7 @@ fn deliver_forward_falls_back_to_text_when_native_forward_fails() {
                 reply_targets: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
             None,
             ccb_card_render::CardRenderMode::Text,
         )
@@ -997,6 +1004,7 @@ fn deliver_pure_forward_uses_native_group_forward() {
             },
             Duration::from_secs(2),
             None,
+            None,
             ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
@@ -1062,6 +1070,7 @@ fn deliver_missing_file_fails_without_sending_anything() {
             },
             Duration::from_secs(2),
             None,
+            None,
             ccb_card_render::CardRenderMode::Text,
         )
         .unwrap();
@@ -1102,6 +1111,7 @@ fn pushed_event_is_queued_and_readable() {
                 reply_targets: Vec::new(),
             },
             Duration::from_secs(2),
+            None,
             None,
             ccb_card_render::CardRenderMode::Text,
         )
@@ -1263,4 +1273,89 @@ fn card_segment_renders_text_or_image_and_falls_back_to_text() {
             .unwrap()
             .contains("权限管理帮助")
     );
+}
+
+#[test]
+fn deliver_url_media_uses_shared_cache_and_relays_once() {
+    use ccb_media::{MediaCache, MediaConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let media_counter = Arc::clone(&counter);
+    let media_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let media_addr = media_listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in media_listener.incoming().take(8) {
+            let Ok(mut stream) = stream else { break };
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            media_counter.fetch_add(1, Ordering::SeqCst);
+            let body = b"\x89PNG\r\n\x1a\nimage-bytes";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let media_url = format!("http://{media_addr}/card.png?sig=1");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!(
+        "ccb-onebot-media-it-{}-{nanos}",
+        std::process::id()
+    ));
+    let cache = MediaCache::new(MediaConfig::new(
+        temp.join("cache"),
+        Duration::from_secs(3600),
+        1024 * 1024,
+    ));
+    let relay = FileRelay::new(temp.join("relay"), "http://relay.test", 1024 * 1024);
+
+    let id = std::sync::atomic::AtomicI64::new(9300);
+    let server = fake_server(move |action| {
+        assert_eq!(action["action"], "send_group_msg");
+        json!({"status": "ok", "retcode": 0, "data": {"message_id": id.fetch_add(1, Ordering::Relaxed)}})
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    for n in 0..2 {
+        let outcome = client
+            .deliver(
+                DeliverRequest {
+                    message_id: MessageId::new(format!("m-media-{n}")),
+                    target_room_id: RoomId::new("qq:group/123"),
+                    origin_room_id: RoomId::new("qq:group/1"),
+                    speaker: "u1".into(),
+                    content: json!({
+                        "text": "",
+                        "segments": [{"type": "image", "url": media_url, "name": "card.png"}]
+                    }),
+                    origin_room_name: None,
+                    content_sources: Vec::new(),
+                    origin_room_avatar: None,
+                    sender_name: None,
+                    sender_avatar: None,
+                    merged_room_ids: Vec::new(),
+                    reply_targets: Vec::new(),
+                },
+                Duration::from_secs(2),
+                Some(&relay),
+                Some(&cache),
+                ccb_card_render::CardRenderMode::Text,
+            )
+            .unwrap();
+        assert!(matches!(outcome, DeliverOutcome::Sent { .. }));
+        let _attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+        let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+        let file = body["params"]["message"][0]["data"]["file"]
+            .as_str()
+            .unwrap();
+        assert!(file.starts_with("http://relay.test/f/"), "{file}");
+        assert!(!file.contains(&media_url), "{file}");
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(temp);
 }

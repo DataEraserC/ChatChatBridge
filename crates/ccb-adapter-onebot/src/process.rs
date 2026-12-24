@@ -9,6 +9,7 @@ use crate::event::{
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
 use ccb_card_render::{CardRenderMode, render_mode_from_settings};
+use ccb_media::MediaCache;
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     RecallOutcome, WireResult,
@@ -509,6 +510,7 @@ struct DeliveryWorkerJob {
     request: DeliverRequest,
     timeout: Duration,
     relay: Option<Arc<FileRelay>>,
+    media: Option<Arc<MediaCache>>,
     card_mode: CardRenderMode,
 }
 
@@ -555,6 +557,7 @@ fn spawn_delivery_worker(
                         job.request,
                         job.timeout,
                         job.relay.as_deref(),
+                        job.media.as_deref(),
                         job.card_mode,
                     );
                     if current.is_closed() {
@@ -598,12 +601,14 @@ pub fn run(config: Config) -> Result<(), String> {
     };
     let mut file_relay_started = false;
     ensure_file_relay_server(&config, &config.connections, &mut file_relay_started)?;
+    let media_cache = Arc::new(MediaCache::from_env());
     let (mut connections, mut room_index, mut all_rooms) = build_connection_runtimes(
         &config.connections,
         Vec::new(),
         &adapter_id,
         &config,
         &policy_store,
+        Some(&media_cache),
     );
 
     let stdout = io::stdout();
@@ -687,6 +692,7 @@ pub fn run(config: Config) -> Result<(), String> {
                                             &adapter_id,
                                             &config,
                                             &policy_store,
+                                            Some(&media_cache),
                                         );
                                     connections = next_connections;
                                     room_index = next_index;
@@ -808,6 +814,7 @@ pub fn run(config: Config) -> Result<(), String> {
                         request,
                         timeout: connection.link.timeout,
                         relay: connection.link.relay.clone(),
+                        media: connection.link.media.clone(),
                         card_mode,
                     };
                     if delivery_workers
@@ -983,6 +990,7 @@ fn build_connection_runtimes(
     adapter_id: &AdapterId,
     config: &Config,
     policy_store: &Option<DeliveryPolicyStore>,
+    media: Option<&Arc<MediaCache>>,
 ) -> (Vec<ConnectionRuntime>, BTreeMap<String, usize>, Vec<Room>) {
     let mut existing_by_id: BTreeMap<String, ConnectionRuntime> = existing
         .into_iter()
@@ -1024,6 +1032,7 @@ fn build_connection_runtimes(
                     runtime.link.timeout = config.send_timeout;
                     runtime.link.policy = policy_store.clone();
                     runtime.link.relay = connection_relay.clone();
+                    runtime.link.media = media.cloned();
                     runtime.link.card_render_modes = connection.card_render_modes.clone();
                     Some(runtime)
                 } else {
@@ -1041,6 +1050,7 @@ fn build_connection_runtimes(
                 timeout: config.send_timeout,
                 policy: policy_store.clone(),
                 relay: connection_relay,
+                media: media.cloned(),
                 card_render_modes: connection.card_render_modes.clone(),
                 client: None,
                 next_connect: Instant::now(),
@@ -1381,6 +1391,7 @@ struct Link {
     timeout: Duration,
     policy: Option<DeliveryPolicyStore>,
     relay: Option<Arc<FileRelay>>,
+    media: Option<Arc<MediaCache>>,
     card_render_modes: BTreeMap<String, CardRenderMode>,
     client: Option<OneBotClient>,
     next_connect: Instant,
@@ -1526,14 +1537,19 @@ impl Link {
         }
         let timeout = self.timeout;
         let relay = self.relay.clone();
+        let media = self.media.clone();
         let card_mode = self
             .card_render_modes
             .get(request.target_room_id.as_str())
             .copied()
             .unwrap_or(CardRenderMode::Text);
-        let outcome = self
-            .ensure_client()?
-            .deliver(request, timeout, relay.as_deref(), card_mode);
+        let outcome = self.ensure_client()?.deliver(
+            request,
+            timeout,
+            relay.as_deref(),
+            media.as_deref(),
+            card_mode,
+        );
         if self.client.as_ref().is_some_and(OneBotClient::is_closed) {
             self.client = None;
             self.next_connect = Instant::now() + Duration::from_millis(500);
@@ -1739,6 +1755,7 @@ mod tests {
             &AdapterId::new("qq"),
             &config,
             &None,
+            None,
         );
         let container = &runtimes[0].link;
         let url = container
@@ -1805,6 +1822,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            media: None,
             card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),
@@ -1874,6 +1892,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            media: None,
             card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),
@@ -1943,6 +1962,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             policy: None,
             relay: None,
+            media: None,
             card_render_modes: BTreeMap::new(),
             client: None,
             next_connect: Instant::now(),

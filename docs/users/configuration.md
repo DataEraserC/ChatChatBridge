@@ -12,6 +12,7 @@
 | `poll_interval_ms` | 主循环轮询间隔，默认 `50` |
 | `flush_interval_ms` | outbox 定时 flush 间隔，默认 `1000` |
 | `database_path` | CCB 核心状态 SQLite 路径，默认 `state/ccb.sqlite3` |
+| `[media]` | 共享附件缓存：`retention_days` 默认 `3`，`max_bytes` 默认 `3221225472`（3 GiB）；网关把缓存目录和策略注入所有官方适配器 |
 | `mcp_listen` | MCP 回连监听地址，默认 `127.0.0.1:0`（临时端口） |
 | `config_mode` | `managed`（默认）：每次启动用配置覆盖数据库拓扑与适配器配置；`mutable`：首次启动写入数据库，之后以数据库为准 |
 | `[[rooms]]` | 平台/Agent 房间登记：`id`、`adapter_id`、可选 `capabilities` |

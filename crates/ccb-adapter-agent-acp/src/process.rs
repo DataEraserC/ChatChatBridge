@@ -448,6 +448,11 @@ fn run_loop(config: ProcessConfig, source: Option<ConfigSource>) -> Result<(), S
     {
         mcp_env.push(("CCB_ATTACHMENT_STAGING_DIR".into(), staging_dir));
     }
+    for (key, value) in std::env::vars() {
+        if key.starts_with("CCB_MEDIA_") && !value.trim().is_empty() {
+            mcp_env.push((key, value));
+        }
+    }
     adapter_config.mcp_server = Some(McpServerSpec {
         name: "ccb".into(),
         command: config

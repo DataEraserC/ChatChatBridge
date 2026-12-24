@@ -4,38 +4,29 @@
 //! 也会让 Agent 反复 curl。这里在投递前把附件下载/复制到 Agent 工作区内的约定目录，
 //! prompt 只展示本地路径；下载失败时保留简短占位，避免把超长 URL 带入上下文。
 
+use ccb_media::MediaCache;
 use ccb_proto::content::{ContentSegment, FileSegment, Forward, ImageSegment, parse_content};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-const MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
-const MEDIA_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
-static MEDIA_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub struct AgentMediaStager {
     root: Option<PathBuf>,
-    agent: ureq::Agent,
+    shared: MediaCache,
     cache: HashMap<String, Option<PathBuf>>,
     cleaned: bool,
 }
 
 impl AgentMediaStager {
     pub fn new(root: Option<PathBuf>) -> Self {
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(MEDIA_TIMEOUT))
-                .http_status_as_error(false)
-                .build(),
-        );
         Self {
             root,
-            agent,
+            shared: MediaCache::from_env(),
             cache: HashMap::new(),
             cleaned: false,
         }
@@ -268,14 +259,25 @@ impl AgentMediaStager {
         }
         let root = self.root.as_ref()?.clone();
         self.prepare_root(&root);
-        let destination = unique_destination(&root, name);
-        let result = self.download(url, &destination, limit);
-        let cached = match result {
-            Ok(()) => Some(destination),
-            Err(error) => {
-                let _ = fs::remove_file(&destination);
-                eprintln!("ccb-adapter-agent-acp: stage attachment failed for {name}: {error}");
-                None
+        let object_key = MediaCache::key_for_url(url);
+        let destination = workspace_destination(&root, &object_key, name);
+        let cached = if is_non_empty_file(&destination) {
+            Some(destination)
+        } else {
+            match self.shared.materialize(url, limit as u64) {
+                Ok(media) => match link_or_copy(&media.path, &destination) {
+                    Ok(()) => Some(destination),
+                    Err(error) => {
+                        eprintln!(
+                            "ccb-adapter-agent-acp: expose cached attachment {name} failed: {error}"
+                        );
+                        None
+                    }
+                },
+                Err(error) => {
+                    eprintln!("ccb-adapter-agent-acp: stage attachment failed for {name}: {error}");
+                    None
+                }
             }
         };
         self.cache.insert(key, cached.clone());
@@ -303,17 +305,17 @@ impl AgentMediaStager {
             return Some(canonical);
         }
         self.prepare_root(&root);
-        let destination = unique_destination(&root, name);
-        let result = fs::copy(&canonical, &destination).map(|_| ());
-        let cached = match result {
-            Ok(()) => {
-                set_private_file_permissions(&destination);
-                Some(destination)
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&destination);
-                eprintln!("ccb-adapter-agent-acp: copy attachment {name} failed: {error}");
-                None
+        let object_key = MediaCache::key_for_path(path);
+        let destination = workspace_destination(&root, &object_key, name);
+        let cached = if is_non_empty_file(&destination) {
+            Some(destination)
+        } else {
+            match link_or_copy(&canonical, &destination) {
+                Ok(()) => Some(destination),
+                Err(error) => {
+                    eprintln!("ccb-adapter-agent-acp: copy attachment {name} failed: {error}");
+                    None
+                }
             }
         };
         self.cache.insert(key, cached.clone());
@@ -330,36 +332,8 @@ impl AgentMediaStager {
         }
         if !self.cleaned {
             self.cleaned = true;
-            cleanup_old_files(root);
+            cleanup_old_files(root, self.shared.retention());
         }
-    }
-
-    fn download(&self, url: &str, destination: &Path, limit: usize) -> Result<(), String> {
-        let mut response = self
-            .agent
-            .get(url)
-            .header("User-Agent", "CCB/1.0")
-            .call()
-            .map_err(|error| error.to_string())?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(format!("HTTP {status}"));
-        }
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(limit as u64 + 1)
-            .read_to_vec()
-            .map_err(|error| error.to_string())?;
-        if bytes.is_empty() {
-            return Err("empty response".into());
-        }
-        if bytes.len() > limit {
-            return Err(format!("exceeds {} bytes", limit));
-        }
-        fs::write(destination, &bytes).map_err(|error| error.to_string())?;
-        set_private_file_permissions(destination);
-        Ok(())
     }
 }
 
@@ -388,14 +362,45 @@ fn sanitize_name(name: &str) -> String {
     }
 }
 
-fn unique_destination(root: &Path, name: &str) -> PathBuf {
-    let name = sanitize_name(name);
-    let pid = std::process::id();
-    loop {
-        let counter = MEDIA_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = root.join(format!("{pid}-{counter}-{name}"));
-        if !candidate.exists() {
-            return candidate;
+fn workspace_destination(root: &Path, key: &str, name: &str) -> PathBuf {
+    root.join(format!("{key}-{}", sanitize_name(name)))
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn link_or_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if is_non_empty_file(destination) {
+        return Ok(());
+    }
+    match fs::hard_link(source, destination) {
+        Ok(()) => {
+            set_private_file_permissions(destination);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => {
+            let temp = destination.with_extension(format!(
+                "part-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or_default()
+            ));
+            let result = fs::copy(source, &temp).and_then(|_| {
+                set_private_file_permissions(&temp);
+                match fs::rename(&temp, destination) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(error) => Err(error),
+                }
+            });
+            if result.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            result
         }
     }
 }
@@ -408,7 +413,7 @@ fn set_private_file_permissions(path: &Path) {
     }
 }
 
-fn cleanup_old_files(root: &Path) {
+fn cleanup_old_files(root: &Path, retention: std::time::Duration) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -426,13 +431,12 @@ fn cleanup_old_files(root: &Path) {
         };
         if now
             .duration_since(modified)
-            .is_ok_and(|age| age > MEDIA_RETENTION)
+            .is_ok_and(|age| age > retention)
         {
             let _ = fs::remove_file(path);
         }
     }
 }
-
 #[cfg(test)]
 fn timestamp() -> u128 {
     SystemTime::now()

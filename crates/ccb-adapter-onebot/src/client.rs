@@ -4,6 +4,7 @@ use crate::event::{
 };
 use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
+use ccb_media::MediaCache;
 use ccb_proto::content::{FileSegment, MessagePartRef};
 use ccb_proto::error::ErrorCode;
 use ccb_proto::message::DeliveryPart;
@@ -125,6 +126,7 @@ impl OneBotClient {
         request: DeliverRequest,
         timeout: Duration,
         relay: Option<&FileRelay>,
+        media: Option<&MediaCache>,
         card_mode: ccb_card_render::CardRenderMode,
     ) -> Result<DeliverOutcome, PortError> {
         let (send_action, send_base) =
@@ -140,12 +142,19 @@ impl OneBotClient {
                 retryable: false,
             })?;
         let card_options = ccb_card_render::CardRenderOptions::from_env();
-        let parsed = content_to_onebot_with_card_mode(&request.content, card_mode, &card_options)
-            .map_err(|message| PortError {
-            code: ErrorCode::InvalidArgument,
-            message,
-            retryable: false,
-        })?;
+        let mut parsed =
+            content_to_onebot_with_card_mode(&request.content, card_mode, &card_options).map_err(
+                |message| PortError {
+                    code: ErrorCode::InvalidArgument,
+                    message,
+                    retryable: false,
+                },
+            )?;
+        if media.is_some() && relay.is_some() {
+            for segment in &mut parsed.segments {
+                rewrite_onebot_media_values(segment, relay, media);
+            }
+        }
         let resolve_source = |parsed_source: Option<u32>| -> Option<u32> {
             let index = parsed_source? as usize;
             match request.content_sources.get(index) {
@@ -170,7 +179,7 @@ impl OneBotClient {
         let mut prepared = Vec::new();
         for (index, file) in parsed.files.iter().enumerate() {
             let source = resolve_source(parsed.file_sources.get(index).copied().flatten());
-            match prepare_file(file, relay) {
+            match prepare_file(file, relay, media) {
                 Ok(item) => prepared.push((item, source)),
                 Err(error) => {
                     return Ok(DeliverOutcome::Failed {
@@ -211,7 +220,12 @@ impl OneBotClient {
             } else {
                 "10000"
             };
-            let nodes = forward_to_onebot_nodes(forward, node_name, node_uin);
+            let mut nodes = forward_to_onebot_nodes(forward, node_name, node_uin);
+            if media.is_some() && relay.is_some() {
+                for node in &mut nodes {
+                    rewrite_onebot_media_values(node, relay, media);
+                }
+            }
             let forward_source = resolve_source(Some(0)).unwrap_or(0);
             let attribution_outcome = self.call_outcome(
                 send_action,
@@ -617,7 +631,11 @@ struct PreparedFile {
     name: String,
 }
 
-fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<PreparedFile, String> {
+fn prepare_file(
+    file: &FileSegment,
+    relay: Option<&FileRelay>,
+    media: Option<&MediaCache>,
+) -> Result<PreparedFile, String> {
     let name = sanitize_upload_name(&file.display_name());
     if let Some(path) = &file.path {
         let metadata = std::fs::metadata(path)
@@ -641,13 +659,65 @@ fn prepare_file(file: &FileSegment, relay: Option<&FileRelay>) -> Result<Prepare
     let Some(url) = &file.url else {
         return Err(format!("file {} missing url or path", file.display_name()));
     };
-    // HTTP(S) URL 由平台侧直接下载；即使 OneBot 在容器里也能访问，无需宿主机转存。
-    Ok(PreparedFile {
-        source: url.clone(),
-        name,
-    })
+    let source = relay_cached_media_url(url, relay, media).unwrap_or_else(|| url.clone());
+    Ok(PreparedFile { source, name })
 }
 
+fn rewrite_onebot_media_values(
+    value: &mut Value,
+    relay: Option<&FileRelay>,
+    media: Option<&MediaCache>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                rewrite_onebot_media_values(item, relay, media);
+            }
+        }
+        Value::Object(object) => {
+            let kind = object
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if matches!(kind.as_deref(), Some("image" | "file"))
+                && let Some(data) = object.get_mut("data").and_then(Value::as_object_mut)
+                && let Some(source) = data.get("file").and_then(Value::as_str).map(str::to_string)
+                && let Some(relayed) = relay_cached_media_url(&source, relay, media)
+            {
+                data.insert("file".into(), Value::String(relayed));
+            }
+            for child in object.values_mut() {
+                rewrite_onebot_media_values(child, relay, media);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn relay_cached_media_url(
+    url: &str,
+    relay: Option<&FileRelay>,
+    media: Option<&MediaCache>,
+) -> Option<String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let relay = relay?;
+    let media = media?;
+    match media.materialize(url, u64::MAX) {
+        Ok(materialized) => match relay.publish(&materialized.path) {
+            Ok(relayed) => Some(relayed),
+            Err(error) => {
+                eprintln!("ccb-adapter-onebot: relay cached media failed: {error}");
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("ccb-adapter-onebot: cache media {url} failed: {error}");
+            None
+        }
+    }
+}
 fn split_onebot_message_groups(segments: Vec<(Value, Option<u32>)>) -> Vec<(Vec<Value>, Vec<u32>)> {
     let mut groups: Vec<(Vec<Value>, Vec<u32>)> = Vec::new();
     for (segment, source) in segments {

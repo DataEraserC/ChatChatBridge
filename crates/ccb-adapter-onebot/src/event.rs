@@ -194,7 +194,7 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
                     }));
                 }
             }
-            "file" => {
+            "file" | "video" => {
                 let url = data
                     .get("url")
                     .or_else(|| data.get("file"))
@@ -203,14 +203,47 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
                     .trim();
                 if ccb_proto::content::validate_media_url(url).is_ok() {
                     let mut segment = json!({"type": "file", "url": url});
-                    if let Some(name) = data
+                    let mut name = data
                         .get("name")
                         .or_else(|| data.get("file_name"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|name| !name.is_empty())
-                    {
+                        .map(str::to_string);
+                    if kind == "video" && name.is_none() {
+                        let raw_file = field("file");
+                        let candidate = if raw_file.starts_with("http://")
+                            || raw_file.starts_with("https://")
+                        {
+                            String::new()
+                        } else {
+                            raw_file
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        name = Some(if candidate.is_empty() {
+                            "video.mp4".into()
+                        } else {
+                            candidate
+                        });
+                    }
+                    if let Some(name) = name.as_deref() {
                         segment["name"] = json!(name);
+                    }
+                    if kind == "video" {
+                        let lower = name.as_deref().unwrap_or("video.mp4").to_ascii_lowercase();
+                        let mime = if lower.ends_with(".webm") {
+                            "video/webm"
+                        } else if lower.ends_with(".mov") {
+                            "video/quicktime"
+                        } else if lower.ends_with(".mkv") {
+                            "video/x-matroska"
+                        } else {
+                            "video/mp4"
+                        };
+                        segment["mime"] = json!(mime);
                     }
                     if let Some(size) =
                         data.get("file_size")
@@ -875,5 +908,31 @@ mod tests {
             .unwrap();
         assert!(nested_text.contains("[合并转发]"));
         assert!(nested_text.contains("内层: 内层"));
+    }
+
+    #[test]
+    fn qq_video_segment_maps_to_canonical_file() {
+        let (content, _) = content_from_onebot(&json!([
+            {"type": "text", "data": {"text": "看视频"}},
+            {
+                "type": "video",
+                "data": {
+                    "file": "BV1VU3z6AEnr.mp4",
+                    "url": "https://example.com/download?fileid=1",
+                    "file_size": "12345"
+                }
+            }
+        ]));
+        let parsed = ccb_proto::content::parse_content(&content).unwrap();
+        let ccb_proto::content::ContentSegment::File(file) = &parsed.segments[1] else {
+            panic!("expected file segment, got {:?}", content);
+        };
+        assert_eq!(
+            file.url.as_deref(),
+            Some("https://example.com/download?fileid=1")
+        );
+        assert_eq!(file.name.as_deref(), Some("BV1VU3z6AEnr.mp4"));
+        assert_eq!(file.mime.as_deref(), Some("video/mp4"));
+        assert_eq!(file.size, Some(12345));
     }
 }

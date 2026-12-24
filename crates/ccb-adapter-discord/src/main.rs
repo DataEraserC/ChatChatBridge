@@ -10,6 +10,7 @@ mod r2;
 
 use base64::Engine as _;
 use ccb_card_render::{CardRenderMode, CardRenderOptions, render_mode_from_settings};
+use ccb_media::MediaCache;
 use ccb_proto::adapter_wire::{
     ADAPTER_WIRE_VERSION, AdapterRegistration, AdapterReloadOutcome, AdapterToHost, HostToAdapter,
     RecallOutcome, WireResult,
@@ -40,7 +41,6 @@ const MAX_IMAGES: usize = 10;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_TOTAL_BYTES: usize = 24 * 1024 * 1024;
-const IMAGE_USER_AGENT: &str = "Mozilla/5.0 (compatible; ccb-discord/0.1)";
 const USERNAME_LIMIT: usize = 80;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_AVATAR_BYTES: u64 = 512 * 1024;
@@ -348,6 +348,7 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|room| Room::new(RoomId::new(room.clone()), adapter_id.clone()))
         .collect::<Vec<_>>();
+    let media_cache = MediaCache::from_env();
     let mut agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(config.timeout))
@@ -439,11 +440,17 @@ fn run() -> Result<(), String> {
                         avatar_request_id += 1;
                         request_avatar(hash, avatar_request_id, &mut writer, &host_rx, timeout)
                     };
-                    let result =
-                        match deliver(&agent, &config, &mut uploader, request, &mut fetch_avatar) {
-                            Ok(outcome) => WireResult::Ok { value: outcome },
-                            Err(error) => WireResult::Err { error },
-                        };
+                    let result = match deliver(
+                        &agent,
+                        &config,
+                        &mut uploader,
+                        &media_cache,
+                        request,
+                        &mut fetch_avatar,
+                    ) {
+                        Ok(outcome) => WireResult::Ok { value: outcome },
+                        Err(error) => WireResult::Err { error },
+                    };
                     send(
                         &mut writer,
                         &AdapterToHost::DeliverResult { request_id, result },
@@ -1278,7 +1285,7 @@ struct PreparedMedia {
 
 /// 按规范媒体契约取回附件字节：图片/文件均自己读取或下载后作为 multipart 附件上传。
 /// 失败时图片回落为 embed URL，文件回落为文本链接占位，不影响整条投递。
-fn prepare_media(agent: &ureq::Agent, media: &[MediaSegment]) -> PreparedMedia {
+fn prepare_media(media_cache: &MediaCache, media: &[MediaSegment]) -> PreparedMedia {
     let mut prepared = PreparedMedia {
         attachments: Vec::new(),
         embed_urls: Vec::new(),
@@ -1288,7 +1295,7 @@ fn prepare_media(agent: &ureq::Agent, media: &[MediaSegment]) -> PreparedMedia {
     for (index, item) in media.iter().enumerate() {
         let (attachment, fallback) = match item {
             MediaSegment::Image(image) => {
-                match download_image(agent, &image.url, index, image.name.as_deref()) {
+                match download_image(media_cache, &image.url, index, image.name.as_deref()) {
                     Some(attachment) => (attachment, Fallback::Embed(image.url.clone())),
                     None => {
                         prepared.embed_urls.push(image.url.clone());
@@ -1296,7 +1303,7 @@ fn prepare_media(agent: &ureq::Agent, media: &[MediaSegment]) -> PreparedMedia {
                     }
                 }
             }
-            MediaSegment::File(file) => match load_file(agent, file, index) {
+            MediaSegment::File(file) => match load_file(media_cache, file, index) {
                 Some(attachment) => (attachment, Fallback::Note(file_fallback_note(file))),
                 None => {
                     prepared.notes.push(file_fallback_note(file));
@@ -1331,13 +1338,17 @@ enum Fallback {
 }
 
 fn download_image(
-    agent: &ureq::Agent,
+    media_cache: &MediaCache,
     url: &str,
     index: usize,
     name: Option<&str>,
 ) -> Option<DownloadedAttachment> {
-    let (bytes, header_mime) = fetch_url(agent, url, MAX_IMAGE_BYTES)?;
-    let mime = sniff_image_mime(&bytes, header_mime.as_deref())?;
+    let media = media_cache.materialize(url, MAX_IMAGE_BYTES as u64).ok()?;
+    let bytes = std::fs::read(&media.path).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mime = sniff_image_mime(&bytes, media.content_type.as_deref())?;
     let filename = name
         .map(sanitize_image_filename)
         .filter(|name| !name.is_empty())
@@ -1350,7 +1361,7 @@ fn download_image(
 }
 
 fn load_file(
-    agent: &ureq::Agent,
+    media_cache: &MediaCache,
     file: &ccb_proto::content::FileSegment,
     index: usize,
 ) -> Option<DownloadedAttachment> {
@@ -1361,7 +1372,8 @@ fn load_file(
         }
         std::fs::read(path).ok()?
     } else if let Some(url) = &file.url {
-        fetch_url(agent, url, MAX_FILE_BYTES)?.0
+        let media = media_cache.materialize(url, MAX_FILE_BYTES as u64).ok()?;
+        std::fs::read(&media.path).ok()?
     } else {
         return None;
     };
@@ -1383,32 +1395,6 @@ fn load_file(
         mime,
         bytes,
     })
-}
-
-fn fetch_url(agent: &ureq::Agent, url: &str, limit: usize) -> Option<(Vec<u8>, Option<String>)> {
-    let mut response = agent
-        .get(url)
-        .header("User-Agent", IMAGE_USER_AGENT)
-        .call()
-        .ok()?;
-    if !(200..300).contains(&response.status().as_u16()) {
-        return None;
-    }
-    let header_mime = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(limit as u64 + 1)
-        .read_to_vec()
-        .ok()?;
-    if bytes.is_empty() || bytes.len() > limit {
-        return None;
-    }
-    Some((bytes, header_mime))
 }
 
 /// 先按魔数识别常见图片；未知格式再信任响应头里的 `image/*`，避免把 HTML 错误页当图片上传。
@@ -1806,6 +1792,7 @@ fn deliver(
     agent: &ureq::Agent,
     config: &Config,
     uploader: &mut r2::AvatarUploader,
+    media_cache: &MediaCache,
     request: DeliverRequest,
     fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Result<DeliverOutcome, PortError> {
@@ -1832,7 +1819,7 @@ fn deliver(
     let resolved_avatar = resolve_avatar_url(agent, config, uploader, &request, fetch_avatar);
     // 规范媒体契约：图片/文件都先取回字节再走 Webhook multipart 附件；
     // 失败时图片回落 embed URL、文件回落正文链接占位。
-    let prepared = prepare_media(agent, &rendered.media);
+    let prepared = prepare_media(media_cache, &rendered.media);
     let body_text = body_text_with_notes(&rendered, &prepared.notes);
     let attribution = attribution_payload(&request, resolved_avatar.as_deref());
     let body = body_payload(
@@ -2256,12 +2243,14 @@ mod tests {
         let rendered = render_content(&content).unwrap();
         assert_eq!(rendered.text, "发文件");
         assert_eq!(rendered.media.len(), 2);
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_millis(100)))
-                .build(),
-        );
-        let prepared = prepare_media(&agent, &rendered.media);
+        let media_root =
+            std::env::temp_dir().join(format!("ccb-discord-media-test-{}", std::process::id()));
+        let media_cache = MediaCache::new(ccb_media::MediaConfig::new(
+            media_root.clone(),
+            Duration::from_secs(3600),
+            1024 * 1024,
+        ));
+        let prepared = prepare_media(&media_cache, &rendered.media);
         assert_eq!(prepared.attachments.len(), 1);
         assert_eq!(prepared.attachments[0].filename, "ccb_test.txt");
         assert_eq!(prepared.attachments[0].mime, "text/plain");
@@ -2294,8 +2283,9 @@ mod tests {
             mime: None,
             size: None,
         };
-        assert!(load_file(&agent, &missing, 0).is_none());
+        assert!(load_file(&media_cache, &missing, 0).is_none());
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&media_root);
     }
 
     #[test]
