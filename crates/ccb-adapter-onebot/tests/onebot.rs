@@ -797,6 +797,74 @@ fn deliver_file_only_sends_attribution_and_upload() {
 }
 
 #[test]
+fn deliver_private_downgrades_at_to_text() {
+    let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(100));
+    let next_id_server = Arc::clone(&next_id);
+    let server = fake_server(move |action| {
+        assert_eq!(action["action"], "send_private_msg");
+        let id = next_id_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-private-at"),
+                target_room_id: RoomId::new("qq:private/42"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "323622442".into(),
+                content: json!({
+                    "text": " 豆包",
+                    "segments": [
+                        {"type": "at", "target": "999", "all": false},
+                        {"type": "text", "text": " 豆包"}
+                    ]
+                }),
+                origin_room_name: Some("来源群".into()),
+                content_sources: vec![Some(0), Some(1)],
+                origin_room_avatar: None,
+                sender_name: Some("测试".into()),
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+                reply_targets: Vec::new(),
+            },
+            Duration::from_secs(2),
+            None,
+            ccb_card_render::CardRenderMode::Text,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "101",
+                    ccb_proto::content::MessagePartRef::Body {
+                        segments: vec![0, 1],
+                    },
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "100",
+                    ccb_proto::content::MessagePartRef::Attribution,
+                ),
+            ]
+        }
+    );
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(attribution["params"]["user_id"], "42");
+    assert_eq!(attribution["params"]["message"][0]["type"], "text");
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(body["params"]["user_id"], "42");
+    assert_eq!(
+        body["params"]["message"],
+        json!([
+            {"type": "text", "data": {"text": "@999"}},
+            {"type": "text", "data": {"text": " 豆包"}}
+        ])
+    );
+}
+
+#[test]
 fn deliver_missing_file_fails_without_sending_anything() {
     let server = fake_server(|_| json!({"status": "ok", "retcode": 0, "data": {"message_id": 1}}));
     let mut client = OneBotClient::connect(&server.url, None).unwrap();

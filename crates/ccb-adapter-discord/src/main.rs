@@ -795,59 +795,17 @@ impl Inbound {
         }
         let author_id = author.get("id")?.as_str()?;
         let message_id = data.get("id")?.as_str()?;
-        let content = data
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
         let mut segments: Vec<Value> = Vec::new();
-        if !content.is_empty() {
-            segments.push(json!({"type": "text", "text": content}));
-        }
-        if let Some(attachments) = data.get("attachments").and_then(Value::as_array) {
-            for attachment in attachments {
-                let Some(url) = attachment
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|url| ccb_proto::content::validate_media_url(url).is_ok())
-                else {
-                    continue;
-                };
-                let content_type = attachment
-                    .get("content_type")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                let filename = attachment
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty());
-                let is_image = content_type.starts_with("image/")
-                    || (content_type.is_empty() && filename.is_some_and(is_image_filename));
-                let mut segment = if is_image {
-                    json!({"type": "image", "url": url})
-                } else {
-                    json!({"type": "file", "url": url})
-                };
-                if let Some(name) = filename {
-                    segment["name"] = json!(name);
-                }
-                if !content_type.is_empty() {
-                    segment["mime"] = json!(content_type);
-                }
-                if is_image {
-                    for field in ["width", "height"] {
-                        if let Some(value) = attachment.get(field).and_then(Value::as_u64) {
-                            segment[field] = json!(value);
-                        }
-                    }
-                }
-                if let Some(value) = attachment.get("size").and_then(Value::as_u64) {
-                    segment["size"] = json!(value);
-                }
-                segments.push(segment);
+        push_discord_message_segments(data, &mut segments);
+        if let Some(snapshots) = data.get("message_snapshots").and_then(Value::as_array) {
+            let mut forwarded_segments: Vec<Value> = Vec::new();
+            for snapshot in snapshots {
+                let snapshot_message = snapshot.get("message").unwrap_or(snapshot);
+                push_discord_message_segments(snapshot_message, &mut forwarded_segments);
+            }
+            if !forwarded_segments.is_empty() {
+                segments.push(json!({"type": "text", "text": "[转发消息]\n"}));
+                segments.extend(forwarded_segments);
             }
         }
         if segments.is_empty() {
@@ -869,11 +827,19 @@ impl Inbound {
             sender_id: ccb_proto::ids::SenderId::new(author_id),
             native_message_id: message_id.to_string(),
             content,
-            reply_to_native_ids: data
-                .pointer("/message_reference/message_id")
-                .and_then(Value::as_str)
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
+            reply_to_native_ids: if data
+                .pointer("/message_reference/type")
+                .and_then(Value::as_u64)
+                == Some(1)
+            {
+                // type=1 (FORWARD) 指向原频道被转发的消息，不是本房间的回复目标。
+                Vec::new()
+            } else {
+                data.pointer("/message_reference/message_id")
+                    .and_then(Value::as_str)
+                    .map(|id| vec![id.to_string()])
+                    .unwrap_or_default()
+            },
             origin_bridge_id: None,
             sender_profile: Some(SenderProfile {
                 nickname: display_name,
@@ -881,6 +847,64 @@ impl Inbound {
                 avatar,
             }),
         })
+    }
+}
+
+fn push_discord_message_segments(data: &Value, segments: &mut Vec<Value>) {
+    let content = data
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !content.is_empty() {
+        segments.push(json!({"type": "text", "text": content}));
+    }
+    let Some(attachments) = data.get("attachments").and_then(Value::as_array) else {
+        return;
+    };
+    for attachment in attachments {
+        let Some(url) = attachment
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| ccb_proto::content::validate_media_url(url).is_ok())
+        else {
+            continue;
+        };
+        let content_type = attachment
+            .get("content_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let filename = attachment
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let is_image = content_type.starts_with("image/")
+            || (content_type.is_empty() && filename.is_some_and(is_image_filename));
+        let mut segment = if is_image {
+            json!({"type": "image", "url": url})
+        } else {
+            json!({"type": "file", "url": url})
+        };
+        if let Some(name) = filename {
+            segment["name"] = json!(name);
+        }
+        if !content_type.is_empty() {
+            segment["mime"] = json!(content_type);
+        }
+        if is_image {
+            for field in ["width", "height"] {
+                if let Some(value) = attachment.get(field).and_then(Value::as_u64) {
+                    segment[field] = json!(value);
+                }
+            }
+        }
+        if let Some(value) = attachment.get("size").and_then(Value::as_u64) {
+            segment["size"] = json!(value);
+        }
+        segments.push(segment);
     }
 }
 
@@ -2566,6 +2590,81 @@ mod tests {
         }));
         assert_eq!(bulk.len(), 2);
         assert_eq!(bulk[1].1, "m2");
+
+        let mut reply = message.clone();
+        reply["message_reference"] = json!({"type": 0, "message_id": "m0"});
+        let envelope = inbound.message(&reply).unwrap();
+        assert_eq!(envelope.reply_to_native_ids, vec!["m0".to_string()]);
+    }
+
+    #[test]
+    fn inbound_forwarded_message_snapshot_broadcasts_content_and_ignores_source_reference() {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(10)))
+                .build(),
+        );
+        let mut inbound = Inbound::new(
+            agent,
+            "placeholder".into(),
+            BTreeSet::from(["discord:channel/1".to_string()]),
+        );
+        inbound.avatars.insert("42:hash".into(), None);
+        let forwarded = json!({
+            "id": "m2",
+            "channel_id": "1",
+            "content": "",
+            "flags": 1 << 14,
+            "author": {
+                "id": "42",
+                "username": "alice",
+                "avatar": "hash",
+                "bot": false
+            },
+            "message_reference": {
+                "type": 1,
+                "message_id": "source-message-from-another-channel",
+                "channel_id": "999"
+            },
+            "message_snapshots": [{
+                "message": {
+                    "type": 0,
+                    "content": "forwarded hello",
+                    "attachments": [{
+                        "id": "a1",
+                        "filename": "cat.png",
+                        "content_type": "image/png",
+                        "url": "https://cdn.discordapp.com/attachments/999/cat.png",
+                        "width": 64,
+                        "height": 32,
+                        "size": 123
+                    }]
+                }
+            }]
+        });
+        let envelope = inbound.message(&forwarded).unwrap();
+        assert_eq!(envelope.room_id.as_str(), "discord:channel/1");
+        assert_eq!(envelope.sender_id.as_str(), "42");
+        assert!(envelope.reply_to_native_ids.is_empty());
+        assert_eq!(
+            envelope.content,
+            json!({
+                "text": "[转发消息]\nforwarded hello",
+                "segments": [
+                    {"type": "text", "text": "[转发消息]\n"},
+                    {"type": "text", "text": "forwarded hello"},
+                    {
+                        "type": "image",
+                        "url": "https://cdn.discordapp.com/attachments/999/cat.png",
+                        "name": "cat.png",
+                        "mime": "image/png",
+                        "width": 64,
+                        "height": 32,
+                        "size": 123
+                    }
+                ]
+            })
+        );
     }
 
     #[test]

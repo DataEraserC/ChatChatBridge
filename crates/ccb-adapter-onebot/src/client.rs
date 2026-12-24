@@ -154,13 +154,18 @@ impl OneBotClient {
                 None => Some(index as u32),
             }
         };
-        let parsed_segments: Vec<(Value, Option<u32>)> = parsed
+        let mut parsed_segments: Vec<(Value, Option<u32>)> = parsed
             .segments
             .iter()
             .cloned()
             .zip(parsed.segment_sources.iter().copied())
             .map(|(segment, source)| (segment, resolve_source(source)))
             .collect();
+        if is_private_room_id(request.target_room_id.as_str()) {
+            for (segment, _) in &mut parsed_segments {
+                downgrade_private_segment(segment);
+            }
+        }
         // 先准备好全部文件（校验本地路径并按需中继，或原样透传 URL），失败时不发送任何消息。
         let mut prepared = Vec::new();
         for (index, file) in parsed.files.iter().enumerate() {
@@ -362,6 +367,11 @@ impl OneBotClient {
             retryable: false,
         })?;
         let mut segments = parsed.segments;
+        if is_private_room_id(request.target_room_id.as_str()) {
+            for segment in &mut segments {
+                downgrade_private_segment(segment);
+            }
+        }
         let attribution_pos = segments
             .iter()
             .take_while(|segment| {
@@ -435,6 +445,31 @@ impl OneBotClient {
             }),
         }
     }
+}
+
+fn is_private_room_id(room_id: &str) -> bool {
+    room_id
+        .split_once(':')
+        .is_some_and(|(_, target)| target.starts_with("private/"))
+}
+
+fn downgrade_private_segment(segment: &mut Value) {
+    if segment.get("type").and_then(Value::as_str) != Some("at") {
+        return;
+    }
+    let qq = segment
+        .get("data")
+        .and_then(|data| data.get("qq"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = if qq == "all" {
+        "@全体成员".to_string()
+    } else if qq.is_empty() {
+        "@".to_string()
+    } else {
+        format!("@{qq}")
+    };
+    *segment = json!({"type": "text", "data": {"text": text}});
 }
 
 fn with_messages(base: &Value, messages: Vec<Value>) -> Value {

@@ -68,7 +68,7 @@ deliver_timeout_secs = 15
 
 ## 4. 入站行为
 
-- 通过 Discord Gateway WebSocket 监听已注册房间的 `MESSAGE_CREATE`，上报文本与附件：图片附件映射为规范 `image` 段，非图片附件（http(s) URL）映射为规范 `file` 段；用户对某条消息使用 Discord 回复时，上报 `message_reference.message_id`（Discord 单条消息只有一个原生回复目标），QQ 等其他平台回复 Discord 广播过去的消息时同样按“来源归属 + 引用正文”投影。
+- 通过 Discord Gateway WebSocket 监听已注册房间的 `MESSAGE_CREATE`，上报文本、附件与转发消息：Discord 转发消息的正文/附件位于 `message_snapshots[].message`，适配器会展开为规范文本/图片/文件段并加 `[转发消息]` 前缀广播；`message_reference.type = 1 (FORWARD)` 指向原频道源消息，不会被当作本房间回复目标。普通消息的文本与附件入站：图片附件映射为规范 `image` 段，非图片附件（http(s) URL）映射为规范 `file` 段；用户对某条消息使用 Discord 回复时，上报 `message_reference.message_id`（Discord 单条消息只有一个原生回复目标），QQ 等其他平台回复 Discord 广播过去的消息时同样按“来源归属 + 引用正文”投影。
 - 出站时 Discord 平台本身支持原生 `message_reference` 回复（用户端和普通 Bot 消息可跳转原消息），但官方适配器当前通过 Webhook Execute 发送，该接口不支持 `message_reference`，因此 `quote` 段仍以引用块 `> 发送者: 摘要` 呈现；多个引用目标会按顺序渲染为多个引用块。
 - 忽略 Bot/Webhook 自身消息、无文本且无有效附件的内容以及未注册频道。
 - 启动时通过 REST 读取频道名与 guild 图标上报房间资料，按作者缓存头像并上报发送者昵称（`global_name` 优先，其次 `username`）。
