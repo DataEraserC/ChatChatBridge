@@ -1,6 +1,8 @@
 # 官方 ACP Agent 适配器
 
-`ccb-adapter-agent-acp` 是官方通用 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio，`protocolVersion = 1`）适配器，用于把 ACP Agent（例如 `doubao acp serve`）接入 CCB。适配器为每个 Agent 维护独立的连接、虚拟房间和会话数据库。
+`ccb-adapter-agent-acp` 是官方通用 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio，`protocolVersion = 1`）适配器，用于把 ACP Agent（例如 `doubao-acp-shared acp serve`）接入 CCB。适配器为每个 Agent 维护独立的连接、虚拟房间和会话数据库。
+
+> 多个 ACP 连接共享同一 Doubao 账号/实例时，请使用 `doubao-acp-shared` 代替 `doubao` 作为 `argv` 的可执行文件。它会先分离启动共享的 `--type=service` 后端，避免某个连接重启或退出时把共享后端一起杀掉，影响其他 ACP 连接。
 
 ## 1. 网关托管配置
 
@@ -15,7 +17,7 @@ adapter_id = "doubao"
 id = "doubao-main"
 adapter_id = "doubao"
 settings = {
-  argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"],
+  argv = ["multi-instance", "doubao-cli", "1", "doubao-acp-shared", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"],
   cwd = "/home/you/.local/state/ccb/workspace",
   permission = "allow",
   mcp_command = "/opt/ccb/ccb-mcp-stdio",
@@ -39,7 +41,7 @@ deliver_timeout_secs = 10
 
 | 字段 | 说明 |
 | --- | --- |
-| `argv` | 启动 ACP Agent 的命令与参数，例如 `["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]`；可追加 Agent 支持的原生参数如 `--model` |
+| `argv` | 启动 ACP Agent 的命令与参数，例如 `["multi-instance", "doubao-cli", "1", "doubao-acp-shared", "acp", "serve"]`；可追加 Agent 支持的原生参数如 `--model` |
 | `cwd` | 可选，Agent 工作目录 |
 | `env` | 可选，传给 Agent 子进程的环境变量映射 |
 | `permission` | `allow` 或 `reject`，自动同意或拒绝 ACP 的 `session/request_permission`（只影响 Agent 内部工具确认，不改变 CCB 对 `ccb:*` 的权限判定） |
@@ -89,10 +91,10 @@ ACP 会话映射与选项保存在 `session_db_path` 的 `acp_agent_sessions` �
 1. **启动参数**：在连接 `settings.argv` 中给 ACP Agent 加原生参数。以 Doubao CLI 为例：
 
    ```toml
-   argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"]
+   argv = ["multi-instance", "doubao-cli", "1", "doubao-acp-shared", "acp", "serve", "--model", "person-deepseek-v4-1-flash-261017"]
    ```
 
-   具体模型 ID 以 `doubao acp serve --help` / `doubao model list` 输出为准。
+   具体模型 ID 以 `doubao-acp-shared acp serve --help` / `doubao model list` 输出为准。
 
 2. **持久化会话选项 `config_options`**：`session/load` 时会话可能恢复为原模型，仅改启动参数不足以改变已有会话。把期望配置写入对应会话库：
 

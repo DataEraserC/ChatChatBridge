@@ -70,7 +70,7 @@ settings = {}
 [[adapter_connections]]
 id = "doubao-main"
 adapter_id = "doubao"
-settings = { argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"], cwd = "/home/you/.local/state/ccb/workspace", permission = "allow", mcp_command = "/opt/ccb/ccb-mcp-stdio", session_db_path = "/home/you/.local/state/ccb/agent_sessions.sqlite3" }
+settings = { argv = ["multi-instance", "doubao-cli", "1", "doubao-acp-shared", "acp", "serve"], cwd = "/home/you/.local/state/ccb/workspace", permission = "allow", mcp_command = "/opt/ccb/ccb-mcp-stdio", session_db_path = "/home/you/.local/state/ccb/agent_sessions.sqlite3" }
 
 [[adapter_rooms]]
 room_id = "agent:doubao/room-1"

@@ -18,7 +18,7 @@ sender_id = "doubao"
 # [wake_condition]
 # contains_any = ["doubao", "豆包"]
 # wake_on_reply = true
-argv = ["multi-instance", "doubao-cli", "1", "doubao", "acp", "serve"]
+argv = ["multi-instance", "doubao-cli", "1", "doubao-acp-shared", "acp", "serve"]
 cwd = "/tmp/ccb-workspace"
 permission = "allow"
 mcp_command = "/opt/ccb/ccb-mcp-stdio"
