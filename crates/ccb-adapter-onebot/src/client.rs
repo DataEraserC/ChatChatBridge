@@ -1,6 +1,6 @@
 use crate::event::{
     attribution_text, content_to_onebot_with_card_mode, forward_action_for_room,
-    send_action_for_room, upload_action_for_room,
+    forward_to_onebot_nodes, send_action_for_room, upload_action_for_room,
 };
 use crate::relay::FileRelay;
 use crate::ws::{WsClient, WsError};
@@ -182,6 +182,129 @@ impl OneBotClient {
         }
 
         let attribution = attribution_text(&request);
+
+        // 纯 canonical forward：优先用 QQ 原生合并转发投递；失败时回退为文本占位。
+        let canonical =
+            ccb_proto::content::parse_content(&request.content).map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
+        if let [ccb_proto::content::ContentSegment::Forward(forward)] =
+            canonical.segments.as_slice()
+        {
+            let (forward_action, forward_base) = forward_action_for_room(&request.target_room_id)
+                .map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
+            let node_name = request
+                .sender_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("CCB");
+            let node_uin = if !request.speaker.trim().is_empty()
+                && request.speaker.chars().all(|ch| ch.is_ascii_digit())
+            {
+                request.speaker.as_str()
+            } else {
+                "10000"
+            };
+            let nodes = forward_to_onebot_nodes(forward, node_name, node_uin);
+            let forward_source = resolve_source(Some(0)).unwrap_or(0);
+            let attribution_outcome = self.call_outcome(
+                send_action,
+                &with_message(
+                    &send_base,
+                    vec![json!({"type": "text", "data": {"text": attribution}})],
+                ),
+                timeout,
+            )?;
+            let attribution_id = match attribution_outcome {
+                DeliverOutcome::Sent { parts } => parts
+                    .into_iter()
+                    .map(|part| part.native_id)
+                    .next()
+                    .unwrap_or_default(),
+                other => return Ok(other),
+            };
+            let params = with_messages(&forward_base, nodes);
+            match self.call_outcome(forward_action, &params, timeout)? {
+                DeliverOutcome::Sent { parts } => {
+                    let mut parts_out = Vec::new();
+                    for part in parts {
+                        let native_id = part.native_id.trim();
+                        if !native_id.is_empty() {
+                            parts_out.push(DeliveryPart::new(
+                                native_id,
+                                MessagePartRef::Body {
+                                    segments: vec![forward_source],
+                                },
+                            ));
+                        }
+                    }
+                    if !attribution_id.trim().is_empty()
+                        && !parts_out
+                            .iter()
+                            .any(|part| part.native_id == attribution_id)
+                    {
+                        parts_out.push(DeliveryPart::new(
+                            attribution_id,
+                            MessagePartRef::Attribution,
+                        ));
+                    }
+                    if parts_out.is_empty() {
+                        return Ok(DeliverOutcome::Failed {
+                            error: "onebot native forward returned no message id".into(),
+                            retryable: true,
+                        });
+                    }
+                    return Ok(deliver_outcome_from_parts(parts_out));
+                }
+                DeliverOutcome::Failed { error, .. } => {
+                    eprintln!(
+                        "ccb-adapter-onebot: native forward failed, falling back to text: {error}"
+                    );
+                    let mut body_parts = Vec::new();
+                    for (group, sources) in split_onebot_message_groups(parsed_segments) {
+                        if group.is_empty() {
+                            continue;
+                        }
+                        match self.call_outcome(
+                            send_action,
+                            &with_message(&send_base, group),
+                            timeout,
+                        )? {
+                            DeliverOutcome::Sent { parts } => {
+                                let body_part = MessagePartRef::Body { segments: sources };
+                                for part in parts {
+                                    let native_id = part.native_id.trim();
+                                    if !native_id.is_empty() {
+                                        body_parts
+                                            .push(DeliveryPart::new(native_id, body_part.clone()));
+                                    }
+                                }
+                            }
+                            other => return Ok(other),
+                        }
+                    }
+                    let mut parts_out = body_parts;
+                    if !attribution_id.trim().is_empty()
+                        && !parts_out
+                            .iter()
+                            .any(|part| part.native_id == attribution_id)
+                    {
+                        parts_out.push(DeliveryPart::new(
+                            attribution_id,
+                            MessagePartRef::Attribution,
+                        ));
+                    }
+                    return Ok(deliver_outcome_from_parts(parts_out));
+                }
+                other => return Ok(other),
+            }
+        }
 
         // Content extractor style cards with attachments would otherwise become
         // attribution + image + one upload per file. On QQ, aggregate them into

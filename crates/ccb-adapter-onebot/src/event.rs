@@ -555,6 +555,70 @@ fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
     }
 }
 
+/// canonical `forward` → OneBot 合并转发 `node` 列表（QQ 原生 merge-forward）。
+///
+/// 节点正文继续保留文本/图片/文件段；嵌套 `forward`、引用、opaque 与未知段在节点内降级为文本占位，
+/// 避免依赖 OneBot/QQ 对嵌套合并转发的非标准支持。
+pub fn forward_to_onebot_nodes(
+    forward: &ccb_proto::content::Forward,
+    default_name: &str,
+    default_uin: &str,
+) -> Vec<Value> {
+    use ccb_proto::content::ContentSegment;
+    forward
+        .messages
+        .iter()
+        .map(|message| {
+            let name = message
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(default_name);
+            let uin = message
+                .sender_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()))
+                .unwrap_or(default_uin);
+            let mut content = Vec::new();
+            for segment in &message.content.segments {
+                match segment {
+                    ContentSegment::Text { .. }
+                    | ContentSegment::At { .. }
+                    | ContentSegment::Image(_) => content.push(segment_to_onebot(segment)),
+                    ContentSegment::File(file) => content.push(json!({
+                        "type": "file",
+                        "data": {
+                            "file": file.source(),
+                            "name": file.display_name()
+                        }
+                    })),
+                    ContentSegment::Card(card) => content.push(json!({
+                        "type": "text",
+                        "data": {"text": card.plain_text()}
+                    })),
+                    other => content.push(json!({
+                        "type": "text",
+                        "data": {"text": other.placeholder_text()}
+                    })),
+                }
+            }
+            if content.is_empty() {
+                content.push(json!({"type": "text", "data": {"text": "[空消息]"}}));
+            }
+            json!({
+                "type": "node",
+                "data": {
+                    "name": name,
+                    "uin": uin,
+                    "content": content
+                }
+            })
+        })
+        .collect()
+}
+
 /// 投递来源归属文本，由适配器作为独立消息发送。
 pub fn attribution_text(request: &DeliverRequest) -> String {
     ccb_proto::port::attribution_text(request)
@@ -683,5 +747,78 @@ mod tests {
         let parsed = parse_event(&event, "1770747317").unwrap().unwrap();
         let rendered = ccb_proto::content::render_text(&parsed.envelope.content);
         assert_eq!(rendered, "[qq 消息段: forward]");
+    }
+
+    #[test]
+    fn forward_to_onebot_nodes_preserves_media_and_degrades_nested_forward() {
+        let content = json!({
+            "text": "",
+            "segments": [{
+                "type": "forward",
+                "messages": [
+                    {
+                        "sender_name": "豆包",
+                        "sender_id": "1094950020",
+                        "content": {
+                            "text": "图片",
+                            "segments": [
+                                {"type": "text", "text": "图片"},
+                                {"type": "image", "url": "https://example.com/a.png"}
+                            ]
+                        }
+                    },
+                    {
+                        "sender_name": "用户",
+                        "sender_id": "323622442",
+                        "content": {
+                            "text": "文件",
+                            "segments": [
+                                {"type": "text", "text": "文件"},
+                                {"type": "file", "url": "https://example.com/a.mp4", "name": "a.mp4"}
+                            ]
+                        }
+                    },
+                    {
+                        "sender_name": "嵌套",
+                        "content": {
+                            "text": "",
+                            "segments": [{
+                                "type": "forward",
+                                "messages": [{
+                                    "sender_name": "内层",
+                                    "content": {
+                                        "text": "内层",
+                                        "segments": [{"type": "text", "text": "内层"}]
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                ]
+            }]
+        });
+        let parsed = ccb_proto::content::parse_content(&content).unwrap();
+        let ccb_proto::content::ContentSegment::Forward(forward) = &parsed.segments[0] else {
+            panic!("expected forward");
+        };
+        let nodes = forward_to_onebot_nodes(forward, "CCB", "10000");
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0]["data"]["name"], "豆包");
+        assert_eq!(nodes[0]["data"]["uin"], "1094950020");
+        assert_eq!(
+            nodes[0]["data"]["content"][1],
+            json!({"type": "image", "data": {"file": "https://example.com/a.png"}})
+        );
+        assert_eq!(
+            nodes[1]["data"]["content"][1],
+            json!({"type": "file", "data": {"file": "https://example.com/a.mp4", "name": "a.mp4"}})
+        );
+        assert_eq!(nodes[2]["data"]["name"], "嵌套");
+        assert_eq!(nodes[2]["data"]["uin"], "10000");
+        let nested_text = nodes[2]["data"]["content"][0]["data"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(nested_text.contains("[合并转发]"));
+        assert!(nested_text.contains("内层: 内层"));
     }
 }

@@ -865,6 +865,177 @@ fn deliver_private_downgrades_at_to_text() {
 }
 
 #[test]
+fn deliver_forward_falls_back_to_text_when_native_forward_fails() {
+    let counter = std::sync::atomic::AtomicI64::new(100);
+    let server = fake_server(move |action| match action["action"].as_str() {
+        Some("send_group_msg") => {
+            let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
+        }
+        Some("send_group_forward_msg") => {
+            json!({"status": "failed", "retcode": 100, "data": null, "wording": "unsupported"})
+        }
+        other => panic!("unexpected onebot action: {other:?}"),
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-forward-fallback"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "u1".into(),
+                content: json!({
+                    "text": "",
+                    "segments": [{
+                        "type": "forward",
+                        "messages": [{
+                            "sender_name": "豆包",
+                            "content": {
+                                "text": "正文",
+                                "segments": [{"type": "text", "text": "正文"}]
+                            }
+                        }]
+                    }]
+                }),
+                origin_room_name: Some("来源群".into()),
+                content_sources: vec![Some(0)],
+                origin_room_avatar: None,
+                sender_name: Some("测试".into()),
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+                reply_targets: Vec::new(),
+            },
+            Duration::from_secs(2),
+            None,
+            ccb_card_render::CardRenderMode::Text,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "101",
+                    ccb_proto::content::MessagePartRef::Body { segments: vec![0] }
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "100",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
+        }
+    );
+    let _attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    let forward = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(forward["action"], "send_group_forward_msg");
+    let fallback = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(fallback["action"], "send_group_msg");
+    let text = fallback["params"]["message"][0]["data"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("[合并转发]"));
+    assert!(text.contains("豆包: 正文"));
+}
+
+#[test]
+fn deliver_pure_forward_uses_native_group_forward() {
+    let server = fake_server(|action| match action["action"].as_str() {
+        Some("send_group_msg") => {
+            json!({"status": "ok", "retcode": 0, "data": {"message_id": 100}})
+        }
+        Some("send_group_forward_msg") => {
+            json!({"status": "ok", "retcode": 0, "data": {"message_id": 200}})
+        }
+        other => panic!("unexpected onebot action: {other:?}"),
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let outcome = client
+        .deliver(
+            DeliverRequest {
+                message_id: MessageId::new("m-forward"),
+                target_room_id: RoomId::new("qq:group/123"),
+                origin_room_id: RoomId::new("qq:group/1"),
+                speaker: "323622442".into(),
+                content: json!({
+                    "text": "",
+                    "segments": [{
+                        "type": "forward",
+                        "messages": [
+                            {
+                                "sender_name": "豆包",
+                                "sender_id": "1094950020",
+                                "content": {
+                                    "text": "图片",
+                                    "segments": [
+                                        {"type": "text", "text": "图片"},
+                                        {"type": "image", "url": "https://example.com/a.png"}
+                                    ]
+                                }
+                            },
+                            {
+                                "sender_name": "用户",
+                                "sender_id": "323622442",
+                                "content": {
+                                    "text": "文件",
+                                    "segments": [
+                                        {"type": "text", "text": "文件"},
+                                        {"type": "file", "url": "https://example.com/a.mp4", "name": "a.mp4"}
+                                    ]
+                                }
+                            }
+                        ]
+                    }]
+                }),
+                origin_room_name: Some("来源群".into()),
+                content_sources: vec![Some(4)],
+                origin_room_avatar: None,
+                sender_name: Some("测试".into()),
+                sender_avatar: None,
+                merged_room_ids: Vec::new(),
+                reply_targets: Vec::new(),
+            },
+            Duration::from_secs(2),
+            None,
+            ccb_card_render::CardRenderMode::Text,
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        DeliverOutcome::Sent {
+            parts: vec![
+                ccb_proto::message::DeliveryPart::new(
+                    "200",
+                    ccb_proto::content::MessagePartRef::Body { segments: vec![4] }
+                ),
+                ccb_proto::message::DeliveryPart::new(
+                    "100",
+                    ccb_proto::content::MessagePartRef::Attribution
+                ),
+            ]
+        }
+    );
+    let attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(attribution["action"], "send_group_msg");
+    assert_eq!(attribution["params"]["group_id"], "123");
+    let forward = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(forward["action"], "send_group_forward_msg");
+    assert_eq!(forward["params"]["group_id"], "123");
+    let messages = forward["params"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["data"]["name"], "豆包");
+    assert_eq!(messages[0]["data"]["uin"], "1094950020");
+    assert_eq!(
+        messages[0]["data"]["content"][1],
+        json!({"type": "image", "data": {"file": "https://example.com/a.png"}})
+    );
+    assert_eq!(
+        messages[1]["data"]["content"][1],
+        json!({"type": "file", "data": {"file": "https://example.com/a.mp4", "name": "a.mp4"}})
+    );
+}
+
+#[test]
 fn deliver_missing_file_fails_without_sending_anything() {
     let server = fake_server(|_| json!({"status": "ok", "retcode": 0, "data": {"message_id": 1}}));
     let mut client = OneBotClient::connect(&server.url, None).unwrap();
