@@ -40,7 +40,8 @@
 | T29 | done | Discord 转发消息入站广播 | Discord 适配器解析 `MESSAGE_CREATE.message_snapshots[].message`（以及自身顶层内容/附件），将转发文本与附件合成为 canonical 文本/图片/文件段并加 `[转发消息]` 前缀；`message_reference.type = 1 (FORWARD)` 不再误判为当前房间回复目标，避免错误引用；补充单元测试与文档。 |
 | T30 | done | OneBot 私聊 at 段降级 | 私聊目标不支持 OneBot `at` 消息段，投递到 `qq:private/*` 时将 `at` 降级为纯文本 `@目标` / `@全体成员`，修复群聊 @ 消息广播到私聊时正文被 QQ 拒绝、只剩来源归属的问题；补充单元测试、文档与 release 部署。 |
 | T31 | done | 通用 `forward` 规范段与 QQ 合并转发入站展开 | canonical content 新增 `forward` 段（`messages` 逐条含可选 `sender_name`/`sender_id` 与嵌套规范 `content`，限制嵌套深度，纯文本 fallback 展开为 `[合并转发]`）；OneBot 入站通过 `get_forward_msg` 解析 QQ `forward` 段为 canonical `forward`（失败保留 opaque 占位）；Discord 入站 `message_snapshots` 改存 canonical `forward`，出站渲染 `[合并转发]` 文本并继续上传内层图片/文件；OneBot 出站将 `forward` 降级为可读文本，解决 QQ 转发投递到 Discord 只剩 `[qq 消息段: forward]` 的问题；补充 proto/OneBot/Discord 测试与文档。 |
-| T32 | done | OneBot 原生合并转发出站 | 纯 canonical `forward` 投递到 QQ 时先发独立归属消息，再通过 `send_group_forward_msg`/`send_private_forward_msg` 发送原生合并转发；节点保留发送者与文本/图片/文件段，嵌套 forward/引用/opaque 在节点内文本降级；原生动作失败回退结构化 `[合并转发]` 文本；`Delivery.parts` 用 `Body{segments}` 记录该转发消息语义，支持后续引用回查；补充单测、文档与部署。 |
+| T32 | done | OneBot 原生合并转发出站 | 纯 canonical `forward` 投递到 QQ 时先发独立归属消息，再通过 `send_group_forward_msg`/`send_private_forward_msg` 发送原生合并转发；节点保留发送者与文本/图片/文件段，单个 node 最多一个 file 段（多文件按同发送者拆成后续 node，兼容 QQ 私聊限制），嵌套 forward/引用/opaque 在节点内文本降级；原生动作失败回退结构化 `[合并转发]` 文本；`Delivery.parts` 用 `Body{segments}` 记录该转发消息语义，支持后续引用回查；补充单测、文档与部署。 |
+| T33 | done | ACP Agent 投递附件本地化 | ACP 适配器配置 `cwd` 时，在渲染 prompt 前把 canonical `image`/`file` 及 `forward` 内层媒体下载/复制到 `cwd/.ccb-attachments/`（缓存同 URL、7 天清理、超时/大小限制），prompt 只展示本地路径；下载失败用简短占位而不是超长签名 URL；未配置 `cwd` 时保留 `render_text` 回退；补充媒体模块与 prompt 测试、文档。 |
 
 ## 最近已验证
 

@@ -47,11 +47,11 @@
 - 顶层 `content.text` 必须同时提供可检索、可复制的规范纯文本 fallback；`render_text` 对卡片段返回同样的纯文本。
 - 渲染触发条件是 canonical content 中存在 `card` 段，与 `/perm` 文本、发言者名称无关；卡片按普通消息链路入库、广播，由目标适配器在投递时决定呈现。
 - 目标房间可在 `adapter_rooms.settings` 配置 `card = { render = "text" 或 "image" }`，默认 `text`。配置只影响投递到该房间且含 `card` 段的消息。
-- 官方面向人类的适配器（OneBot、Discord）各自依赖 `ccb-card-render`，可选择文本或 PNG 图片；图片渲染或发送失败自动回退文本。官方 ACP 适配器当前投递模型是纯文本 prompt，始终使用文本渲染。
+- 官方面向人类的适配器（OneBot、Discord）各自依赖 `ccb-card-render`，可选择文本或 PNG 图片；图片渲染或发送失败自动回退文本。官方 ACP 适配器当前投递模型是纯文本 prompt，但配置 `cwd` 时会先把图片/文件（包括 `forward` 内层媒体）下载或复制到 `cwd/.ccb-attachments/`，prompt 展示本地路径而不是原始 URL。
 - 第三方适配器可依赖 `ccb-card-render`、自行实现渲染，或配置房间能力 `capabilities.card = false` 让网关在投递前将卡片降级为文本段。
 - 仓库提供的公共渲染实现（`ccb-card-render`）同时包含文本和图片渲染；各官方适配器显式依赖它，编译结果各自包含一份；第三方可选使用。
 
-纯文本消费者（Agent prompt、唤醒匹配、日志）使用 `ccb_proto::content::render_text`：图片显示为 `[图片: url]`，引用显示为 `[引用: id]`，不透明/未知段使用占位文字。
+`ccb_proto::content::render_text` 是纯文本基线的 fallback：图片显示为 `[图片: url]`，引用显示为 `[引用: id]`，不透明/未知段使用占位文字。ACP 适配器投递给 Agent 时会在有 `cwd` 的情况下对媒体做本地化（见上），避免把平台签名 URL 带入 prompt。
 
 ## 3. 引用与回复
 

@@ -1,0 +1,399 @@
+//! 投递给 ACP Agent 的附件本地化。
+//!
+//! 平台消息里的图片/文件通常是会过期且很长的签名 URL。直接塞进 prompt 既浪费 token，
+//! 也会让 Agent 反复 curl。这里在投递前把附件下载/复制到 Agent 工作区内的约定目录，
+//! prompt 只展示本地路径；下载失败时保留简短占位，避免把超长 URL 带入上下文。
+
+use ccb_proto::content::{ContentSegment, FileSegment, Forward, ImageSegment, parse_content};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
+const MEDIA_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
+static MEDIA_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub struct AgentMediaStager {
+    root: Option<PathBuf>,
+    agent: ureq::Agent,
+    cache: HashMap<String, Option<PathBuf>>,
+    cleaned: bool,
+}
+
+impl AgentMediaStager {
+    pub fn new(root: Option<PathBuf>) -> Self {
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(MEDIA_TIMEOUT))
+                .http_status_as_error(false)
+                .build(),
+        );
+        Self {
+            root,
+            agent,
+            cache: HashMap::new(),
+            cleaned: false,
+        }
+    }
+
+    /// 把规范内容渲染为给 Agent 的文本，附件改为本地路径。
+    pub fn render_content(&mut self, content: &Value) -> String {
+        match parse_content(content) {
+            Ok(parsed) => self.render_segments(&parsed.segments),
+            Err(_) => content.to_string(),
+        }
+    }
+
+    fn render_segments(&mut self, segments: &[ContentSegment]) -> String {
+        let mut out = String::new();
+        for segment in segments {
+            match segment {
+                ContentSegment::Text { text } => out.push_str(text),
+                ContentSegment::Image(image) => out.push_str(&self.render_image(image)),
+                ContentSegment::File(file) => out.push_str(&self.render_file(file)),
+                ContentSegment::Forward(forward) => out.push_str(&self.render_forward(forward)),
+                ContentSegment::Card(card) => out.push_str(&card.plain_text()),
+                other => out.push_str(&other.placeholder_text()),
+            }
+        }
+        out
+    }
+
+    fn render_forward(&mut self, forward: &Forward) -> String {
+        let mut out = String::from("[合并转发]");
+        for (index, message) in forward.messages.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format!("{}. ", index + 1));
+            if let Some(name) = message
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                out.push_str(name);
+                out.push_str(": ");
+            }
+            out.push_str(&self.render_segments(&message.content.segments));
+        }
+        out
+    }
+
+    fn render_image(&mut self, image: &ImageSegment) -> String {
+        let name = image
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| filename_from_url(&image.url, "image"));
+        let Some(path) = self.stage_url(&image.url, &name, MAX_IMAGE_BYTES) else {
+            if self.root.is_some() {
+                return format!("[图片: {name}（无法下载到本地）]");
+            }
+            return format!("[图片: {}]", image.url);
+        };
+        format!("[图片: {}]", path.display())
+    }
+
+    fn render_file(&mut self, file: &FileSegment) -> String {
+        let name = file.display_name();
+        let source = file.source();
+        if source.is_empty() {
+            return format!("[文件: {name}（不可用）]");
+        }
+        let staged = if let Some(path) = &file.path {
+            self.stage_local_path(path, &name)
+        } else if let Some(url) = &file.url {
+            self.stage_url(url, &name, MAX_FILE_BYTES)
+        } else {
+            None
+        };
+        match staged {
+            Some(path) => format!("[文件: {name} {}]", path.display()),
+            None if self.root.is_some() => format!("[文件: {name}（无法获取本地副本）]"),
+            None => format!("[文件: {name} {source}]"),
+        }
+    }
+
+    fn stage_url(&mut self, url: &str, name: &str, limit: usize) -> Option<PathBuf> {
+        let key = format!("url:{url}");
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let root = self.root.as_ref()?.clone();
+        self.prepare_root(&root);
+        let destination = unique_destination(&root, name);
+        let result = self.download(url, &destination, limit);
+        let cached = match result {
+            Ok(()) => Some(destination),
+            Err(error) => {
+                let _ = fs::remove_file(&destination);
+                eprintln!("ccb-adapter-agent-acp: stage attachment failed for {name}: {error}");
+                None
+            }
+        };
+        self.cache.insert(key, cached.clone());
+        cached
+    }
+
+    fn stage_local_path(&mut self, path: &str, name: &str) -> Option<PathBuf> {
+        let key = format!("path:{path}");
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let root = self.root.as_ref()?.clone();
+        let source = Path::new(path);
+        let metadata = fs::metadata(source).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let canonical = fs::canonicalize(source).ok()?;
+        let root_canonical = fs::canonicalize(&root).ok();
+        if root_canonical
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root))
+        {
+            self.cache.insert(key, Some(canonical.clone()));
+            return Some(canonical);
+        }
+        self.prepare_root(&root);
+        let destination = unique_destination(&root, name);
+        let result = fs::copy(&canonical, &destination).map(|_| ());
+        let cached = match result {
+            Ok(()) => {
+                set_private_file_permissions(&destination);
+                Some(destination)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&destination);
+                eprintln!("ccb-adapter-agent-acp: copy attachment {name} failed: {error}");
+                None
+            }
+        };
+        self.cache.insert(key, cached.clone());
+        cached
+    }
+
+    fn prepare_root(&mut self, root: &Path) {
+        if let Err(error) = fs::create_dir_all(root) {
+            eprintln!(
+                "ccb-adapter-agent-acp: create attachment dir {}: {error}",
+                root.display()
+            );
+            return;
+        }
+        if !self.cleaned {
+            self.cleaned = true;
+            cleanup_old_files(root);
+        }
+    }
+
+    fn download(&self, url: &str, destination: &Path, limit: usize) -> Result<(), String> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("User-Agent", "CCB/1.0")
+            .call()
+            .map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(limit as u64 + 1)
+            .read_to_vec()
+            .map_err(|error| error.to_string())?;
+        if bytes.is_empty() {
+            return Err("empty response".into());
+        }
+        if bytes.len() > limit {
+            return Err(format!("exceeds {} bytes", limit));
+        }
+        fs::write(destination, &bytes).map_err(|error| error.to_string())?;
+        set_private_file_permissions(destination);
+        Ok(())
+    }
+}
+
+fn filename_from_url(url: &str, fallback: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn sanitize_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | '"'))
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim_matches('.');
+    if cleaned.is_empty() {
+        "attachment".into()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn unique_destination(root: &Path, name: &str) -> PathBuf {
+    let name = sanitize_name(name);
+    let pid = std::process::id();
+    loop {
+        let counter = MEDIA_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{pid}-{counter}-{name}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+}
+
+fn set_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn cleanup_old_files(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > MEDIA_RETENTION)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+fn timestamp() -> u128 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ccb-agent-media-{label}-{}-{}",
+            std::process::id(),
+            timestamp()
+        ))
+    }
+
+    fn serve_once(body: &'static [u8], content_type: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn renders_images_and_forward_files_as_local_paths() {
+        let base = temp_dir("render");
+        let root = base.join("attachments");
+        let server = serve_once(b"\x89PNG\r\n\x1a\nfake-png", "image/png");
+        let mut stager = AgentMediaStager::new(Some(root.clone()));
+        let content = json!({
+            "text": "",
+            "segments": [
+                {"type": "image", "url": format!("{server}/card-0.png")},
+                {
+                    "type": "forward",
+                    "messages": [{
+                        "sender_name": "豆包",
+                        "content": {
+                            "text": "",
+                            "segments": [{
+                                "type": "file",
+                                "url": format!("{server}/demo.txt"),
+                                "name": "demo.txt"
+                            }]
+                        }
+                    }]
+                }
+            ]
+        });
+        let rendered = stager.render_content(&content);
+        assert!(rendered.contains("[图片: "), "{rendered}");
+        assert!(rendered.contains("demo.txt"), "{rendered}");
+        assert!(!rendered.contains(&server), "{rendered}");
+        let image_path = rendered
+            .split("[图片: ")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        let image_path = Path::new(image_path);
+        assert!(image_path.starts_with(fs::canonicalize(&root).unwrap()));
+        assert_eq!(fs::read(image_path).unwrap(), b"\x89PNG\r\n\x1a\nfake-png");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn download_failure_uses_short_placeholder_without_url() {
+        let base = temp_dir("fail");
+        let root = base.join("attachments");
+        let mut stager = AgentMediaStager::new(Some(root));
+        let url = "http://127.0.0.1:1/very-long-signed-name.png?token=secret";
+        let rendered = stager.render_content(&json!({
+            "text": "",
+            "segments": [{"type": "image", "url": url, "name": "very-long-signed-name.png"}]
+        }));
+        assert_eq!(
+            rendered,
+            "[图片: very-long-signed-name.png（无法下载到本地）]"
+        );
+        assert!(!rendered.contains("http"));
+        let _ = fs::remove_dir_all(base);
+    }
+}

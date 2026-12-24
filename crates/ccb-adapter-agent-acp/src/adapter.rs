@@ -14,6 +14,7 @@ use crate::acp::{
     AcpConnection, AcpError, McpServerSpec, PermissionPolicy, SessionConfigOption,
     SessionConfigOptionKind, SessionConfigValue, SessionModes, SessionUpdate,
 };
+use crate::media::AgentMediaStager;
 use crate::session::{AgentSessionRecord, AgentSessionStatus, SharedAgentSessionStore};
 use ccb_proto::ids::MergedRoomId;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest};
@@ -246,10 +247,12 @@ pub fn render_agent_prompt_batch_with_last_wake(
     config: &AgentAdapterConfig,
     last_wake_message_id: Option<&str>,
 ) -> Result<String, String> {
+    let media_root = config.cwd.as_ref().map(|cwd| cwd.join(".ccb-attachments"));
+    let mut media = AgentMediaStager::new(media_root);
     let rendered: Vec<(&DeliverRequest, String)> = requests
         .iter()
         .filter_map(|request| {
-            let content = render_delivery(&request.content);
+            let content = media.render_content(&request.content);
             if content.is_empty() {
                 None
             } else {
@@ -261,7 +264,7 @@ pub fn render_agent_prompt_batch_with_last_wake(
         return Ok(String::new());
     }
     let Some(prompt_file) = &config.prompt_file else {
-        return Ok(render_batch_fallback(requests));
+        return Ok(render_batch_lines(&rendered));
     };
     let template = std::fs::read_to_string(prompt_file)
         .map_err(|error| format!("read agent prompt file {}: {error}", prompt_file.display()))?;
@@ -283,6 +286,26 @@ pub fn render_agent_prompt_batch_with_last_wake(
         )
     };
     render_agent_prompt_template(&template, config, requests, last_wake_message_id, &delivery)
+}
+
+fn render_batch_lines(rendered: &[(&DeliverRequest, String)]) -> String {
+    let lines: Vec<String> = rendered
+        .iter()
+        .map(|(request, content)| render_delivery_line(request, content))
+        .collect();
+    match lines.len() {
+        0 => String::new(),
+        1 => lines.into_iter().next().unwrap_or_default(),
+        count => format!(
+            "（本次合并投递 {count} 条消息，按顺序处理）\n{}",
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| format!("{}. {line}", index + 1))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    }
 }
 
 fn render_delivery_line(request: &DeliverRequest, content: &str) -> String {
@@ -314,33 +337,6 @@ fn merged_rooms_placeholder(requests: &[DeliverRequest]) -> String {
             .map(|id| format!("`{}`", id.as_str()))
             .collect::<Vec<_>>()
             .join("、")
-    }
-}
-
-fn render_batch_fallback(requests: &[DeliverRequest]) -> String {
-    let rendered: Vec<String> = requests
-        .iter()
-        .filter_map(|request| {
-            let content = render_delivery(&request.content);
-            if content.is_empty() {
-                None
-            } else {
-                Some(render_delivery_line(request, &content))
-            }
-        })
-        .collect();
-    match rendered.len() {
-        0 => String::new(),
-        1 => rendered.into_iter().next().unwrap_or_default(),
-        count => format!(
-            "（本次合并投递 {count} 条消息，按顺序处理）\n{}",
-            rendered
-                .iter()
-                .enumerate()
-                .map(|(index, line)| format!("{}. {line}", index + 1))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ),
     }
 }
 
@@ -1566,6 +1562,59 @@ mod tests {
             })),
             "[图片: https://cdn.example/cat.png] 看[qq 消息段: face][未知消息段: video]"
         );
+    }
+
+    #[test]
+    fn render_agent_prompt_stages_file_into_workspace() {
+        let base = std::env::temp_dir().join(format!(
+            "ccb-agent-prompt-media-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace = base.join("workspace");
+        let source_dir = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = source_dir.join("demo.txt");
+        std::fs::write(&source, b"hello").unwrap();
+        let mut config = AgentAdapterConfig::with_default_timeouts(
+            "agent:doubao/dev",
+            "doubao",
+            vec!["agent".into()],
+        );
+        config.cwd = Some(workspace.clone());
+        let req = DeliverRequest {
+            message_id: MessageId::new("m-media"),
+            content: json!({
+                "text": "",
+                "segments": [
+                    {"type": "text", "text": "看附件 "},
+                    {"type": "file", "path": source.to_string_lossy(), "name": "demo.txt"}
+                ]
+            }),
+            content_sources: Vec::new(),
+            ..request("")
+        };
+        let prompt = render_agent_prompt(&req, &config).unwrap();
+        assert!(prompt.contains("看附件"), "{prompt}");
+        assert!(
+            !prompt.contains(&source.to_string_lossy().into_owned()),
+            "{prompt}"
+        );
+        let staged = prompt
+            .split("[文件: demo.txt ")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        let staged_path = std::path::Path::new(staged);
+        assert!(staged_path.starts_with(&workspace), "{prompt}");
+        assert_eq!(std::fs::read(staged_path).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

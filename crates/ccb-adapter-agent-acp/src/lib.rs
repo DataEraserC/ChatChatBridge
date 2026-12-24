@@ -4,6 +4,7 @@
 pub mod acp;
 pub mod adapter;
 pub mod mcp;
+mod media;
 pub mod process;
 pub mod remote;
 pub mod session;

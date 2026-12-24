@@ -565,58 +565,72 @@ pub fn forward_to_onebot_nodes(
     default_uin: &str,
 ) -> Vec<Value> {
     use ccb_proto::content::ContentSegment;
-    forward
-        .messages
-        .iter()
-        .map(|message| {
-            let name = message
-                .sender_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(default_name);
-            let uin = message
-                .sender_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()))
-                .unwrap_or(default_uin);
-            let mut content = Vec::new();
-            for segment in &message.content.segments {
-                match segment {
-                    ContentSegment::Text { .. }
-                    | ContentSegment::At { .. }
-                    | ContentSegment::Image(_) => content.push(segment_to_onebot(segment)),
-                    ContentSegment::File(file) => content.push(json!({
-                        "type": "file",
-                        "data": {
-                            "file": file.source(),
-                            "name": file.display_name()
-                        }
-                    })),
-                    ContentSegment::Card(card) => content.push(json!({
-                        "type": "text",
-                        "data": {"text": card.plain_text()}
-                    })),
-                    other => content.push(json!({
-                        "type": "text",
-                        "data": {"text": other.placeholder_text()}
-                    })),
-                }
+    let mut nodes = Vec::new();
+    for message in &forward.messages {
+        let name = message
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(default_name);
+        let uin = message
+            .sender_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit()))
+            .unwrap_or(default_uin);
+        // QQ 私聊合并转发限制：一个 node 最多包含一个 file 段；群聊也按同样粒度拆分，
+        // 避免一个 node 里多个文件在不同客户端上只剩其中一项。
+        let mut chunks: Vec<Vec<Value>> = vec![Vec::new()];
+        let mut chunk_has_file = false;
+        for segment in &message.content.segments {
+            let is_file = matches!(segment, ContentSegment::File(_));
+            if is_file && chunk_has_file {
+                chunks.push(Vec::new());
+                chunk_has_file = false;
             }
+            let value = match segment {
+                ContentSegment::Text { .. }
+                | ContentSegment::At { .. }
+                | ContentSegment::Image(_) => segment_to_onebot(segment),
+                ContentSegment::File(file) => json!({
+                    "type": "file",
+                    "data": {
+                        "file": file.source(),
+                        "name": file.display_name()
+                    }
+                }),
+                ContentSegment::Card(card) => json!({
+                    "type": "text",
+                    "data": {"text": card.plain_text()}
+                }),
+                other => json!({
+                    "type": "text",
+                    "data": {"text": other.placeholder_text()}
+                }),
+            };
+            if is_file {
+                chunk_has_file = true;
+            }
+            if let Some(chunk) = chunks.last_mut() {
+                chunk.push(value);
+            }
+        }
+        for mut content in chunks {
             if content.is_empty() {
                 content.push(json!({"type": "text", "data": {"text": "[空消息]"}}));
             }
-            json!({
+            nodes.push(json!({
                 "type": "node",
                 "data": {
                     "name": name,
                     "uin": uin,
                     "content": content
                 }
-            })
-        })
-        .collect()
+            }));
+        }
+    }
+    nodes
 }
 
 /// 投递来源归属文本，由适配器作为独立消息发送。
@@ -747,6 +761,44 @@ mod tests {
         let parsed = parse_event(&event, "1770747317").unwrap().unwrap();
         let rendered = ccb_proto::content::render_text(&parsed.envelope.content);
         assert_eq!(rendered, "[qq 消息段: forward]");
+    }
+
+    #[test]
+    fn forward_to_onebot_nodes_splits_nodes_with_multiple_files() {
+        let content = json!({
+            "text": "",
+            "segments": [{
+                "type": "forward",
+                "messages": [{
+                    "sender_name": "豆包",
+                    "sender_id": "1094950020",
+                    "content": {
+                        "text": "附件",
+                        "segments": [
+                            {"type": "text", "text": "附件"},
+                            {"type": "image", "url": "https://example.com/card.png"},
+                            {"type": "file", "url": "https://example.com/video.mp4", "name": "video.mp4"},
+                            {"type": "file", "url": "https://example.com/meta.json", "name": "meta.json"},
+                            {"type": "text", "text": "（尾注）"}
+                        ]
+                    }
+                }]
+            }]
+        });
+        let parsed = ccb_proto::content::parse_content(&content).unwrap();
+        let ccb_proto::content::ContentSegment::Forward(forward) = &parsed.segments[0] else {
+            panic!("expected forward");
+        };
+        let nodes = forward_to_onebot_nodes(forward, "CCB", "10000");
+        assert_eq!(nodes.len(), 2);
+        let first = nodes[0]["data"]["content"].as_array().unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[1]["type"], "image");
+        assert_eq!(first[2]["data"]["name"], "video.mp4");
+        let second = nodes[1]["data"]["content"].as_array().unwrap();
+        assert_eq!(second[0]["data"]["name"], "meta.json");
+        assert_eq!(second[1]["data"]["text"], "（尾注）");
+        assert_eq!(nodes[0]["data"]["name"], nodes[1]["data"]["name"]);
     }
 
     #[test]
