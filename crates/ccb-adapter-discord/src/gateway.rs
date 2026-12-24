@@ -13,6 +13,7 @@ const GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 const INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
 const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub enum GatewayEvent {
     Message(Value),
@@ -79,19 +80,22 @@ async fn run_connection(
     if *stop.borrow() {
         return Ok(());
     }
-    let (mut ws, _) = connect_async(url)
+    let (mut ws, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(url))
         .await
+        .map_err(|_| "connect: timeout".to_string())?
         .map_err(|error| format!("connect: {error}"))?;
-    let mut heartbeat = None;
+    let mut heartbeat: Option<Duration> = None;
+    let mut next_heartbeat: Option<tokio::time::Instant> = None;
+    let mut awaiting_ack = false;
     let mut seq: Option<i64> = None;
     let mut identified = false;
 
     loop {
-        let next = if let Some(interval) = heartbeat {
+        let next = if let Some(deadline) = next_heartbeat {
             tokio::select! {
                 _ = stop.changed() => return Ok(()),
                 message = ws.next() => Some(message),
-                _ = tokio::time::sleep(interval) => None,
+                _ = tokio::time::sleep_until(deadline) => None,
             }
         } else {
             tokio::select! {
@@ -100,7 +104,14 @@ async fn run_connection(
             }
         };
         let Some(next) = next else {
+            if awaiting_ack {
+                return Err("heartbeat ACK not received".into());
+            }
             send_heartbeat(&mut ws, seq).await?;
+            awaiting_ack = true;
+            if let Some(interval) = heartbeat {
+                next_heartbeat = Some(tokio::time::Instant::now() + interval);
+            }
             continue;
         };
         let Some(message) = next else {
@@ -129,7 +140,9 @@ async fn run_connection(
                     .pointer("/d/heartbeat_interval")
                     .and_then(Value::as_u64)
                     .unwrap_or(41_250);
-                heartbeat = Some(Duration::from_millis(interval_ms.max(1_000)));
+                let interval = Duration::from_millis(interval_ms.max(1_000));
+                heartbeat = Some(interval);
+                next_heartbeat = Some(tokio::time::Instant::now() + interval);
                 if !identified {
                     let identify = json!({
                         "op": 2,
@@ -145,7 +158,14 @@ async fn run_connection(
                     identified = true;
                 }
             }
-            Some(1) => send_heartbeat(&mut ws, seq).await?,
+            Some(1) => {
+                send_heartbeat(&mut ws, seq).await?;
+                awaiting_ack = true;
+                if let Some(interval) = heartbeat {
+                    next_heartbeat = Some(tokio::time::Instant::now() + interval);
+                }
+            }
+            Some(11) => awaiting_ack = false,
             Some(7) => return Err("server requested reconnect".into()),
             Some(9) => return Err("invalid session".into()),
             Some(0) => {
@@ -255,5 +275,50 @@ mod tests {
             event,
             GatewayEvent::Message(data) if data["id"] == "m1" && data["content"] == "hi"
         )));
+    }
+
+    #[tokio::test]
+    async fn reconnects_when_heartbeat_ack_is_missing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = json!({"op": 10, "d": {"heartbeat_interval": 1_000}});
+            ws.send(WsMessage::Text(hello.to_string().into()))
+                .await
+                .unwrap();
+            let identify = ws.next().await.unwrap().unwrap();
+            assert!(identify.is_text());
+            let ready = json!({"op": 0, "s": 1, "t": "READY", "d": {"user": {"username": "ccb"}}});
+            ws.send(WsMessage::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            // 读取心跳但不回复 op 11；客户端应在下一心跳周期主动断开重连。
+            let heartbeat = tokio::time::timeout(Duration::from_secs(3), ws.next())
+                .await
+                .expect("client should send a heartbeat")
+                .unwrap()
+                .unwrap();
+            let text = match heartbeat {
+                WsMessage::Text(text) => text.to_string(),
+                other => panic!("expected text heartbeat, got {other:?}"),
+            };
+            let heartbeat: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(heartbeat["op"], 1);
+            let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+        });
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let client = tokio::spawn(async move {
+            run_connection(&format!("ws://{addr}"), "placeholder", &tx, &mut stop_rx).await
+        });
+        let result = tokio::time::timeout(Duration::from_secs(8), client)
+            .await
+            .expect("client should detect missing heartbeat ACK")
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "heartbeat ACK not received");
+        server.await.unwrap();
+        drop(stop_tx);
     }
 }
