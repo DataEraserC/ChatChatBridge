@@ -582,7 +582,7 @@ fn deliver_sticky_attribution_skips_same_source_and_emits_transition_on_change()
     let attr = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(
         attr["params"]["message"],
-        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)] → [(qq:group/2)/张三(u2)]"}}])
+        json!([{"type": "text", "data": {"text": "来源变更：原 [(qq:group/1)/(u1)]；现 [(qq:group/2)/张三(u2)]"}}])
     );
     let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(

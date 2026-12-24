@@ -324,14 +324,14 @@ fn discord_process_posts_per_message_presentation() {
     assert_eq!(bodies[2]["username"], "Bob");
     assert_eq!(
         bodies[2]["content"],
-        "||[Room(qq:group/9)/Alice(1001)] → [Room(qq:group/9)/Bob(1002)]||"
+        "||来源变更：原 [Room(qq:group/9)/Alice(1001)]；现 [Room(qq:group/9)/Bob(1002)]||"
     );
     assert_eq!(bodies[3]["username"], "Bob");
     assert_eq!(bodies[3]["content"], "hello");
     assert_eq!(bodies[4]["username"], "Carol");
     assert_eq!(
         bodies[4]["content"],
-        "||[Room(qq:group/9)/Bob(1002)] → [Room(qq:group/9)/Carol(1003)]||"
+        "||来源变更：原 [Room(qq:group/9)/Bob(1002)]；现 [Room(qq:group/9)/Carol(1003)]||"
     );
     assert_eq!(bodies[5]["username"], "Carol");
     assert_eq!(bodies[5]["content"], "hello");
@@ -835,11 +835,21 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     assert!(bodies[0]["content"].as_str().unwrap().starts_with("||"));
     assert_eq!(bodies[1]["content"], "hello");
     assert!(bodies[2]["content"].as_str().unwrap().starts_with("||"));
-    assert!(bodies[2]["content"].as_str().unwrap().contains(" → "));
+    assert!(
+        bodies[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("来源变更：原 ")
+    );
     assert_eq!(bodies[3]["content"], "hello");
     assert_eq!(bodies[4]["content"], "hello");
     assert!(bodies[5]["content"].as_str().unwrap().starts_with("||"));
-    assert!(bodies[5]["content"].as_str().unwrap().contains(" → "));
+    assert!(
+        bodies[5]["content"]
+            .as_str()
+            .unwrap()
+            .contains("来源变更：原 ")
+    );
     assert_eq!(bodies[6]["content"], "hello");
     assert_eq!(
         bodies[0]["avatar_url"],
