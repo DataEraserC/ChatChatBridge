@@ -421,6 +421,29 @@ fn non_http_image_and_foreign_segments_degrade_instead_of_failing() {
 }
 
 #[test]
+fn large_foreign_at_target_degrades_to_text() {
+    let converted = content_to_onebot(&json!({
+        "text": " ",
+        "segments": [
+            {"type": "at", "target": "821057795200647229"},
+            {"type": "text", "text": " 你好"},
+            {"type": "at", "target": "7047694"},
+            {"type": "at", "all": true}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        converted.segments,
+        vec![
+            json!({"type": "text", "data": {"text": "@821057795200647229"}}),
+            json!({"type": "text", "data": {"text": " 你好"}}),
+            json!({"type": "at", "data": {"qq": "7047694"}}),
+            json!({"type": "at", "data": {"qq": "all"}}),
+        ]
+    );
+}
+
+#[test]
 fn send_action_maps_room_ids() {
     let (action, params) = send_action_for_room(&RoomId::new("qq:group/123")).unwrap();
     assert_eq!(action, "send_group_msg");

@@ -1061,6 +1061,14 @@ fn file_fallback_note(file: &ccb_proto::content::FileSegment) -> String {
     }
 }
 
+fn file_fallback_note_with_reason(file: &ccb_proto::content::FileSegment, reason: &str) -> String {
+    let name = file.display_name();
+    match file.url.as_deref() {
+        Some(url) => format!("[文件: {name}]({url})"),
+        None => format!("[文件不可用: {name}（{reason}）]"),
+    }
+}
+
 #[derive(Debug, Clone)]
 enum MediaSegment {
     Image(ccb_proto::content::ImageSegment),
@@ -1319,9 +1327,11 @@ fn prepare_media(media_cache: &MediaCache, media: &[MediaSegment]) -> PreparedMe
                 }
             }
             MediaSegment::File(file) => match load_file(media_cache, file, index) {
-                Some(attachment) => (attachment, Fallback::Note(file_fallback_note(file))),
-                None => {
-                    prepared.notes.push(file_fallback_note(file));
+                Ok(attachment) => (attachment, Fallback::Note(file_fallback_note(file))),
+                Err(reason) => {
+                    prepared
+                        .notes
+                        .push(file_fallback_note_with_reason(file, &reason));
                     continue;
                 }
             },
@@ -1379,21 +1389,36 @@ fn load_file(
     media_cache: &MediaCache,
     file: &ccb_proto::content::FileSegment,
     index: usize,
-) -> Option<DownloadedAttachment> {
+) -> Result<DownloadedAttachment, String> {
     let bytes = if let Some(path) = &file.path {
-        let metadata = std::fs::metadata(path).ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
-            return None;
+        let metadata = std::fs::metadata(path).map_err(|error| format!("无法读取文件：{error}"))?;
+        if !metadata.is_file() {
+            return Err("不是普通文件".into());
         }
-        std::fs::read(path).ok()?
+        if metadata.len() > MAX_FILE_BYTES as u64 {
+            return Err(format!(
+                "文件过大：{:.1} MB，Discord 附件上限 {:.0} MB",
+                metadata.len() as f64 / (1024.0 * 1024.0),
+                MAX_FILE_BYTES as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        std::fs::read(path).map_err(|error| format!("读取文件失败：{error}"))?
     } else if let Some(url) = &file.url {
-        let media = media_cache.materialize(url, MAX_FILE_BYTES as u64).ok()?;
-        std::fs::read(&media.path).ok()?
+        let media = media_cache
+            .materialize(url, MAX_FILE_BYTES as u64)
+            .map_err(|error| format!("下载失败：{error}"))?;
+        std::fs::read(&media.path).map_err(|error| format!("读取下载文件失败：{error}"))?
     } else {
-        return None;
+        return Err("缺少文件来源".into());
     };
-    if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
-        return None;
+    if bytes.is_empty() {
+        return Err("文件为空".into());
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "文件过大：超过 Discord 附件上限 {:.0} MB",
+            MAX_FILE_BYTES as f64 / (1024.0 * 1024.0)
+        ));
     }
     let filename = sanitize_image_filename(&file.display_name());
     let filename = if filename.is_empty() {
@@ -1405,7 +1430,7 @@ fn load_file(
         .mime
         .clone()
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    Some(DownloadedAttachment {
+    Ok(DownloadedAttachment {
         filename,
         mime,
         bytes,
@@ -2414,7 +2439,7 @@ mod tests {
             mime: None,
             size: None,
         };
-        assert!(load_file(&media_cache, &missing, 0).is_none());
+        assert!(load_file(&media_cache, &missing, 0).is_err());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&media_root);
     }

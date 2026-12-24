@@ -562,13 +562,31 @@ pub fn content_to_onebot_with_card_mode(
     })
 }
 
+/// OneBot / QQ 侧把数字目标按 JavaScript `Number` 处理；超过安全整数范围的 ID
+/// （例如广播过来的 Discord snowflake）不能作为原生 `at` 段发送。
+const ONEBOT_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn is_safe_qq_at_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.chars().all(|ch| ch.is_ascii_digit())
+        && target
+            .parse::<u64>()
+            .is_ok_and(|id| id > 0 && id <= ONEBOT_MAX_SAFE_INTEGER)
+}
+
 fn segment_to_onebot(segment: &ccb_proto::content::ContentSegment) -> Value {
     use ccb_proto::content::ContentSegment;
     match segment {
         ContentSegment::Text { text } => json!({"type": "text", "data": {"text": text}}),
         ContentSegment::At { target, all } => {
-            let qq = if *all { "all" } else { target.as_str() };
-            json!({"type": "at", "data": {"qq": qq}})
+            if *all {
+                json!({"type": "at", "data": {"qq": "all"}})
+            } else if is_safe_qq_at_target(target) {
+                json!({"type": "at", "data": {"qq": target}})
+            } else {
+                // 跨平台广播过来的 @ 目标不属于 QQ 值域，降级为纯文本，避免 OneBot 拒绝整条消息。
+                json!({"type": "text", "data": {"text": format!("@{target}")}})
+            }
         }
         ContentSegment::Quote { message_id, .. } => {
             json!({"type": "reply", "data": {"id": message_id}})
