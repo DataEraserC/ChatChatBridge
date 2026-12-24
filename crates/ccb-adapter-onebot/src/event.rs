@@ -232,6 +232,22 @@ pub fn content_from_onebot(message: &Value) -> (Value, Vec<String>) {
                     }));
                 }
             }
+            "forward" => {
+                let messages = item
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .filter(|messages| !messages.is_empty());
+                if let Some(messages) = messages {
+                    segments.push(json!({"type": "forward", "messages": messages}));
+                } else {
+                    segments.push(json!({
+                        "type": "opaque",
+                        "platform": "qq",
+                        "payload": {"type": kind, "data": data.clone()}
+                    }));
+                }
+            }
             other => {
                 segments.push(json!({"type": "opaque", "platform": "qq", "payload": {"type": other, "data": data}}));
             }
@@ -273,6 +289,150 @@ fn parse_cq(text: &str) -> Vec<Value> {
         items.push(json!({"type": "text", "data": {"text": unescape_cq(rest)}}));
     }
     items
+}
+
+const MAX_ONEBOT_FORWARD_DEPTH: usize = 4;
+
+/// 将入站事件里的 OneBot `forward` 段通过 `get_forward_msg` 展开为 canonical `forward` 段。
+/// 取回失败或超出嵌套深度时保留原段，后续仍按 opaque 占位降级，不丢消息。
+pub fn expand_onebot_forwards<F>(event: &mut Value, mut fetch: F)
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    let Some(message) = event.get("message").cloned() else {
+        return;
+    };
+    let items = match message {
+        Value::Array(items) => items,
+        Value::String(text) => parse_cq(&text),
+        _ => return,
+    };
+    let resolved = resolve_forward_items(items, &mut fetch, 0);
+    event["message"] = Value::Array(resolved);
+}
+
+fn resolve_forward_items<F>(items: Vec<Value>, fetch: &mut F, depth: usize) -> Vec<Value>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    items
+        .into_iter()
+        .map(|item| {
+            if depth < MAX_ONEBOT_FORWARD_DEPTH
+                && item.get("type").and_then(Value::as_str) == Some("forward")
+            {
+                let id = item
+                    .pointer("/data/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    match fetch(id) {
+                        Ok(data) => {
+                            let messages = forward_messages_from_data(&data, fetch, depth + 1);
+                            if !messages.is_empty() {
+                                return json!({"type": "forward", "messages": messages});
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("ccb-adapter-onebot: get_forward_msg {id} failed: {error}");
+                        }
+                    }
+                }
+            }
+            item
+        })
+        .collect()
+}
+
+fn forward_messages_from_data<F>(data: &Value, fetch: &mut F, depth: usize) -> Vec<Value>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    let Some(nodes) = data
+        .get("messages")
+        .or_else(|| data.get("message"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    for node in nodes {
+        let Some((sender_name, sender_id, message)) = forward_node_parts(node) else {
+            continue;
+        };
+        let items = match message {
+            Value::Array(items) => items.clone(),
+            Value::String(text) => parse_cq(&text),
+            _ => Vec::new(),
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let items = resolve_forward_items(items, fetch, depth);
+        let (content, _) = content_from_onebot(&Value::Array(items));
+        let mut message = serde_json::Map::new();
+        if let Some(name) = sender_name {
+            message.insert("sender_name".into(), Value::String(name));
+        }
+        if let Some(id) = sender_id {
+            message.insert("sender_id".into(), Value::String(id));
+        }
+        message.insert("content".into(), content);
+        messages.push(Value::Object(message));
+    }
+    messages
+}
+
+fn forward_node_parts(node: &Value) -> Option<(Option<String>, Option<String>, Value)> {
+    if node.get("type").and_then(Value::as_str) == Some("node") {
+        let data = node.get("data")?;
+        let sender_name = ["nickname", "name"]
+            .iter()
+            .find_map(|key| nonempty_str(data.get(*key)));
+        let sender_id = ["user_id", "uin", "id"]
+            .iter()
+            .find_map(|key| scalar_id(data.get(*key)));
+        let message = data
+            .get("message")
+            .or_else(|| data.get("content"))
+            .cloned()?;
+        return Some((sender_name, sender_id, message));
+    }
+    let sender = node.get("sender");
+    let sender_name = sender
+        .and_then(|sender| nonempty_str(sender.get("card")))
+        .or_else(|| sender.and_then(|sender| nonempty_str(sender.get("nickname"))))
+        .or_else(|| nonempty_str(node.get("nickname")))
+        .or_else(|| nonempty_str(node.get("name")));
+    let sender_id = sender
+        .and_then(|sender| scalar_id(sender.get("user_id")))
+        .or_else(|| scalar_id(node.get("user_id")))
+        .or_else(|| scalar_id(node.get("uin")));
+    let message = node
+        .get("message")
+        .or_else(|| node.get("raw_message"))
+        .cloned()?;
+    Some((sender_name, sender_id, message))
+}
+
+fn nonempty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn scalar_id(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        }
+        Some(Value::Number(value)) => Some(value.to_string()),
+        _ => None,
+    }
 }
 
 fn unescape_cq(text: &str) -> String {
@@ -447,5 +607,81 @@ pub fn upload_action_for_room(room_id: &RoomId) -> Result<(&'static str, Value),
         "group" => Ok(("upload_group_file", json!({"group_id": id}))),
         "private" => Ok(("upload_private_file", json!({"user_id": id}))),
         other => Err(format!("unsupported room kind {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_forward_segment_into_canonical_forward_messages() {
+        let mut event = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 1770747317,
+            "user_id": 323622442,
+            "group_id": 1093015329,
+            "message_id": 2470,
+            "message": [{"type": "forward", "data": {"id": "fid-1"}}]
+        });
+        expand_onebot_forwards(&mut event, |id| {
+            assert_eq!(id, "fid-1");
+            Ok(json!({
+                "messages": [
+                    {
+                        "sender": {"user_id": 1094950020, "nickname": "豆包"},
+                        "message": [
+                            {"type": "text", "data": {"text": "第一段"}},
+                            {"type": "image", "data": {"url": "https://example.com/a.png"}}
+                        ]
+                    },
+                    {
+                        "type": "node",
+                        "data": {
+                            "user_id": 323622442,
+                            "nickname": "测试用户",
+                            "content": [{"type": "text", "data": {"text": "第二段"}}]
+                        }
+                    }
+                ]
+            }))
+        });
+        let parsed = parse_event(&event, "1770747317").unwrap().unwrap();
+        let segments = parsed.envelope.content["segments"].as_array().unwrap();
+        assert_eq!(segments.len(), 1);
+        let forward = &segments[0];
+        assert_eq!(forward["type"], "forward");
+        let messages = forward["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["sender_name"], "豆包");
+        assert_eq!(messages[0]["sender_id"], "1094950020");
+        assert_eq!(
+            messages[0]["content"]["segments"][1]["url"],
+            "https://example.com/a.png"
+        );
+        assert_eq!(messages[1]["sender_name"], "测试用户");
+        assert_eq!(messages[1]["sender_id"], "323622442");
+        assert_eq!(messages[1]["content"]["text"], "第二段");
+        let rendered = ccb_proto::content::render_text(&parsed.envelope.content);
+        assert!(rendered.starts_with("[合并转发]\n1. 豆包: 第一段[图片: "));
+        assert!(rendered.contains("\n2. 测试用户: 第二段"));
+        assert!(!rendered.contains("qq 消息段: forward"));
+    }
+
+    #[test]
+    fn forward_fetch_failure_keeps_opaque_placeholder() {
+        let mut event = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 1770747317,
+            "user_id": 323622442,
+            "message_id": 2471,
+            "message": [{"type": "forward", "data": {"id": "missing"}}]
+        });
+        expand_onebot_forwards(&mut event, |_| Err("not found".into()));
+        let parsed = parse_event(&event, "1770747317").unwrap().unwrap();
+        let rendered = ccb_proto::content::render_text(&parsed.envelope.content);
+        assert_eq!(rendered, "[qq 消息段: forward]");
     }
 }

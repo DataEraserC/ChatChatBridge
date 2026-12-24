@@ -34,6 +34,7 @@
 | `image` | `url`（http/https），可选 `name` / `mime` / `width` / `height` / `size` | 适配器自行下载并作为图片上传/发送；失败按平台能力回落链接或占位 |
 | `file` | `url`（http/https）或 `path`（适配器本机绝对路径），可选 `name` / `mime` / `size` | 适配器自行读取/下载并上传为文件；不能把 `path` 直接当文本发送 |
 | `card` | `title`、可选 `subtitle`/`footer`、`sections`（`text`/`fields`/`list`） | 通用非交互式信息卡片；适配器按目标房间 `settings.card.render` 渲染为文本（默认）或自行上传图片；失败回退文本 |
+| `forward` | `messages: [{ sender_name?, sender_id?, content }]`（每条 `content` 仍是规范 `{text, segments}`，支持有限嵌套） | 合并转发/转发消息；优先原生转发，不支持时展开为可读文本（如 `[合并转发]\n1. 发送者: 正文`），内层图片/文件按适配器能力继续上传或保留链接/占位 |
 | `opaque` | `platform`、`payload` | 仅来源平台适配器可以还原；其他适配器降级为 `[<platform> 消息段: <type>]` 占位 |
 
 未知段必须降级为文本占位（例如 `[未知消息段: video]`），不能让整条投递失败。

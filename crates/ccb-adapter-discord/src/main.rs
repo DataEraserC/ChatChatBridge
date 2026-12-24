@@ -798,14 +798,44 @@ impl Inbound {
         let mut segments: Vec<Value> = Vec::new();
         push_discord_message_segments(data, &mut segments);
         if let Some(snapshots) = data.get("message_snapshots").and_then(Value::as_array) {
-            let mut forwarded_segments: Vec<Value> = Vec::new();
+            let mut messages: Vec<Value> = Vec::new();
             for snapshot in snapshots {
                 let snapshot_message = snapshot.get("message").unwrap_or(snapshot);
-                push_discord_message_segments(snapshot_message, &mut forwarded_segments);
+                let mut snapshot_segments: Vec<Value> = Vec::new();
+                push_discord_message_segments(snapshot_message, &mut snapshot_segments);
+                if snapshot_segments.is_empty() {
+                    continue;
+                }
+                let mut forwarded = serde_json::Map::new();
+                if let Some(name) = snapshot_message
+                    .pointer("/author/global_name")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        snapshot_message
+                            .pointer("/author/username")
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    forwarded.insert("sender_name".into(), json!(name));
+                }
+                if let Some(id) = snapshot_message
+                    .pointer("/author/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    forwarded.insert("sender_id".into(), json!(id));
+                }
+                forwarded.insert(
+                    "content".into(),
+                    ccb_proto::content::segments_content(snapshot_segments),
+                );
+                messages.push(Value::Object(forwarded));
             }
-            if !forwarded_segments.is_empty() {
-                segments.push(json!({"type": "text", "text": "[转发消息]\n"}));
-                segments.extend(forwarded_segments);
+            if !messages.is_empty() {
+                segments.push(json!({"type": "forward", "messages": messages}));
             }
         }
         if segments.is_empty() {
@@ -1096,6 +1126,9 @@ fn render_content_with_card_mode(
                     text.push_str(&fallback);
                 }
             }
+            ContentSegment::Forward(forward) => {
+                append_forward(&forward, 0, &mut text, &mut media, card_mode, card_options)
+            }
             other => text.push_str(&other.placeholder_text()),
         }
     }
@@ -1104,6 +1137,105 @@ fn render_content_with_card_mode(
         card_fallback_text,
         media,
     })
+}
+
+fn append_forward(
+    forward: &ccb_proto::content::Forward,
+    depth: usize,
+    text: &mut String,
+    media: &mut Vec<MediaSegment>,
+    card_mode: CardRenderMode,
+    card_options: &CardRenderOptions,
+) {
+    let indent = "  ".repeat(depth);
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&indent);
+    text.push_str("[合并转发]");
+    for (index, message) in forward.messages.iter().enumerate() {
+        text.push('\n');
+        text.push_str(&indent);
+        text.push_str(&format!("{}. ", index + 1));
+        if let Some(name) = message
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            text.push_str(name);
+            text.push_str(": ");
+        }
+        append_forward_segments(
+            &message.content.segments,
+            depth + 1,
+            text,
+            media,
+            card_mode,
+            card_options,
+        );
+    }
+}
+
+fn append_forward_segments(
+    segments: &[ccb_proto::content::ContentSegment],
+    depth: usize,
+    text: &mut String,
+    media: &mut Vec<MediaSegment>,
+    card_mode: CardRenderMode,
+    card_options: &CardRenderOptions,
+) {
+    use ccb_proto::content::ContentSegment;
+    for segment in segments {
+        match segment {
+            ContentSegment::Text { text: part } => text.push_str(part),
+            ContentSegment::At { target, all } => {
+                if *all {
+                    text.push_str("@everyone");
+                } else {
+                    text.push('@');
+                    text.push_str(target);
+                }
+            }
+            ContentSegment::Quote {
+                message_id,
+                sender,
+                text: preview,
+            } => {
+                let summary = match (
+                    sender.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                    preview.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                ) {
+                    (Some(sender), Some(preview)) => format!("{sender}: {preview}"),
+                    (Some(sender), None) => format!("{sender}: [引用消息 {message_id}]"),
+                    (None, Some(preview)) => preview.to_string(),
+                    (None, None) => format!("[引用消息 {message_id}]"),
+                };
+                text.push_str(&format!("[引用: {summary}]"));
+            }
+            ContentSegment::Image(image) => {
+                if media.len() < MAX_IMAGES {
+                    media.push(MediaSegment::Image(image.clone()));
+                    text.push_str("[图片]");
+                } else {
+                    text.push_str(&ContentSegment::Image(image.clone()).placeholder_text());
+                }
+            }
+            ContentSegment::File(file) => {
+                if media.len() < MAX_IMAGES {
+                    media.push(MediaSegment::File(file.clone()));
+                    text.push_str(&format!("[文件: {}]", file.display_name()));
+                } else {
+                    text.push_str(&ContentSegment::File(file.clone()).placeholder_text());
+                }
+            }
+            ContentSegment::Card(card) => text.push_str(&card.plain_text()),
+            ContentSegment::Forward(forward) => {
+                append_forward(forward, depth, text, media, card_mode, card_options);
+            }
+            other => text.push_str(&other.placeholder_text()),
+        }
+    }
 }
 
 fn append_quote_block(
@@ -2167,6 +2299,45 @@ mod tests {
     }
 
     #[test]
+    fn payload_renders_forward_segments_with_nested_media() {
+        let mut req = request(Some("Alice"), "42");
+        req.content = json!({
+            "text": "",
+            "segments": [{
+                "type": "forward",
+                "messages": [
+                    {
+                        "sender_name": "豆包",
+                        "content": {
+                            "text": "第一张图",
+                            "segments": [
+                                {"type": "text", "text": "第一张图"},
+                                {"type": "image", "url": "https://example.com/a.png"}
+                            ]
+                        }
+                    },
+                    {
+                        "content": {
+                            "text": "一个文件",
+                            "segments": [
+                                {"type": "text", "text": "一个文件"},
+                                {"type": "file", "url": "https://example.com/a.txt", "name": "a.txt"}
+                            ]
+                        }
+                    }
+                ]
+            }]
+        });
+        let rendered = render_content(&req.content).unwrap();
+        assert_eq!(
+            rendered.text,
+            "[合并转发]\n1. 豆包: 第一张图[图片]\n2. 一个文件[文件: a.txt]"
+        );
+        assert_eq!(rendered.media.len(), 2);
+        assert!(!rendered.text.contains("qq 消息段"));
+    }
+
+    #[test]
     fn payload_degrades_unknown_and_opaque_segments() {
         let mut req = request(Some("Alice"), "42");
         req.content = json!({
@@ -2649,20 +2820,27 @@ mod tests {
         assert_eq!(
             envelope.content,
             json!({
-                "text": "[转发消息]\nforwarded hello",
-                "segments": [
-                    {"type": "text", "text": "[转发消息]\n"},
-                    {"type": "text", "text": "forwarded hello"},
-                    {
-                        "type": "image",
-                        "url": "https://cdn.discordapp.com/attachments/999/cat.png",
-                        "name": "cat.png",
-                        "mime": "image/png",
-                        "width": 64,
-                        "height": 32,
-                        "size": 123
-                    }
-                ]
+                "text": "",
+                "segments": [{
+                    "type": "forward",
+                    "messages": [{
+                        "content": {
+                            "text": "forwarded hello",
+                            "segments": [
+                                {"type": "text", "text": "forwarded hello"},
+                                {
+                                    "type": "image",
+                                    "url": "https://cdn.discordapp.com/attachments/999/cat.png",
+                                    "name": "cat.png",
+                                    "mime": "image/png",
+                                    "width": 64,
+                                    "height": 32,
+                                    "size": 123
+                                }
+                            ]
+                        }
+                    }]
+                }]
             })
         );
     }

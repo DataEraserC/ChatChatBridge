@@ -39,6 +39,7 @@
 | T28 | done | 跨平台拆分投递的引用语义保留 | 新增 `MessagePartRef`（`attribution` / `body{segments}` / `file{segment}`）与 `DeliveryPart { native_id, part? }`；`Delivery.native_ids` 替换为 `Delivery.parts`，`Sent { native_ids }` 替换为 `Sent { parts }`，适配器线协议升级 v8。`DeliverRequest` 新增与目标 segments 平行的 `content_sources`，OneBot 上报归属 `attribution`、按 reply 分组正文 `body{segments}`、文件 `file{segment}`，Discord 归属 `attribution` + 正文整条 `part=null`，ACP/fixture 整条 `part=null`。canonical `quote` 段新增可选 `part`，入站按 `(message_id, part)` 去重保存分块语义；出站优先匹配目标房间同语义分块，其次覆盖该语义的最小分块（含整条单消息平台），回退主分块，并按源 part 生成引用预览。完成生产库 `deliveries` 一次性迁移、全工作区测试、release 构建与服务重启、文档同步。 |
 | T29 | done | Discord 转发消息入站广播 | Discord 适配器解析 `MESSAGE_CREATE.message_snapshots[].message`（以及自身顶层内容/附件），将转发文本与附件合成为 canonical 文本/图片/文件段并加 `[转发消息]` 前缀；`message_reference.type = 1 (FORWARD)` 不再误判为当前房间回复目标，避免错误引用；补充单元测试与文档。 |
 | T30 | done | OneBot 私聊 at 段降级 | 私聊目标不支持 OneBot `at` 消息段，投递到 `qq:private/*` 时将 `at` 降级为纯文本 `@目标` / `@全体成员`，修复群聊 @ 消息广播到私聊时正文被 QQ 拒绝、只剩来源归属的问题；补充单元测试、文档与 release 部署。 |
+| T31 | done | 通用 `forward` 规范段与 QQ 合并转发入站展开 | canonical content 新增 `forward` 段（`messages` 逐条含可选 `sender_name`/`sender_id` 与嵌套规范 `content`，限制嵌套深度，纯文本 fallback 展开为 `[合并转发]`）；OneBot 入站通过 `get_forward_msg` 解析 QQ `forward` 段为 canonical `forward`（失败保留 opaque 占位）；Discord 入站 `message_snapshots` 改存 canonical `forward`，出站渲染 `[合并转发]` 文本并继续上传内层图片/文件；OneBot 出站将 `forward` 降级为可读文本，解决 QQ 转发投递到 Discord 只剩 `[qq 消息段: forward]` 的问题；补充 proto/OneBot/Discord 测试与文档。 |
 
 ## 最近已验证
 

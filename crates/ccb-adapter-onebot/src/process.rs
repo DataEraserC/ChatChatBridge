@@ -3,7 +3,9 @@
 
 use crate::avatar::{AvatarCache, AvatarConfig, AvatarMode, AvatarTarget};
 use crate::client::{OneBotClient, SEND_TIMEOUT};
-use crate::event::{ParsedMessage, parse_event, parse_removal_event, send_action_for_room};
+use crate::event::{
+    ParsedMessage, expand_onebot_forwards, parse_event, parse_removal_event, send_action_for_room,
+};
 use crate::policy::{DeliveryPolicy, DeliveryPolicyStore};
 use crate::relay::{DEFAULT_MAX_PUBLISH_BYTES, FileRelay, spawn_server};
 use ccb_card_render::{CardRenderMode, render_mode_from_settings};
@@ -879,7 +881,8 @@ pub fn run(config: Config) -> Result<(), String> {
             if events.is_empty() {
                 continue;
             }
-            for event in events {
+            for mut event in events {
+                expand_onebot_forwards(&mut event, |id| connection.link.get_forward_message(id));
                 match parse_removal_event(&event, &connection.account) {
                     Ok(Some(removal)) => {
                         if connection
@@ -1468,6 +1471,26 @@ impl Link {
             message: format!("onebot {action} failed: {error}"),
             retryable: true,
         })
+    }
+
+    fn get_forward_message(&mut self, id: &str) -> Result<Value, String> {
+        let timeout = self.timeout.min(Duration::from_secs(10));
+        let response = self
+            .call_action("get_forward_msg", json!({"id": id}), timeout)
+            .map_err(|error| error.message)?;
+        let retcode = response
+            .get("retcode")
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        if retcode != 0 {
+            let detail = response
+                .get("wording")
+                .or_else(|| response.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("retcode {retcode}: {detail}"));
+        }
+        Ok(response.get("data").cloned().unwrap_or(Value::Null))
     }
 
     fn poll(&mut self, wait: Duration) -> Vec<Value> {

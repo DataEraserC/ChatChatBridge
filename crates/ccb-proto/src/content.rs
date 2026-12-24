@@ -174,6 +174,42 @@ impl FileSegment {
     }
 }
 
+/// 合并转发/转发消息：按顺序承载一组完整消息。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Forward {
+    pub messages: Vec<ForwardMessage>,
+}
+
+/// 合并转发中的单条消息：可带发送者信息，正文仍是规范内容（允许嵌套 forward）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardMessage {
+    pub sender_name: Option<String>,
+    pub sender_id: Option<String>,
+    pub content: ParsedContent,
+}
+
+impl Forward {
+    /// 纯文本 fallback：逐条展开 sender 与正文占位，供文本渠道、摘要与 Agent 使用。
+    pub fn placeholder_text(&self) -> String {
+        let mut out = String::from("[合并转发]");
+        for (index, message) in self.messages.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format!("{}. ", index + 1));
+            if let Some(name) = message
+                .sender_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                out.push_str(name);
+                out.push_str(": ");
+            }
+            out.push_str(&render_parsed_segments(&message.content.segments));
+        }
+        out
+    }
+}
+
 /// 解析后的规范段；`Unknown` 保留原始数据以便纯文本占位与转发。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentSegment {
@@ -193,6 +229,8 @@ pub enum ContentSegment {
     File(FileSegment),
     /// 通用非交互式信息卡片：由目标适配器决定渲染为文本或图片。
     Card(crate::card::Card),
+    /// 合并转发/转发消息，内部按顺序包含多条完整规范消息。
+    Forward(Forward),
     Opaque {
         platform: String,
         payload: Value,
@@ -224,8 +262,16 @@ impl ContentSegment {
                 format!("[文件: {} {}]", file.display_name(), file.source())
             }
             ContentSegment::Card(card) => card.plain_text(),
+            ContentSegment::Forward(forward) => forward.placeholder_text(),
         }
     }
+}
+
+fn render_parsed_segments(segments: &[ContentSegment]) -> String {
+    segments
+        .iter()
+        .map(ContentSegment::placeholder_text)
+        .collect::<String>()
 }
 
 /// 解析后的规范内容。
@@ -439,6 +485,12 @@ pub fn canonicalize_content(content: &Value) -> Result<Value, String> {
 
 /// 解析规范内容；结构非法时返回错误（未知段类型不算错误，解析为 `Unknown`）。
 pub fn parse_content(content: &Value) -> Result<ParsedContent, String> {
+    parse_content_with_depth(content, 0)
+}
+
+const MAX_FORWARD_DEPTH: usize = 8;
+
+fn parse_content_with_depth(content: &Value, depth: usize) -> Result<ParsedContent, String> {
     let Value::Object(object) = content else {
         return Err("content must be canonical object {text, segments}".into());
     };
@@ -465,12 +517,12 @@ pub fn parse_content(content: &Value) -> Result<ParsedContent, String> {
     }
     let segments = segments
         .iter()
-        .map(parse_segment)
+        .map(|segment| parse_segment(segment, depth))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ParsedContent { text, segments })
 }
 
-fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
+fn parse_segment(segment: &Value, depth: usize) -> Result<ContentSegment, String> {
     let object = segment
         .as_object()
         .ok_or_else(|| "segment must be an object".to_string())?;
@@ -515,6 +567,7 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
         "image" => ContentSegment::Image(parse_image_segment(object)?),
         "file" => ContentSegment::File(parse_file_segment(object)?),
         "card" => ContentSegment::Card(parse_card_segment(object)?),
+        "forward" => ContentSegment::Forward(parse_forward_segment(object, depth)?),
         "opaque" => ContentSegment::Opaque {
             platform: string_field("platform"),
             payload: object.get("payload").cloned().unwrap_or(Value::Null),
@@ -523,6 +576,60 @@ fn parse_segment(segment: &Value) -> Result<ContentSegment, String> {
             kind: other.to_string(),
             raw: segment.clone(),
         },
+    })
+}
+
+fn parse_forward_segment(
+    object: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Result<Forward, String> {
+    if depth >= MAX_FORWARD_DEPTH {
+        return Err("forward nesting is too deep".into());
+    }
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "type" | "messages"))
+    {
+        return Err(format!("unknown forward segment field: {key}"));
+    }
+    let messages = object
+        .get("messages")
+        .ok_or_else(|| "forward segment missing messages".to_string())?
+        .as_array()
+        .ok_or_else(|| "forward.messages must be an array".to_string())?;
+    if messages.is_empty() {
+        return Err("forward.messages must not be empty".into());
+    }
+    let mut parsed_messages = Vec::with_capacity(messages.len());
+    for message in messages {
+        let message_object = message
+            .as_object()
+            .ok_or_else(|| "forward message must be an object".to_string())?;
+        if let Some(key) = message_object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "sender_name" | "sender_id" | "content"))
+        {
+            return Err(format!("unknown forward message field: {key}"));
+        }
+        let optional_string = |key: &str| {
+            message_object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let content = message_object
+            .get("content")
+            .ok_or_else(|| "forward message missing content".to_string())?;
+        parsed_messages.push(ForwardMessage {
+            sender_name: optional_string("sender_name"),
+            sender_id: optional_string("sender_id"),
+            content: parse_content_with_depth(content, depth + 1)?,
+        });
+    }
+    Ok(Forward {
+        messages: parsed_messages,
     })
 }
 
@@ -685,6 +792,61 @@ mod tests {
             &parsed.segments[4],
             ContentSegment::Unknown { kind, .. } if kind == "sticker"
         ));
+    }
+
+    #[test]
+    fn forward_segment_parses_nested_messages_and_renders_plain_text() {
+        let content = json!({
+            "text": "",
+            "segments": [{
+                "type": "forward",
+                "messages": [
+                    {
+                        "sender_name": "豆包",
+                        "sender_id": "100",
+                        "content": {
+                            "text": "第一张图",
+                            "segments": [
+                                {"type": "text", "text": "第一张图"},
+                                {"type": "image", "url": "https://cdn.example/a.png"}
+                            ]
+                        }
+                    },
+                    {
+                        "content": {
+                            "text": "第二段",
+                            "segments": [{
+                                "type": "forward",
+                                "messages": [{
+                                    "sender_name": "嵌套",
+                                    "content": {
+                                        "text": "内层",
+                                        "segments": [{"type": "text", "text": "内层"}]
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                ]
+            }]
+        });
+        let parsed = parse_content(&content).unwrap();
+        let ContentSegment::Forward(forward) = &parsed.segments[0] else {
+            panic!("expected forward segment");
+        };
+        assert_eq!(forward.messages.len(), 2);
+        assert_eq!(forward.messages[0].sender_name.as_deref(), Some("豆包"));
+        assert_eq!(forward.messages[0].sender_id.as_deref(), Some("100"));
+        assert_eq!(
+            parsed.text, "",
+            "forward 不改变现有 text 摘要语义（只拼接顶层 text 段）"
+        );
+        let rendered = parsed.segments[0].placeholder_text();
+        assert_eq!(
+            rendered,
+            "[合并转发]\n1. 豆包: 第一张图[图片: https://cdn.example/a.png]\n2. [合并转发]\n1. 嵌套: 内层"
+        );
+        assert!(!render_text(&content).contains("qq 消息段"));
     }
 
     #[test]
