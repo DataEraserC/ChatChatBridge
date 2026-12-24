@@ -428,6 +428,7 @@ fn run() -> Result<(), String> {
     let mut ingest_seq = 0u64;
     let mut avatar_request_id = 0u64;
     let mut uploader = r2::AvatarUploader::default();
+    let mut sticky_attributions: HashMap<String, String> = HashMap::new();
     loop {
         match host_rx.try_recv() {
             Ok(Ok(message)) => match message {
@@ -445,6 +446,7 @@ fn run() -> Result<(), String> {
                         &config,
                         &mut uploader,
                         &media_cache,
+                        &mut sticky_attributions,
                         request,
                         &mut fetch_avatar,
                     ) {
@@ -969,7 +971,20 @@ fn webhook_payloads(
     ))
 }
 
+#[cfg(test)]
 fn attribution_payload(request: &DeliverRequest, avatar_url: Option<&str>) -> Value {
+    attribution_payload_with_text(
+        request,
+        avatar_url,
+        &ccb_proto::port::attribution_text(request),
+    )
+}
+
+fn attribution_payload_with_text(
+    request: &DeliverRequest,
+    avatar_url: Option<&str>,
+    text: &str,
+) -> Value {
     let name = sanitize_username(
         request.sender_name.as_deref().unwrap_or_default(),
         &request.speaker,
@@ -977,7 +992,7 @@ fn attribution_payload(request: &DeliverRequest, avatar_url: Option<&str>) -> Va
     let mut payload = json!({
         "username": name,
         // 归属独立成一条消息；Discord 保持 spoiler 遮罩。
-        "content": spoiler(&ccb_proto::port::attribution_text(request)),
+        "content": spoiler(text),
     });
     if let Some(url) = avatar_url.map(str::trim).filter(|url| !url.is_empty()) {
         payload["avatar_url"] = json!(url);
@@ -1793,6 +1808,7 @@ fn deliver(
     config: &Config,
     uploader: &mut r2::AvatarUploader,
     media_cache: &MediaCache,
+    sticky_attributions: &mut HashMap<String, String>,
     request: DeliverRequest,
     fetch_avatar: &mut dyn FnMut(&str) -> Result<AvatarData, String>,
 ) -> Result<DeliverOutcome, PortError> {
@@ -1821,7 +1837,16 @@ fn deliver(
     // 失败时图片回落 embed URL、文件回落正文链接占位。
     let prepared = prepare_media(media_cache, &rendered.media);
     let body_text = body_text_with_notes(&rendered, &prepared.notes);
-    let attribution = attribution_payload(&request, resolved_avatar.as_deref());
+    let current_attribution = ccb_proto::port::attribution_text(&request);
+    let attribution_message = ccb_proto::port::sticky_attribution_message(
+        sticky_attributions
+            .get(request.target_room_id.as_str())
+            .map(String::as_str),
+        &current_attribution,
+    );
+    let attribution = attribution_message
+        .as_deref()
+        .map(|text| attribution_payload_with_text(&request, resolved_avatar.as_deref(), text));
     let body = body_payload(
         &request,
         resolved_avatar.as_deref(),
@@ -1830,15 +1855,32 @@ fn deliver(
         &prepared.attachments,
     );
     let url = with_wait_param(webhook_url);
-    // 1) 归属作为独立消息先发（Discord 用 spoiler 遮罩）。
-    let attribution_id = match post_webhook(agent, &url, &attribution, &[]) {
-        Ok(id) => id,
-        Err(outcome) => return Ok(outcome),
+    // 1) 归属作为独立消息先发（Discord 用 spoiler 遮罩）；按目标房间 sticky，同来源不重复刷。
+    let attribution_id = match attribution {
+        Some(payload) => match post_webhook(agent, &url, &payload, &[]) {
+            Ok(id) => {
+                sticky_attributions.insert(
+                    request.target_room_id.as_str().to_string(),
+                    current_attribution,
+                );
+                id
+            }
+            Err(outcome) => {
+                notify_delivery_failure(agent, &url, &request, &outcome);
+                return Ok(outcome);
+            }
+        },
+        None => String::new(),
     };
     let has_body = !body_text.trim().is_empty()
         || !prepared.attachments.is_empty()
         || !prepared.embed_urls.is_empty();
     if !has_body {
+        if attribution_id.trim().is_empty() {
+            return Ok(DeliverOutcome::Skipped {
+                reason: "sticky attribution unchanged and message body is empty".into(),
+            });
+        }
         return Ok(deliver_outcome_with_parts(vec![DeliveryPart::new(
             attribution_id,
             MessagePartRef::Attribution,
@@ -1872,10 +1914,65 @@ fn deliver(
                     DeliveryPart::whole(id),
                     DeliveryPart::new(attribution_id, MessagePartRef::Attribution),
                 ])),
-                Err(fallback_outcome) => Ok(fallback_outcome),
+                Err(fallback_outcome) => {
+                    notify_delivery_failure(agent, &url, &request, &fallback_outcome);
+                    Ok(fallback_outcome)
+                }
             }
         }
-        Err(outcome) => Ok(outcome),
+        Err(outcome) => {
+            notify_delivery_failure(agent, &url, &request, &outcome);
+            Ok(outcome)
+        }
+    }
+}
+
+fn delivery_failure_notice(request: &DeliverRequest, outcome: &DeliverOutcome) -> Option<String> {
+    let (label, detail) = match outcome {
+        DeliverOutcome::Failed { error, .. } => ("消息投递失败", error.trim()),
+        DeliverOutcome::Unknown { error } => (
+            "消息投递结果未知，可能未完整送达",
+            error.as_deref().unwrap_or_default().trim(),
+        ),
+        _ => return None,
+    };
+    let who = request
+        .sender_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(request.speaker.as_str());
+    let detail = if detail.is_empty() {
+        "未知错误"
+    } else {
+        detail
+    };
+    Some(truncate_chars(
+        &format!(
+            "⚠️ {label}（{who} @ {}，消息 {}）：{detail}",
+            request.origin_room_id.as_str(),
+            request.message_id.as_str()
+        ),
+        CONTENT_LIMIT,
+    ))
+}
+
+fn notify_delivery_failure(
+    agent: &ureq::Agent,
+    url: &str,
+    request: &DeliverRequest,
+    outcome: &DeliverOutcome,
+) {
+    let Some(content) = delivery_failure_notice(request, outcome) else {
+        return;
+    };
+    let payload = json!({"username": "CCB", "content": content});
+    if let Err(notice_outcome) = post_webhook(agent, url, &payload, &[]) {
+        let detail = match notice_outcome {
+            DeliverOutcome::Failed { error, .. } => error,
+            DeliverOutcome::Unknown { error } => error.unwrap_or_else(|| "unknown error".into()),
+            other => format!("{other:?}"),
+        };
+        eprintln!("ccb-adapter-discord: failed to post delivery failure notice: {detail}");
     }
 }
 
@@ -1943,9 +2040,13 @@ fn post_webhook(
     };
     let mut response = match response {
         Ok(response) => response,
-        Err(_) => {
+        Err(error) => {
+            let detail = truncate_chars(error.to_string().trim(), 300);
+            eprintln!("ccb-adapter-discord: webhook request failed: {detail}");
             return Err(DeliverOutcome::Unknown {
-                error: Some("discord webhook request failed; delivery may have happened".into()),
+                error: Some(format!(
+                    "discord webhook request failed: {detail}; delivery may have happened"
+                )),
             });
         }
     };
@@ -2068,6 +2169,36 @@ mod tests {
         req.merged_room_ids = vec![ccb_proto::ids::MergedRoomId::new("M1")];
         let (attr, _) = webhook_payloads(&req, None).unwrap();
         assert_eq!(attr["content"], "||[Room A(qq:group/100)/Alice(u1)]||");
+    }
+
+    #[test]
+    fn delivery_failure_notice_includes_context_and_error() {
+        let req = request(Some("Alice"), "u1");
+        let unknown = DeliverOutcome::Unknown {
+            error: Some("connection reset".into()),
+        };
+        let text = delivery_failure_notice(&req, &unknown).unwrap();
+        assert!(text.contains("投递结果未知"));
+        assert!(text.contains("Alice"));
+        assert!(text.contains("qq:group/100"));
+        assert!(text.contains("msg-1"));
+        assert!(text.contains("connection reset"));
+        let failed = DeliverOutcome::Failed {
+            error: "discord webhook HTTP 400: bad payload".into(),
+            retryable: false,
+        };
+        let text = delivery_failure_notice(&req, &failed).unwrap();
+        assert!(text.contains("消息投递失败"));
+        assert!(text.contains("HTTP 400"));
+        assert!(
+            delivery_failure_notice(
+                &req,
+                &DeliverOutcome::Skipped {
+                    reason: "no".into()
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]

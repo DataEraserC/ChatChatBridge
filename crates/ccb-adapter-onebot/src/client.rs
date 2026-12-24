@@ -10,7 +10,7 @@ use ccb_proto::error::ErrorCode;
 use ccb_proto::message::DeliveryPart;
 use ccb_proto::port::{DeliverOutcome, DeliverRequest, PortError};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,7 @@ pub struct OneBotClient {
     ws: WsClient,
     action_seq: u64,
     events: VecDeque<Value>,
+    sticky_attributions: HashMap<String, String>,
 }
 
 impl OneBotClient {
@@ -49,7 +50,13 @@ impl OneBotClient {
             ws: WsClient::connect(url, token).map_err(ClientError::Ws)?,
             action_seq: 0,
             events: VecDeque::new(),
+            sticky_attributions: HashMap::new(),
         })
+    }
+
+    fn remember_attribution(&mut self, room_id: &str, attribution: &str) {
+        self.sticky_attributions
+            .insert(room_id.to_string(), attribution.to_string());
     }
 
     fn call_raw(
@@ -135,6 +142,63 @@ impl OneBotClient {
                 message,
                 retryable: false,
             })?;
+        let result = self.deliver_inner(&request, timeout, relay, media, card_mode);
+        let notice = match &result {
+            Ok(DeliverOutcome::Failed { error, .. }) => Some(("消息投递失败", error.clone())),
+            Ok(DeliverOutcome::Unknown { error }) => Some((
+                "消息投递结果未知，可能未完整送达",
+                error.clone().unwrap_or_else(|| "unknown error".to_string()),
+            )),
+            Err(error) => Some(("消息投递失败", error.message.clone())),
+            _ => None,
+        };
+        if let Some((label, detail)) = notice {
+            let who = request
+                .sender_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(request.speaker.as_str());
+            let text = truncate_notice(
+                &format!(
+                    "⚠️ {label}（{who} @ {}，消息 {}）\n原因：{detail}",
+                    request.origin_room_id.as_str(),
+                    request.message_id.as_str()
+                ),
+                600,
+            );
+            let params = with_message(
+                &send_base,
+                vec![json!({"type": "text", "data": {"text": text}})],
+            );
+            let notice_timeout = timeout.min(Duration::from_secs(10));
+            match self.call_outcome(&send_action, &params, notice_timeout) {
+                Ok(DeliverOutcome::Sent { .. }) => {}
+                Ok(other) => {
+                    eprintln!("ccb-adapter-onebot: delivery failure notice was not sent: {other:?}")
+                }
+                Err(error) => eprintln!(
+                    "ccb-adapter-onebot: delivery failure notice failed: {}",
+                    error.message
+                ),
+            }
+        }
+        result
+    }
+
+    fn deliver_inner(
+        &mut self,
+        request: &DeliverRequest,
+        timeout: Duration,
+        relay: Option<&FileRelay>,
+        media: Option<&MediaCache>,
+        card_mode: ccb_card_render::CardRenderMode,
+    ) -> Result<DeliverOutcome, PortError> {
+        let (send_action, send_base) =
+            send_action_for_room(&request.target_room_id).map_err(|message| PortError {
+                code: ErrorCode::InvalidArgument,
+                message,
+                retryable: false,
+            })?;
         let (upload_action, upload_base) = upload_action_for_room(&request.target_room_id)
             .map_err(|message| PortError {
                 code: ErrorCode::InvalidArgument,
@@ -190,7 +254,15 @@ impl OneBotClient {
             }
         }
 
-        let attribution = attribution_text(&request);
+        let current_attribution = attribution_text(request);
+        let previous_attribution = self
+            .sticky_attributions
+            .get(request.target_room_id.as_str())
+            .cloned();
+        let attribution_message = ccb_proto::port::sticky_attribution_message(
+            previous_attribution.as_deref(),
+            &current_attribution,
+        );
 
         // 纯 canonical forward：优先用 QQ 原生合并转发投递；失败时回退为文本占位。
         let canonical =
@@ -227,21 +299,31 @@ impl OneBotClient {
                 }
             }
             let forward_source = resolve_source(Some(0)).unwrap_or(0);
-            let attribution_outcome = self.call_outcome(
-                send_action,
-                &with_message(
-                    &send_base,
-                    vec![json!({"type": "text", "data": {"text": attribution}})],
-                ),
-                timeout,
-            )?;
-            let attribution_id = match attribution_outcome {
-                DeliverOutcome::Sent { parts } => parts
-                    .into_iter()
-                    .map(|part| part.native_id)
-                    .next()
-                    .unwrap_or_default(),
-                other => return Ok(other),
+            let attribution_id = if let Some(text) = attribution_message.as_deref() {
+                let attribution_outcome = self.call_outcome(
+                    send_action,
+                    &with_message(
+                        &send_base,
+                        vec![json!({"type": "text", "data": {"text": text}})],
+                    ),
+                    timeout,
+                )?;
+                match attribution_outcome {
+                    DeliverOutcome::Sent { parts } => {
+                        self.remember_attribution(
+                            request.target_room_id.as_str(),
+                            &current_attribution,
+                        );
+                        parts
+                            .into_iter()
+                            .map(|part| part.native_id)
+                            .next()
+                            .unwrap_or_default()
+                    }
+                    other => return Ok(other),
+                }
+            } else {
+                String::new()
             };
             let params = with_messages(&forward_base, nodes);
             match self.call_outcome(forward_action, &params, timeout)? {
@@ -342,24 +424,25 @@ impl OneBotClient {
             } else {
                 "10000"
             };
-            let mut nodes = vec![
-                json!({
+            let mut nodes = Vec::new();
+            if let Some(text) = attribution_message.as_deref() {
+                nodes.push(json!({
                     "type": "node",
                     "data": {
                         "name": node_name,
                         "uin": node_uin,
-                        "content": [{"type": "text", "data": {"text": attribution}}]
+                        "content": [{"type": "text", "data": {"text": text}}]
                     }
-                }),
-                json!({
-                    "type": "node",
-                    "data": {
-                        "name": node_name,
-                        "uin": node_uin,
-                        "content": parsed.segments
-                    }
-                }),
-            ];
+                }));
+            }
+            nodes.push(json!({
+                "type": "node",
+                "data": {
+                    "name": node_name,
+                    "uin": node_uin,
+                    "content": parsed.segments
+                }
+            }));
             for (file, _) in &prepared {
                 nodes.push(json!({
                     "type": "node",
@@ -376,6 +459,12 @@ impl OneBotClient {
             let params = with_messages(&forward_base, nodes);
             match self.call_outcome(forward_action, &params, timeout)? {
                 DeliverOutcome::Sent { parts } => {
+                    if attribution_message.is_some() {
+                        self.remember_attribution(
+                            request.target_room_id.as_str(),
+                            &current_attribution,
+                        );
+                    }
                     return Ok(DeliverOutcome::Sent {
                         parts: parts
                             .into_iter()
@@ -392,21 +481,31 @@ impl OneBotClient {
             }
         }
 
-        let attribution_outcome = self.call_outcome(
-            send_action,
-            &with_message(
-                &send_base,
-                vec![json!({"type": "text", "data": {"text": attribution}})],
-            ),
-            timeout,
-        )?;
-        let attribution_id = match attribution_outcome {
-            DeliverOutcome::Sent { parts } => parts
-                .into_iter()
-                .map(|part| part.native_id)
-                .next()
-                .unwrap_or_default(),
-            other => return Ok(other),
+        let attribution_id = if let Some(text) = attribution_message.as_deref() {
+            let attribution_outcome = self.call_outcome(
+                send_action,
+                &with_message(
+                    &send_base,
+                    vec![json!({"type": "text", "data": {"text": text}})],
+                ),
+                timeout,
+            )?;
+            match attribution_outcome {
+                DeliverOutcome::Sent { parts } => {
+                    self.remember_attribution(
+                        request.target_room_id.as_str(),
+                        &current_attribution,
+                    );
+                    parts
+                        .into_iter()
+                        .map(|part| part.native_id)
+                        .next()
+                        .unwrap_or_default()
+                }
+                other => return Ok(other),
+            }
+        } else {
+            String::new()
         };
 
         let mut body_parts = Vec::new();
@@ -582,6 +681,18 @@ impl OneBotClient {
             }),
         }
     }
+}
+
+fn truncate_notice(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(limit - 1).collect();
+    out.push('…');
+    out
 }
 
 fn is_private_room_id(room_id: &str) -> bool {

@@ -172,7 +172,7 @@ fn discord_process_posts_per_message_presentation() {
     let port = listener.local_addr().unwrap().port();
     let (requests_tx, requests_rx) = mpsc::channel();
     let server = std::thread::spawn(move || {
-        for index in 0..6 {
+        for index in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -185,7 +185,8 @@ fn discord_process_posts_per_message_presentation() {
                 2 => ("200 OK", json!({"id": "d-attr-2"})),
                 3 => ("200 OK", json!({"id": "d-msg-2"})),
                 4 => ("200 OK", json!({"id": "d-attr-3"})),
-                _ => ("429 Too Many Requests", json!({"message": "rate limited"})),
+                5 => ("429 Too Many Requests", json!({"message": "rate limited"})),
+                _ => ("200 OK", json!({"id": "d-err-3"})),
             };
             write_response(&mut stream, status, &response.to_string());
         }
@@ -307,7 +308,7 @@ fn discord_process_posts_per_message_presentation() {
     .unwrap();
     assert!(child.wait().unwrap().success());
 
-    let captured: Vec<(String, Value)> = (0..6).map(|_| requests_rx.recv().unwrap()).collect();
+    let captured: Vec<(String, Value)> = (0..7).map(|_| requests_rx.recv().unwrap()).collect();
     for (headers, _) in &captured {
         let request_line = headers.lines().next().unwrap();
         assert!(
@@ -321,13 +322,24 @@ fn discord_process_posts_per_message_presentation() {
     assert_eq!(bodies[1]["username"], "Alice");
     assert_eq!(bodies[1]["content"], "hello");
     assert_eq!(bodies[2]["username"], "Bob");
-    assert_eq!(bodies[2]["content"], "||[Room(qq:group/9)/Bob(1002)]||");
+    assert_eq!(
+        bodies[2]["content"],
+        "||[Room(qq:group/9)/Alice(1001)] → [Room(qq:group/9)/Bob(1002)]||"
+    );
     assert_eq!(bodies[3]["username"], "Bob");
     assert_eq!(bodies[3]["content"], "hello");
     assert_eq!(bodies[4]["username"], "Carol");
-    assert_eq!(bodies[4]["content"], "||[Room(qq:group/9)/Carol(1003)]||");
+    assert_eq!(
+        bodies[4]["content"],
+        "||[Room(qq:group/9)/Bob(1002)] → [Room(qq:group/9)/Carol(1003)]||"
+    );
     assert_eq!(bodies[5]["username"], "Carol");
     assert_eq!(bodies[5]["content"], "hello");
+    assert_eq!(bodies[6]["username"], "CCB");
+    let notice = bodies[6]["content"].as_str().unwrap();
+    assert!(notice.contains("消息投递失败"));
+    assert!(notice.contains("Carol"));
+    assert!(notice.contains("HTTP 429"));
     for (index, hash) in ["hash-a", "hash-b", "hash-c"].into_iter().enumerate() {
         assert_eq!(
             bodies[index * 2]["avatar_url"],
@@ -338,6 +350,7 @@ fn discord_process_posts_per_message_presentation() {
             format!("https://cdn.example/{hash}")
         );
     }
+    assert!(bodies[6].get("avatar_url").is_none());
     server.join().unwrap();
 }
 
@@ -701,13 +714,12 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     let r2_port = r2_listener.local_addr().unwrap().port();
     let webhook_server = serve_requests(
         webhook_listener,
-        8,
+        7,
         vec![
             ("200 OK", r#"{"id":"a-1"}"#),
             ("200 OK", r#"{"id":"d-1"}"#),
             ("200 OK", r#"{"id":"a-2"}"#),
             ("200 OK", r#"{"id":"d-2"}"#),
-            ("200 OK", r#"{"id":"a-3"}"#),
             ("200 OK", r#"{"id":"d-3"}"#),
             ("200 OK", r#"{"id":"a-4"}"#),
             ("200 OK", r#"{"id":"d-4"}"#),
@@ -787,16 +799,21 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
         let (fetches, outcome) =
             deliver_with_avatar(&mut stdin, &mut stdout, request_id, request, avatar);
         assert_eq!(fetches, expected_fetches);
+        let expected_parts = if request_id == 3 {
+            vec![ccb_proto::message::DeliveryPart::whole(native_id)]
+        } else {
+            vec![
+                ccb_proto::message::DeliveryPart::whole(native_id),
+                ccb_proto::message::DeliveryPart::new(
+                    format!("a-{request_id}"),
+                    ccb_proto::content::MessagePartRef::Attribution,
+                ),
+            ]
+        };
         assert_eq!(
             outcome,
             DeliverOutcome::Sent {
-                parts: vec![
-                    ccb_proto::message::DeliveryPart::whole(native_id),
-                    ccb_proto::message::DeliveryPart::new(
-                        format!("a-{request_id}"),
-                        ccb_proto::content::MessagePartRef::Attribution,
-                    ),
-                ]
+                parts: expected_parts
             }
         );
     }
@@ -810,17 +827,20 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     assert!(child.wait().unwrap().success());
 
     let webhooks = webhook_server.join().unwrap();
-    assert_eq!(webhooks.len(), 8);
+    assert_eq!(webhooks.len(), 7);
     let bodies: Vec<Value> = webhooks
         .iter()
         .map(|(_, body)| serde_json::from_slice(body).unwrap())
         .collect();
-    for pair in 0..4 {
-        let attr = &bodies[pair * 2];
-        let body = &bodies[pair * 2 + 1];
-        assert!(attr["content"].as_str().unwrap().starts_with("||"));
-        assert_eq!(body["content"], "hello");
-    }
+    assert!(bodies[0]["content"].as_str().unwrap().starts_with("||"));
+    assert_eq!(bodies[1]["content"], "hello");
+    assert!(bodies[2]["content"].as_str().unwrap().starts_with("||"));
+    assert!(bodies[2]["content"].as_str().unwrap().contains(" → "));
+    assert_eq!(bodies[3]["content"], "hello");
+    assert_eq!(bodies[4]["content"], "hello");
+    assert!(bodies[5]["content"].as_str().unwrap().starts_with("||"));
+    assert!(bodies[5]["content"].as_str().unwrap().contains(" → "));
+    assert_eq!(bodies[6]["content"], "hello");
     assert_eq!(
         bodies[0]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-a"
@@ -837,14 +857,10 @@ fn discord_process_uploads_avatars_to_r2_and_degrades_on_failure() {
     );
     assert_eq!(
         bodies[5]["avatar_url"],
-        "https://cdn.example.test/media/avatars/hash-b"
-    );
-    assert_eq!(
-        bodies[6]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-a"
     );
     assert_eq!(
-        bodies[7]["avatar_url"],
+        bodies[6]["avatar_url"],
         "https://cdn.example.test/media/avatars/hash-a"
     );
 

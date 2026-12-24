@@ -119,6 +119,18 @@ pub fn attribution_text(request: &DeliverRequest) -> String {
     format!("[{room}/{sender}]{merged}")
 }
 
+/// 展示层 sticky 归属：按目标房间记忆上一次成功发送的归属。
+///
+/// 首次（或重启后）发送完整归属；来源不变时返回 `None` 不再重复刷屏；
+/// 来源变化时发送 `旧 → 新`，由调用方在发送成功后自行更新记忆。
+pub fn sticky_attribution_message(previous: Option<&str>, current: &str) -> Option<String> {
+    match previous {
+        Some(previous) if previous == current => None,
+        Some(previous) => Some(format!("{previous} → {current}")),
+        None => Some(current.to_string()),
+    }
+}
+
 /// 投递结果；丢确认时返回 `Unknown`，桥级 at-most-once。
 /// `Skipped` 表示目标适配器按自身策略明确未呈现/触发，必须带上原因。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,4 +189,25 @@ pub trait AgentPushPort {
 /// assistant 文本不走这里，也永远不会自动变成 Action。
 pub trait ActionSubmitPort {
     fn submit(&self, action: Action) -> Result<ActionAck, PortError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sticky_attribution_message;
+
+    #[test]
+    fn sticky_attribution_only_emits_on_first_or_change() {
+        assert_eq!(
+            sticky_attribution_message(None, "[a(x)/b(y)]"),
+            Some("[a(x)/b(y)]".to_string())
+        );
+        assert_eq!(
+            sticky_attribution_message(Some("[a(x)/b(y)]"), "[a(x)/b(y)]"),
+            None
+        );
+        assert_eq!(
+            sticky_attribution_message(Some("[a(x)/b(y)]"), "[c(z)/d(w)]"),
+            Some("[a(x)/b(y)] → [c(z)/d(w)]".to_string())
+        );
+    }
 }

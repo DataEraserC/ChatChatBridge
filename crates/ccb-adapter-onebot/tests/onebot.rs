@@ -506,6 +506,111 @@ fn deliver_sends_attribution_and_body_as_separate_actions() {
 }
 
 #[test]
+fn deliver_sticky_attribution_skips_same_source_and_emits_transition_on_change() {
+    let counter = std::sync::atomic::AtomicI64::new(9200);
+    let server = fake_server(move |action| {
+        assert_eq!(action["action"], "send_group_msg");
+        let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        json!({"status": "ok", "retcode": 0, "data": {"message_id": id}})
+    });
+    let mut client = OneBotClient::connect(&server.url, None).unwrap();
+    let make =
+        |id: &str, room: &str, speaker: &str, sender: Option<&str>, text: &str| DeliverRequest {
+            message_id: MessageId::new(id),
+            target_room_id: RoomId::new("qq:group/123"),
+            origin_room_id: RoomId::new(room),
+            speaker: speaker.into(),
+            content: ccb_proto::content::text_content(text),
+            content_sources: Vec::new(),
+            origin_room_name: None,
+            origin_room_avatar: None,
+            sender_name: sender.map(str::to_string),
+            sender_avatar: None,
+            merged_room_ids: Vec::new(),
+            reply_targets: Vec::new(),
+        };
+    let deliver = |client: &mut OneBotClient, request: DeliverRequest| {
+        client
+            .deliver(
+                request,
+                Duration::from_secs(2),
+                None,
+                None,
+                ccb_card_render::CardRenderMode::Text,
+            )
+            .unwrap()
+    };
+
+    assert!(matches!(
+        deliver(&mut client, make("m1", "qq:group/1", "u1", None, "one")),
+        DeliverOutcome::Sent { .. }
+    ));
+    let attr = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        attr["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)]"}}])
+    );
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "one"}}])
+    );
+
+    assert!(matches!(
+        deliver(&mut client, make("m2", "qq:group/1", "u1", None, "two")),
+        DeliverOutcome::Sent { .. }
+    ));
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "two"}}])
+    );
+    assert!(
+        server
+            .actions
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
+    );
+
+    assert!(matches!(
+        deliver(
+            &mut client,
+            make("m3", "qq:group/2", "u2", Some("张三"), "three")
+        ),
+        DeliverOutcome::Sent { .. }
+    ));
+    let attr = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        attr["params"]["message"],
+        json!([{"type": "text", "data": {"text": "[(qq:group/1)/(u1)] → [(qq:group/2)/张三(u2)]"}}])
+    );
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "three"}}])
+    );
+
+    assert!(matches!(
+        deliver(
+            &mut client,
+            make("m4", "qq:group/2", "u2", Some("张三"), "four")
+        ),
+        DeliverOutcome::Sent { .. }
+    ));
+    let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        body["params"]["message"],
+        json!([{"type": "text", "data": {"text": "four"}}])
+    );
+    assert!(
+        server
+            .actions
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
+    );
+}
+
+#[test]
 fn deliver_quote_sends_attribution_then_quoted_body_message() {
     let counter = std::sync::atomic::AtomicI64::new(9100);
     let server = fake_server(move |action| {
@@ -1044,7 +1149,7 @@ fn deliver_pure_forward_uses_native_group_forward() {
 }
 
 #[test]
-fn deliver_missing_file_fails_without_sending_anything() {
+fn deliver_missing_file_fails_and_posts_failure_notice() {
     let server = fake_server(|_| json!({"status": "ok", "retcode": 0, "data": {"message_id": 1}}));
     let mut client = OneBotClient::connect(&server.url, None).unwrap();
     let outcome = client
@@ -1081,6 +1186,17 @@ fn deliver_missing_file_fails_without_sending_anything() {
             ..
         }
     ));
+    let notice = server
+        .actions
+        .recv_timeout(Duration::from_secs(1))
+        .expect("failure notice action");
+    assert_eq!(notice["action"], "send_group_msg");
+    let text = notice["params"]["message"][0]["data"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("消息投递失败"));
+    assert!(text.contains("m-missing"));
+    assert!(text.contains("ccb-definitely-missing-file-xyz"));
     assert!(
         server
             .actions
@@ -1348,7 +1464,9 @@ fn deliver_url_media_uses_shared_cache_and_relays_once() {
             )
             .unwrap();
         assert!(matches!(outcome, DeliverOutcome::Sent { .. }));
-        let _attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+        if n == 0 {
+            let _attribution = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
         let body = server.actions.recv_timeout(Duration::from_secs(2)).unwrap();
         let file = body["params"]["message"][0]["data"]["file"]
             .as_str()
@@ -1356,6 +1474,12 @@ fn deliver_url_media_uses_shared_cache_and_relays_once() {
         assert!(file.starts_with("http://relay.test/f/"), "{file}");
         assert!(!file.contains(&media_url), "{file}");
     }
+    assert!(
+        server
+            .actions
+            .recv_timeout(Duration::from_millis(100))
+            .is_err()
+    );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(temp);
 }
